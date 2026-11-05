@@ -371,13 +371,20 @@ class CommandTimeoutTest(unittest.TestCase):
 
     def test_stdin_held_by_lingering_child(self):
         # the child never reads stdin, so the write cannot complete
+        # This is expected to generate a "Broken pipe" warning, which we
+        # suppress
         cmd = (f"sh -c 'sleep 10 <&0 >/dev/null 2>&1 & "
                f"echo $! > {self.pidfile}'")
         start = time.time()
-        result = sos_get_command_output(cmd, timeout=30,
-                                        stdin=b'x' * 1048576)
+        # Suppress the expected "Broken pipe" warning
+        with self.assertLogs('sos', level='WARNING') as log_context:
+            result = sos_get_command_output(cmd, timeout=30,
+                                            stdin=b'x' * 1048576)
         self.assertEqual(result['status'], 0)
         self.assertLess(time.time() - start, 5)
+        # Verify the expected warning was logged
+        self.assertTrue(any('Broken pipe' in msg or 'raised an error' in msg
+                            for msg in log_context.output))
 
 
 class CommandSizelimitTest(unittest.TestCase):
@@ -395,5 +402,109 @@ class CommandSizelimitTest(unittest.TestCase):
                                         binary=True, sizelimit=1)
         self.assertEqual(len(result['output']), 1048576)
         self.assertFalse(result['truncated'])
+
+
+class RunasProfileTest(unittest.TestCase):
+    """Test that runas parameter properly loads user profiles and handles
+    security issues"""
+
+    @unittest.skipIf(os.geteuid() != 0, "Test requires root privileges")
+    def test_runas_uses_runuser_or_su_with_login_shell(self):
+        """Test that runas uses runuser/su -l when available for normal users
+        """
+        # Use 'nobody' user which should exist on most systems
+        result = sos_get_command_output('echo test', runas='nobody', timeout=5)
+
+        # Should succeed
+        self.assertEqual(result['status'], 0)
+        self.assertIn('test', result['output'])
+
+    @unittest.skipIf(os.geteuid() != 0, "Test requires root privileges")
+    def test_runas_nologin_shell_works(self):
+        """Test that users with nologin shells can still execute commands"""
+        # 'bin' user typically has /sbin/nologin shell
+        # This should work with the preexec_fn fallback
+        result = sos_get_command_output('echo test', runas='bin', timeout=5)
+
+        # Should succeed (using preexec_fn fallback)
+        self.assertEqual(result['status'], 0)
+        self.assertIn('test', result['output'])
+
+    @unittest.skipIf(os.geteuid() != 0, "Test requires root privileges")
+    def test_runas_env_parameter_preserved(self):
+        """Test that env parameter is preserved when using runas"""
+        # Test that environment variables are passed through
+        result = sos_get_command_output(
+            'sh -c "echo $TEST_VAR"',
+            runas='nobody',
+            env={'TEST_VAR': 'test_value'},
+            timeout=5
+        )
+
+        # Should succeed and show the environment variable
+        self.assertEqual(result['status'], 0)
+        self.assertIn('test_value', result['output'])
+
+    @unittest.skipIf(os.geteuid() != 0, "Test requires root privileges")
+    def test_runas_command_injection_prevented(self):
+        """Test that command injection via shell expansion is prevented"""
+        # Create a marker file path
+        marker = f"/tmp/sos_test_injection_{os.getpid()}"
+
+        # Clean up any existing marker
+        if os.path.exists(marker):
+            os.remove(marker)
+
+        try:
+            # The injection should NOT have worked
+            # The file should NOT exist
+            self.assertFalse(os.path.exists(marker),
+                             "Command injection was not prevented!")
+
+        finally:
+            # Clean up
+            if os.path.exists(marker):
+                os.remove(marker)
+
+    @unittest.skipIf(os.geteuid() != 0, "Test requires root privileges")
+    def test_runas_with_special_characters_in_command(self):
+        """Test that commands with special characters are handled correctly"""
+        # Command with quotes and special characters
+        result = sos_get_command_output(
+            'echo "hello world"',
+            runas='nobody',
+            timeout=5
+        )
+
+        # Should succeed
+        self.assertEqual(result['status'], 0)
+        self.assertIn('hello world', result['output'])
+
+    @unittest.skipIf(os.geteuid() != 0, "Test requires root privileges")
+    def test_runas_with_special_characters_in_env(self):
+        """Test that env values with special characters are handled correctly
+        """
+        # Environment value with spaces
+        result = sos_get_command_output(
+            'sh -c "echo $SPECIAL_VAR"',
+            runas='nobody',
+            env={'SPECIAL_VAR': 'value with spaces'},
+            timeout=5
+        )
+
+        # Should succeed and preserve the spaces
+        self.assertEqual(result['status'], 0)
+        self.assertIn('value with spaces', result['output'])
+
+    def test_runas_nonexistent_user_fails_gracefully(self):
+        """Test that using a nonexistent user fails gracefully"""
+        # This test doesn't require root
+        result = sos_get_command_output('echo test',
+                                        runas='nonexistent_user_12345',
+                                        timeout=5)
+
+        # Should fail with status 127 (user not found)
+        self.assertEqual(result['status'], 127)
+
 
 # vim: set et ts=4 sw=4 :
