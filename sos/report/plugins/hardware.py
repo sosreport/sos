@@ -28,12 +28,12 @@ class Hardware(Plugin, IndependentPlugin):
             "/proc/devices",
             "/proc/rtc",
             "/var/log/mcelog",
-            "/sys/class/dmi/id/*",
             "/sys/class/drm/*/edid"
         ])
 
-        self.add_cmd_output("dmidecode", root_symlink="dmidecode",
-                            tags="dmidecode")
+        # dmidecode and /sys/class/dmi/id are collected by the bios plugin,
+        # which forbids the identifying DMI fields (serials, UUID, asset
+        # tags) and scrubs their equivalents from the decoded output.
         self.add_cmd_output("lshw")
 
 
