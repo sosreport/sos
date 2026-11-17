@@ -123,8 +123,9 @@ def extract_archive(archive_path, tmpdir):
                 continue
             # Directories collected from the host may lack u+w or u+x
             # permissions, preventing child members from being created during
-            # extract
-            if not_root and member.isdir():
+            # extract. The data filter already leaves a directory's mode
+            # unset (None), which creates it with default permissions.
+            if not_root and member.isdir() and member.mode is not None:
                 member.mode |= stat.S_IWUSR | stat.S_IXUSR
             # tarfile.makedev() -> os.mknod() needs CAP_MKNOD. Drop device
             # nodes for non-root rather than aborting the whole extract.

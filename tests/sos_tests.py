@@ -16,11 +16,12 @@ import pickle
 import shutil
 import socket
 import re
+import tarfile
 
 from avocado.core.exceptions import TestSkipError
 from avocado.core.output import LOG_UI
 from avocado import Test
-from avocado.utils import archive, process, distro, software_manager
+from avocado.utils import process, distro, software_manager
 from avocado.utils.cpu import get_arch
 from avocado.utils.software_manager import distro_packages
 
@@ -516,7 +517,11 @@ class BaseSoSReportTest(BaseSoSTest):
             arc_path = self._decrypt_archive(arc_path)
         _extract_path = self._get_extracted_tarball_path()
         try:
-            archive.extract(arc_path, _extract_path)
+            with tarfile.open(arc_path) as tar:
+                # the data filter, the default from Python 3.14, refuses the
+                # fifos and device nodes a report can hold
+                tar.extraction_filter = getattr(tarfile, 'tar_filter', None)
+                tar.extractall(_extract_path)
             self.archive_path = self._get_archive_path()
         except Exception as err:
             self.cancel(f"Could not extract archive: {err}")

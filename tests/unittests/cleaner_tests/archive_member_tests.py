@@ -255,6 +255,10 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
                     info.type = tarfile.CHRTYPE
                     info.devmajor, info.devminor = extra
                     tf.addfile(info)
+                elif kind == 'dir':
+                    info.type = tarfile.DIRTYPE
+                    info.mode = extra
+                    tf.addfile(info)
                 else:
                     payload = extra
                     info.size = len(payload)
@@ -354,3 +358,19 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
         self.assertTrue(found_hosts)
         self.assertIsNone(found_null)
         os.remove(tar_path)
+
+    def test_non_root_extracts_files_under_read_only_directory(self):
+        from sos.cleaner.archives import extract_archive
+
+        tar_path = self._write_tar([
+            ('sosreport-host/etc', 'dir', 0o555),
+            ('sosreport-host/etc/hostname', 'file', b'testhost\n'),
+        ])
+        self.addCleanup(os.remove, tar_path)
+        dest = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, dest)
+        with mock.patch('sos.cleaner.archives.os.getuid', return_value=1000):
+            extract_archive(tar_path, dest)
+        hostname = join(dest, 'cleaner', 'sosreport-host', 'etc', 'hostname')
+        with open(hostname, 'rb') as f:
+            self.assertEqual(f.read(), b'testhost\n')
