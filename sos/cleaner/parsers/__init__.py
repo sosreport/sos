@@ -15,6 +15,11 @@ import re
 from sos.cleaner.mappings import SoSMap
 
 
+def _as_written(text):
+    """A lookup that answers every match with the match itself"""
+    return text
+
+
 class SoSCleanerParser():
     """Parsers are used to build objects that will take a line as input,
     parse it for a particular pattern (E.G. IP addresses) and then make any
@@ -290,6 +295,15 @@ class SoSCleanerParser():
         :rtype:     ``list``
         """
         return self._scan_matches(line, self.mapping.candidate)
+
+    def matches_as_written(self, line):
+        """Every match of the pattern in ``line``, as written, that is not
+        one of the map's own values: what ``scan_line()`` would ask the
+        map about, for a reader that cannot ask it yet.
+
+        :rtype:     ``list`` of ``str``
+        """
+        return [item for item, _ in self._scan_matches(line, _as_written)]
 
     def scan_name(self, name):
         """``scan_line()`` for a file or directory name, finding what

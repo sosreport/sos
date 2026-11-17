@@ -285,6 +285,7 @@ class NodePipeline():
         with self.cleaner.locked_round():
             self.cleaner.allocate_round(run.result)
         run.archive.report_msg("Beginning obfuscation...")
+        self.cleaner.pass_two_started = True
         run.archive.file_actions = run.result.files
         run.result = None
         run.pool = self._pool(run, 'obfuscate')

@@ -38,6 +38,8 @@ from sos.cleaner.exceptions import (CleanerFatalError, CleanerTerminated,
                                     EXIT_FAILED, EXIT_INCOMPLETE,
                                     EXIT_TERMINATED, system_failure)
 from sos.cleaner.engine.pipeline import NodePipeline
+from sos.cleaner.engine.harvest import (Harvest, NodeHarvest, PrepPaths,
+                                        harvest_file)
 from sos.cleaner.engine.workers import WorkerPool
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser
@@ -389,6 +391,14 @@ class SoSCleaner(SoSComponent):
         self.left_out = []
         # files named as a nested archive's reports are that cannot be read
         self.unreadable_nodes = []
+        # what harvest_nodes() read of a nested archive's reports
+        self.harvests = []
+        # whether a pass two has begun, which the reports cleaned after it
+        # do not change; and the short names an allocation round gave a
+        # value after that, which the reports already cleaned may hold as
+        # written
+        self.pass_two_started = False
+        self.late_names = set()
         # the target, see set_target_path()
         self.main_archive = None
         # why each report that could not be obfuscated could not be
@@ -899,8 +909,11 @@ third party.
             self.log_debug("Single tarball detected, extracting before prep.")
             self.report_paths[0].extract()
 
+        if self.nested_archive:
+            self.harvest_nodes()
         self.start_allocation()
         self.preload_all_archives_into_maps()
+        self.allocate_harvest()
         self.generate_parser_item_regexes()
         self.obfuscate_report_paths()
         if self.dry_run:
@@ -1002,7 +1015,8 @@ third party.
         obfuscated is warned of and does not count: the cleaner removes
         what it cannot obfuscate as a matter of course.
         """
-        return bool(self.missed or self.unrenamed or self.left_out)
+        return bool(self.missed or self.unrenamed or self.left_out or
+                    self.late_names)
 
     def incomplete_msg(self):
         """What to say on exit about what ``incomplete`` found."""
@@ -1026,6 +1040,14 @@ third party.
                 f"renamed and keep names that were to be obfuscated. They "
                 f"are listed "
                 f"in the log at debug level (-v).")
+        if self.late_names:
+            late = sorted(self.late_names)
+            named = ', '.join(late[:10]) + (', ...' if len(late) > 10 else '')
+            said.append(
+                f"{len(late)} short host names were first found after a "
+                f"report was obfuscated, which may hold them as written: "
+                f"{named}. Cleaning the original archive again with this "
+                f"run's mapping file obfuscates them there.")
         return '\n'.join(said)
 
     def rebuild_nested_archive(self):
@@ -1630,6 +1652,95 @@ third party.
                                     sizes[parser.map_file_key]):
                 found.setdefault(item, where)
 
+    def harvest_nodes(self):
+        """Read every report of a nested archive once, before any is
+        prepped, see ``sos.cleaner.engine.harvest``: the preppers then
+        read their files from what was kept, and ``allocate_harvest()``
+        gives the names every report holds their values before any is
+        cleaned. The nested archive's own files are read where they are.
+        """
+        self.ui_log.info("Reading each report before obfuscating any...")
+        wanted = PrepPaths()
+        for prepper in self.get_preppers():
+            try:
+                _prep_material(self.parsers, wanted, prepper)
+            except Exception as err:
+                self.log_debug(f"Could not list what the {prepper.name} "
+                               f"prepper reads: {err}")
+        for index, harvest in NodeHarvest(self, self.report_paths,
+                                          wanted).run().items():
+            archive = self.report_paths[index]
+            archive.prep_files = harvest.prep_files
+            archive.members_read = frozenset(harvest.members)
+            self.harvests.append(harvest)
+        hostname = [parser for parser in self.parsers
+                    if parser.map_file_key == 'hostname_map']
+        outer = self.nested_archive
+        # a directory target is where it is, and counts as not extracted
+        root = getattr(outer, 'extracted_path', None)
+        if not hostname or not root or not os.path.isdir(root):
+            return
+        nodes = {arc.archive_path for arc in self.report_paths}
+        nodes.update(self.unreadable_nodes)
+        own = Harvest(outer.archive_name)
+        outer.set_parsers(self.parsers)
+        for dirname, _, files in os.walk(root):
+            for fname in sorted(files):
+                path = os.path.join(dirname, fname)
+                if path in nodes:
+                    continue
+                try:
+                    harvest_file(outer, hostname[0], path, own)
+                except Exception as err:
+                    if system_failure(err):
+                        raise CleanerFatalError(
+                            f"'{path}' could not be read: {err!r}") from err
+                    self.log_debug(f"could not read '{path}' ahead: {err}")
+        self.harvests.append(own)
+
+    def allocate_harvest(self):
+        """Give the names ``harvest_nodes()`` found the values that pass one
+        of the report they are in would give them, once the preppers have
+        loaded the domains: a candidate's short name is then known in
+        every report. The order is that of the names, so the values are
+        the same whatever order the reports were read in. What the reads
+        kept for the preppers is let go.
+        """
+        for archive in self.report_paths:
+            archive.prep_files = archive.members_read = None
+        harvests, self.harvests = self.harvests, []
+        hostname = [parser for parser in self.parsers
+                    if parser.map_file_key == 'hostname_map']
+        if not harvests or not hostname:
+            return
+        mapping = hostname[0].mapping
+        result = ScanResult()
+        for line, kind, candidate in (
+                (0, 'in_names', mapping.candidate_in_name),
+                (1, 'names', mapping.candidate)):
+            where = {}
+            for harvest in harvests:
+                for name, rel_name in getattr(harvest, kind).items():
+                    where.setdefault(name,
+                                     os.path.join(harvest.source, rel_name))
+            # by where each was first seen, as pass one orders them, and
+            # by name within a file
+            for rank, name in enumerate(sorted(where)):
+                if mapping.value_known(name):
+                    continue
+                item = candidate(name)
+                if item is not None:
+                    result.add('hostname_map', item, (where[name], line, rank))
+        if not result.items:
+            return
+        with self.locked_round():
+            proposal = self.allocate_round(result)
+        if self.dry_run:
+            for item, path in proposal.summary.get('hostname_map',
+                                                   {}).items():
+                self.proposed.setdefault('hostname_map', {}).setdefault(
+                    item, path)
+
     def preload_all_archives_into_maps(self):
         """Before doing the actual obfuscation, if we have multiple archives
         to obfuscate then we need to preload each of them into the mappings
@@ -1749,6 +1860,7 @@ third party.
             with self.locked_round():
                 self.allocate_round(result)
             archive.report_msg("Beginning obfuscation...")
+            self.pass_two_started = True
 
             archive.file_actions = result.files
             try:
@@ -2229,6 +2341,12 @@ third party.
             for new in _added_keys(mapping, count):
                 summary.setdefault(key, {}).setdefault(
                     new, result.items[key][item][0])
+        if self.pass_two_started:
+            # a short name is replaced where the map knows it, and pass two
+            # of an earlier report did not
+            self.late_names.update(
+                item for item in summary.get('hostname_map', {})
+                if '.' not in item)
         return Proposal(self.compile_mapping_dict(), summary)
 
     def obfuscate_file(self, filename):

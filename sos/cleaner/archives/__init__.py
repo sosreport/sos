@@ -330,6 +330,11 @@ class SoSObfuscationArchive():
         # this process made, as note_rename() takes them
         self.ledger = None
         self.renames = []
+        # what the cleaner read of a packed node ahead of prepping it, see
+        # sos.cleaner.engine.harvest: the files the preppers read, by path, and
+        # the paths of every file and link it has
+        self.prep_files = None
+        self.members_read = None
         self.log_info(
             f"Loaded {self.archive_path} as type {self.description}"
         )
@@ -924,28 +929,17 @@ class SoSObfuscationArchive():
             root = self.extracted_path
         elif os.path.isdir(self.archive_path):
             root = self.archive_path
-        elif self.is_tarfile:
-            try:
-                prefix = self.format_file_name('')
-                listed = self.tarobj.getmembers()
-            except Exception as err:
-                if system_failure(err):
-                    raise CleanerFatalError(
-                        f"{self.archive_name} could not be read: {err!r}"
-                    ) from err
-                # a truncated tarball: prepping finds nothing in it, and
-                # cleaning it fails and leaves it out
-                self.log_debug(f"could not list members: {err!r}")
-                return []
+        elif self.members_read is not None or self.is_tarfile:
+            members = self.members_read
+            if members is None:
+                members = self._list_members()
             wanted = PurePosixPath(pattern)
-            members = [member.name[len(prefix):]
-                       for member in listed
-                       if (member.isfile() or member.islnk() or
-                           member.issym())
-                       and member.name.startswith(prefix)]
+            # by the count of its parts first, which is quick
+            depth = len(wanted.parts) - 1
             return sorted(
                 name for name in members
-                if len(PurePosixPath(name).parts) == len(wanted.parts)
+                if name.count('/') == depth
+                and len(PurePosixPath(name).parts) == len(wanted.parts)
                 and PurePosixPath(name).match(pattern))
         else:
             return []
@@ -953,6 +947,27 @@ class SoSObfuscationArchive():
             os.path.relpath(path, start=root)
             for path in glob.glob(os.path.join(root, pattern))
             if os.path.isfile(path))
+
+    def _list_members(self):
+        """The paths below the archive's root of the files and links of a
+        tarball that is not extracted, read from its list of members.
+        """
+        try:
+            prefix = self.format_file_name('')
+            listed = self.tarobj.getmembers()
+        except Exception as err:
+            if system_failure(err):
+                raise CleanerFatalError(
+                    f"{self.archive_name} could not be read: {err!r}"
+                ) from err
+            # a truncated tarball: prepping finds nothing in it, and
+            # cleaning it fails and leaves it out
+            self.log_debug(f"could not list members: {err!r}")
+            return []
+        return [member.name[len(prefix):]
+                for member in listed
+                if (member.isfile() or member.islnk() or member.issym())
+                and member.name.startswith(prefix)]
 
     def get_file_content(self, fname):
         """Return the content from the specified fname. Particularly useful for
@@ -964,6 +979,11 @@ class SoSObfuscationArchive():
         file that is missing or cannot be read gives an empty string.
         """
         try:
+            if self.prep_files is not None and not self.is_extracted:
+                if fname in self.prep_files:
+                    return self.prep_files[fname]
+                if fname not in self.members_read:
+                    raise KeyError(fname)
             if self.is_extracted is False and self.is_tarfile:
                 member = self.tarobj.extractfile(self.format_file_name(fname))
                 if member is None:
