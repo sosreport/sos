@@ -9,18 +9,25 @@
 import io
 import os
 import shutil
+import tarfile
 import tempfile
 import unittest
 from os.path import join
 from unittest import mock
 
+from sos.cleaner.archives.members import FIRST_USER_ID, MemberLedger
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
 from sos.cleaner.parsers.username_parser import SoSUsernameParser
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings.username_map import SoSUsernameMap
 from sos.cleaner.preppers.hostname import HostnamePrepper
+from sos.cleaner.preppers.usernames import UsernamePrepper
+from sos.cleaner.archives.sos import SoSReportArchive
 from sos.options import SoSOptions
-from tests.unittests.cleaner_tests.cleaner_utils import _in_place_cleaner
+from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
+                                                         _in_place_cleaner,
+                                                         _run_cleaner,
+                                                         _write_tree)
 
 
 class CommonWordHostTests(unittest.TestCase):
@@ -277,3 +284,189 @@ class ShortNameTests(unittest.TestCase):
         again = SoSUsernameParser(config={'username_map': section})
         again.generate_item_regexes()
         self.assertEqual(again.parse_line('user joe')[0], 'user joe')
+
+
+class GecosNameTests(_ArchiveFixture, unittest.TestCase):
+    """The full names of the people with accounts are replaced wherever
+    they stand, and nothing else of their GECOS fields is."""
+
+    GECOS = {
+        'sos_commands/getent/getent_passwd':
+            'root:x:0:0:root:/root:/bin/bash\n'
+            'dbus:x:81:81:System message bus:/:/sbin/nologin\n'
+            'dmurphy:x:1000:1000:Dade Murphy,12,555-0100,,B:/home/dmurphy:'
+            '/bin/bash\n'
+            'jenkins:x:1002:1002:Jenkins:/var/lib/jenkins:/bin/false\n'
+            'svcbackup:x:1003:1003:Backup Service Account:/:/bin/false\n'
+            'joey:x:1004:1004:joey pardella:/home/joey:/bin/bash\n'
+            # products that service accounts run
+            'gitlab-runner:x:1005:1005:GitLab Runner:/home/gitlab-runner:'
+            '/bin/bash\n'
+            'tomcat:x:1006:1006:Apache Tomcat:/opt/tomcat:/bin/false\n'
+            'rhel:x:1007:1007:Red Hat:/home/rhel:/bin/bash\n'
+            'awx:x:1008:1008:Ansible Automation Platform:/var/lib/awx:'
+            '/bin/bash\n'
+            'nobody:x:65534:65534:Kernel Overflow User:/:/sbin/nologin\n',
+        'sos_commands/login/lslogins':
+            '  UID USER       PROC PWD-LOCK PWD-DENY  LAST-LOGIN GECOS\n'
+            '    0 root        151        0        0       11:20 root\n'
+            ' 1001 klibby        0        0        0             '
+            "Kate O'Brien-Libby,Room 101\n"
+            ' 1003 svcbackup     0        0        1             '
+            'Backup Service Account\n',
+    }
+
+    def test_full_names_in_gecos_are_keywords(self):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        root = join(workdir, 'sosreport-gibson')
+        for name, content in self.GECOS.items():
+            os.makedirs(os.path.dirname(join(root, name)), exist_ok=True)
+            with open(join(root, name), 'w', encoding='utf-8') as f:
+                f.write(content)
+        archive = SoSReportArchive(root, workdir, False, 'keep')
+        archive.extracted_path = root
+        archive.is_extracted = True
+        prepper = UsernamePrepper(SoSOptions(usernames=[]))
+        # the full name alone: not a room, a phone, a name of one word, a
+        # service account's, the product it runs or a system account's
+        # a name that holds the login is a person's too
+        self.assertEqual(prepper.get_items_for_map('keyword', archive),
+                         ['Dade Murphy', "Kate O'Brien-Libby",
+                          'joey pardella'])
+        self.assertEqual(prepper.regex_items['keyword'],
+                         {'Dade Murphy', "Kate O'Brien-Libby",
+                          'joey pardella'})
+
+    def test_full_name_is_replaced_and_room_and_phone_stay(self):
+        files = dict(self.GECOS)
+        files.update({
+            'var/log/messages': 'Dade Murphy (room 12, ext 555-0100, wing '
+                                'B) at 12:00; kate o\'brien-libby too\n',
+            'sos_logs/sos.log': 'quiet\n'})
+        workdir, root = self._fixture(files)
+        cleaner, _ = _run_cleaner(self, join(workdir, 'run'), root,
+                                  False)
+        with open(join(root, 'var/log/messages'), encoding='utf-8') as f:
+            line = f.read()
+        keywords = {p.map_file_key: p.mapping for p in cleaner.parsers}[
+            'keyword_map']
+        dade, kate = (keywords.get(name) for name in
+                      ('Dade Murphy', "Kate O'Brien-Libby"))
+        self.assertEqual(line, f"{dade} (room 12, ext 555-0100, wing B) at "
+                               f"12:00; {kate} too\n")
+        with open(join(root, 'sos_commands/getent/getent_passwd'),
+                  encoding='utf-8') as f:
+            passwd = f.read().splitlines()
+        self.assertEqual(passwd[0], 'root:x:0:0:root:/root:/bin/bash')
+        self.assertTrue(passwd[2].endswith(',12,555-0100,,B:/home/'
+                                           f"{passwd[2].split(':')[0]}:"
+                                           '/bin/bash'))
+        self.assertNotIn('Dade', passwd[2])
+        self.assertNotIn('pardella', '\n'.join(passwd))
+
+
+class UsernameTests(unittest.TestCase):
+    """A name given with --usernames as user@domain or DOMAIN\\user has its
+    login name replaced too; what the OS calls itself in os-release, and
+    the cloud images' default users, are no usernames."""
+
+    OS_RELEASE = ('NAME="Gibson OS"\nID=gibsonos\nID_LIKE="rhel centos"\n'
+                  'VERSION_ID=9\n')
+    LASTLOG = ('Username         Port     From       Latest\n'
+               'gibsonos         pts/0    10.0.0.1   Mon Nov 16 10:00\n'
+               'fedora           pts/1    10.0.0.1   Mon Nov 16 10:00\n'
+               'samantha         pts/2    10.0.0.1   Mon Nov 16 10:00\n')
+    FILES = {
+        'etc/os-release': OS_RELEASE,
+        'sos_commands/login/lastlog_-u_1000-60000': LASTLOG,
+        'var/log/secure': 'session opened for user gibsonos\n'
+                          'session opened for user fedora\n'
+                          'session opened for user samantha\n'
+                          'home /home/eugene /home/plague /home/joe\n'
+                          'ID_LIKE rhel centos\n',
+    }
+
+    def _clean(self, **opts):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        cleaner, parsers = _in_place_cleaner(self, workdir, start=False,
+                                             quiet=True, **opts)
+        target = join(workdir, 'target')
+        _write_tree(target, self.FILES)
+        cleaner.set_target_path(target)
+        cleaner.execute()
+        cleaner.finalize()
+        cleaned = {}
+        for name in ('etc/os-release', 'var/log/secure'):
+            with open(join(target, name), encoding='utf-8') as f:
+                cleaned[name] = f.read().splitlines()
+        return cleaner, cleaned, parsers['username_map'].mapping
+
+    def test_the_os_names_and_the_login_names_given(self):
+        cleaner, cleaned, users = self._clean(usernames=[
+            'ELLINGSON\\eugene', 'plague@ellingson.com', 'joe@ellingson.com'])
+        self.assertEqual(cleaned['etc/os-release'],
+                         self.OS_RELEASE.splitlines())
+        secure = cleaned['var/log/secure']
+        self.assertEqual(secure[0], 'session opened for user gibsonos')
+        self.assertEqual(secure[1], 'session opened for user fedora')
+        self.assertEqual(secure[2], 'session opened for user '
+                                    f"{users.get('samantha')}")
+        self.assertRegex(users.get('samantha'), r'^obfuscateduser\d+$')
+        # the login name alone of each name given, short as it may be
+        self.assertEqual(secure[3], 'home ' + ' '.join(
+            f"/home/{users.get(name)}" for name in ('eugene', 'plague',
+                                                    'joe')))
+        self.assertNotIn('joe', ' '.join(secure))
+        self.assertEqual(secure[4], 'ID_LIKE rhel centos')
+        for name in ('gibsonos', 'fedora', 'rhel', 'centos'):
+            self.assertNotIn(name, users.dataset)
+            self.assertIn(name, cleaner.kept_usernames)
+        # an owner of that name, with the id of a person, keeps it too
+        ledger = cleaner.dress_ledger(MemberLedger())
+        self.assertEqual(ledger.written_name('gibsonos', FIRST_USER_ID),
+                         'gibsonos')
+        self.assertEqual(ledger.written_name('GIBSONOS', FIRST_USER_ID), '')
+
+    def test_an_os_name_given_by_name_is_replaced(self):
+        cleaner, cleaned, users = self._clean(usernames=['gibsonos'])
+        self.assertNotIn('gibsonos', cleaner.kept_usernames)
+        value = users.get('gibsonos')
+        self.assertRegex(value, r'^obfuscateduser\d+$')
+        self.assertIn(f"ID={value}", cleaned['etc/os-release'])
+        self.assertEqual(cleaned['var/log/secure'][0],
+                         f"session opened for user {value}")
+
+    def test_an_os_name_one_node_has_is_kept_in_every_node(self):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        outer = join(workdir, 'sos-collector-gibson')
+        os.makedirs(join(outer, 'sos_logs'))
+        with open(join(outer, 'sos_logs/sos.log'), 'w',
+                  encoding='utf-8') as f:
+            f.write('collected\n')
+        # the user is read in the first node, the OS name in the second
+        lastlog = 'sos_commands/login/lastlog_-u_1000-60000'
+        for node, files in (('acidburn', {lastlog: self.LASTLOG}),
+                            ('zerocool', {'etc/os-release': self.OS_RELEASE})):
+            root = join(workdir, f"sosreport-{node}")
+            _write_tree(root, files)
+            with tarfile.open(join(outer, f"sosreport-{node}.tar.xz"),
+                              'w:xz') as tar:
+                tar.add(root, arcname=os.path.basename(root))
+            shutil.rmtree(root)
+        cleaner, parsers = _in_place_cleaner(self, join(workdir, 'run'),
+                                             start=False, quiet=True, jobs=1)
+        cleaner.set_target_path(outer)
+        _, tarballs = cleaner.execute()
+        cleaner.finalize()
+        self.assertEqual(len(tarballs), 2)
+        self.assertNotIn('gibsonos', parsers['username_map'].mapping.dataset)
+        found = []
+        for tarball in tarballs:
+            with tarfile.open(tarball) as tar:
+                found.extend(tar.extractfile(member).read().decode()
+                             for member in tar.getmembers()
+                             if member.name.endswith('/etc/os-release'))
+        self.assertEqual(found, [self.OS_RELEASE])

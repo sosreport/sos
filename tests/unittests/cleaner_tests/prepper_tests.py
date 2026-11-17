@@ -24,7 +24,8 @@ from sos.cleaner.preppers.keywords import KeywordPrepper
 from sos.cleaner.preppers.usernames import UsernamePrepper
 from sos.cleaner.archives.sos import SoSReportArchive
 from sos.options import SoSOptions
-from tests.unittests.cleaner_tests.cleaner_utils import _in_place_cleaner
+from tests.unittests.cleaner_tests.cleaner_utils import (_in_place_cleaner,
+                                                         _write_tree)
 
 
 class PrepperTests(unittest.TestCase):
@@ -131,11 +132,13 @@ class PrepperTests(unittest.TestCase):
                 ('web01.lon.gibson.example', 'gibson.example'),
                 ('a.b.c.razor.de', 'razor.de')):
             with self.subTest(name=name):
-                _, items = self._host_items(
+                prepper, items = self._host_items(
                     {'sos_commands/host/hostname_-f': name})
                 self.assertEqual(items,
                                  [name.split('.', maxsplit=1)[0], domain,
                                   name])
+                # loaded whole, so co.uk is never a domain of its own
+                self.assertIn(domain, prepper.domains['hostname'])
 
     def test_hosts_file_gives_the_names_of_real_hosts(self):
         _, items = self._host_items({'etc/hosts': (
@@ -1079,6 +1082,40 @@ class PrepSourceReadingTests(unittest.TestCase):
                             'username', archive)
                     self.assertIn('acidburn', users)
 
+    def test_full_names_from_last_are_usernames(self):
+        prepper = UsernamePrepper(SoSOptions(usernames=[]))
+        items = prepper.get_items_for_map('username', PrepperTests._report({
+            'sos_commands/login/last_-F_-w':
+                'cerealkiller pts/0  10.0.0.5  Sun Nov 15 10:01:02 2026'
+                '   still logged in\n',
+            'sos_commands/login/last_-F':
+                'acidburn pts/1  10.0.0.6  Sun Nov 15 10:01:02 2026'
+                '   still logged in\n',
+        }))
+        self.assertIn('cerealkiller', items)
+        self.assertIn('acidburn', items)
+
+    def test_a_long_name_is_found_as_ps_and_w_cut_it(self):
+        parser = SoSUsernameParser(config={})
+        for name in ('CrashOverride', 'phantom_phreak', 'acidburn',
+                     'acidburnout', 'cerealkiller', 'cerealkilled'):
+            parser.mapping.add(name)
+        parser.generate_item_regexes()
+        get = parser.mapping.get
+        crash, phreak = get('CrashOverride'), get('phantom_phreak')
+        self.assertEqual(
+            parser.parse_line('crashov+  1234  0.0 bash; crashove pts/0; '
+                              'phantom+ 99; phantom_ pts/1 phantom_phreak')[0],
+            f"{crash}  1234  0.0 bash; {crash} pts/0; {phreak} 99; "
+            f"{phreak} pts/1 {phreak}")
+        # a name of its own keeps its value, and a form two names are cut
+        # short to is left as written
+        line = 'acidburn acidbur+ cerealki cerealk+ cerealkiller'
+        self.assertEqual(
+            parser.parse_line(line)[0],
+            f"{get('acidburn')} {get('acidburnout')} cerealki cerealk+ "
+            f"{get('cerealkiller')}")
+
     def test_tarball_cut_short_gives_no_content(self):
         with tempfile.TemporaryDirectory() as workdir:
             root = self._report(workdir)
@@ -1100,11 +1137,23 @@ class PrepSourceReadingTests(unittest.TestCase):
             path = join(workdir, 'keywords')
             with open(path, 'wb') as f:
                 # with the byte order mark an editor may write first
-                f.write(b'\xef\xbb\xbfacidburn \n\n  zero cool\ncl\xe9\n')
+                f.write(b'\xef\xbb\xbfacidburn \n\n  zero cool\ncl\xc3\xa9\n')
             prepper = KeywordPrepper(SoSOptions(
                 keywords=['gibson'], keyword_file=path))
             self.assertEqual(prepper.get_items_for_map('keyword', None),
-                             ['gibson', 'acidburn', 'zero cool', 'cl\ufffd'])
+                             ['gibson', 'acidburn', 'zero cool', 'cl\xe9'])
+            # as Windows editors save "Unicode" text
+            for encoding in ('utf-16', 'utf-32', 'utf-16-be', 'utf-32-be'):
+                with self.subTest(encoding=encoding):
+                    with open(path, 'wb') as f:
+                        if encoding.endswith('-be'):
+                            f.write('\ufeff'.encode(encoding))
+                        f.write('M\xfcller\r\nphreak\r\n'.encode(encoding))
+                    prepper = KeywordPrepper(SoSOptions(
+                        keywords=[], keyword_file=path))
+                    self.assertEqual(
+                        prepper.get_items_for_map('keyword', None),
+                        ['M\xfcller', 'phreak'])
 
     def test_keyword_file_that_cannot_be_read_is_an_error(self):
         with tempfile.TemporaryDirectory() as workdir:
@@ -1115,3 +1164,60 @@ class PrepSourceReadingTests(unittest.TestCase):
                         _in_place_cleaner(self, join(workdir, str(number)),
                                           start=False, keyword_file=path)
                     self.assertIn('--keyword-file', str(err.exception))
+
+    def test_keyword_file_that_is_not_text_is_an_error(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = join(workdir, 'keywords')
+            # Latin-1, and UTF-16 with no byte order mark
+            for number, content in enumerate((
+                    b'acidburn\nM\xfcller\n',
+                    'phreak\n'.encode('utf-16-le'))):
+                with self.subTest(content=content):
+                    with open(path, 'wb') as f:
+                        f.write(content)
+                    with self.assertRaises(Exception) as err:
+                        _in_place_cleaner(self, join(workdir, str(number)),
+                                          start=False, keyword_file=path)
+                    self.assertIn(f"--keyword-file {path}: byte ",
+                                  str(err.exception))
+
+    def test_listed_values_are_taken_without_the_space_around_them(self):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        # as --keywords 'gibson, plague' and sos.conf's lists give them
+        cleaner, parsers = _in_place_cleaner(
+            self, workdir, start=False, quiet=True,
+            keywords=['gibson', ' plague', ' '],
+            usernames=['dade', ' kate '],
+            domains=[' ellingson.example', '.razor.example',
+                     'initech.example.'])
+        self.assertEqual(cleaner.opts.keywords, ['gibson', 'plague'])
+        self.assertEqual(cleaner.opts.usernames, ['dade', 'kate'])
+        self.assertEqual(cleaner.opts.domains, ['ellingson.example',
+                                                'razor.example',
+                                                'initech.example'])
+        target = join(workdir, 'target')
+        _write_tree(target, {
+            'var/log/messages': 'plague at /home/kate on '
+                                'www.razor.example\n',
+            'sos_logs/sos.log': 'quiet\n'})
+        cleaner.set_target_path(target)
+        cleaner.execute()
+        cleaner.finalize()
+        with open(join(target, 'var/log/messages'), encoding='utf-8') as f:
+            line = f.read()
+        for map_key, item in (('keyword_map', 'plague'),
+                              ('username_map', 'kate'),
+                              ('hostname_map', 'www.razor.example')):
+            self.assertNotIn(item, line)
+            self.assertIn(parsers[map_key].mapping.get(item), line)
+
+    def test_a_domain_with_an_empty_label_is_refused(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            for number, domain in enumerate(('ellingson..example', '.',
+                                             'razor')):
+                with self.subTest(domain=domain):
+                    with self.assertRaises(Exception) as err:
+                        _in_place_cleaner(self, join(workdir, str(number)),
+                                          start=False, domains=[domain])
+                    self.assertIn('--domains', str(err.exception))

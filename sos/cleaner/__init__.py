@@ -41,6 +41,7 @@ from sos.cleaner.engine.pipeline import NodePipeline
 from sos.cleaner.engine.workers import WorkerPool
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser
+from sos.cleaner.preppers.keywords import read_keyword_file
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
 from sos.cleaner.parsers.keyword_parser import SoSKeywordParser
 from sos.cleaner.parsers.username_parser import SoSUsernameParser
@@ -139,9 +140,10 @@ def _prep_material(parsers, archive, prepper):
     """Read what ``prepper`` gives each of ``parsers`` for ``archive``,
     ahead of the allocation round that feeds it to the maps.
 
-    :returns:   ``{parser name: (files, items, regex_items)}``: the files
-                to parse as ``[(path, content), ...]``, the items in
-                seeding order, and the regex items
+    :returns:   ``{parser name: (files, items, regex_items, domains)}``:
+                the files to parse as ``[(path, content), ...]``, the items
+                in seeding order, the regex items, and those of the items
+                that are domains
     :rtype:     ``dict``
     """
     material = {}
@@ -154,7 +156,8 @@ def _prep_material(parsers, archive, prepper):
                 files.append((_file, content))
         items = prepper.sort_items(
             pname, prepper.get_items_for_map(pname, archive))
-        material[pname] = (files, items, sorted(prepper.regex_items[pname]))
+        material[pname] = (files, items, sorted(prepper.regex_items[pname]),
+                           frozenset(prepper.domains.get(pname, ())))
     return material
 
 
@@ -444,11 +447,16 @@ class SoSCleaner(SoSComponent):
             globals()[cls_name](*parser_args)
             for cls_name in parser_names
         ]
+        given = set(self.opts.usernames)
+        given.update(UsernamePrepper.bare_name(name)
+                     for name in self.opts.usernames)
         for _parser in self.parsers:
             if _parser.map_file_key == 'username_map':
                 # one character is no name to replace wherever it stands
                 _parser.mapping.given_items = frozenset(
-                    name for name in self.opts.usernames if len(name) > 1)
+                    name for name in given if len(name) > 1)
+        self.kept_usernames = set()
+        self.keep_usernames(UsernamePrepper.skip_list)
         # how much of each map the mapping file filled
         self.loaded_sizes = _dataset_sizes(self.parsers)
         self.report_discarded_sections()
@@ -732,26 +740,41 @@ third party.
 
     def review_parser_values(self):
         """Check any values passed to the parsers via the commandline:
+        - Take --keywords, --usernames and --domains values without the
+          space around them, as 'a, b' gives ' b', which would be found
+          only after a space.
         - For the --domains option, ensure that they are valid for the parser
-          in question.
+          in question: '.example.com', as krb5 writes a domain, is
+          'example.com', and a value with an empty label is refused.
         - Convert --skip-cleaning-files from globs to regular expressions.
-        - A --keyword-file that cannot be read would leave its keywords in
-          the archive without a word said, so it is an error.
+        - A --keyword-file that cannot be read, or read as text, would
+          leave its keywords in the archive without a word said, so it is
+          an error.
         """
+        for opt in ('keywords', 'usernames', 'domains'):
+            setattr(self.opts, opt, [value.strip() for value in
+                                     getattr(self.opts, opt) if value.strip()])
+        self.opts.domains = [_dom.strip('.') for _dom in self.opts.domains]
         for _dom in self.opts.domains:
-            if len(_dom.split('.')) < 2:
+            if '.' not in _dom or '' in _dom.split('.'):
                 raise Exception(
                     f"Invalid value '{_dom}' given: --domains values must be "
                     "actual domains"
                 )
         if self.opts.keyword_file:
             try:
-                with open(self.opts.keyword_file, 'rb'):
-                    pass
+                read_keyword_file(self.opts.keyword_file)
             except OSError as err:
                 raise Exception(
                     f"Cannot read --keyword-file {self.opts.keyword_file}: "
                     f"{err.strerror}"
+                ) from err
+            except UnicodeDecodeError as err:
+                raise Exception(
+                    f"Cannot read --keyword-file {self.opts.keyword_file}: "
+                    f"byte {err.start} is not {err.encoding} text. The file "
+                    "must be UTF-8, or UTF-16 or UTF-32 with a byte order "
+                    "mark"
                 ) from err
         self.opts.skip_cleaning_files = [fnmatch.translate(p) for p in
                                          self.opts.skip_cleaning_files]
@@ -1485,7 +1508,7 @@ third party.
         for _parser in self.parsers:
             _parser.mapping.initializing = True
             pname = _parser_kind(_parser)
-            files, map_items, regex_items = found[pname]
+            files, map_items, regex_items, domains = found[pname]
             _parser.mapping.mark_known(regex_items)
             for _file, content in files:
                 self.log_debug(f"Prepping {pname} parser with file {_file} "
@@ -1506,7 +1529,10 @@ third party.
                                f"{archive.ui_name}")
                 sizes = _dataset_sizes([_parser])
                 for item in map_items:
-                    _parser.mapping.add(item)
+                    if item in domains:
+                        _parser.mapping.add_domain(item)
+                    else:
+                        _parser.mapping.add(item)
                 self.note_first_seen([_parser], sizes, archive,
                                      prepper=prepper.name)
                 self.short_names.update(
@@ -1620,6 +1646,9 @@ third party.
             for prepper in self.get_preppers()
             for archive in self.report_paths
         ]
+        for prepper, _, _ in prepped:
+            if isinstance(prepper, UsernamePrepper):
+                self.keep_usernames(prepper.os_names)
         sizes = _dataset_sizes(self.parsers)
         with self.locked_round():
             self._reserve_prep_items(prepped)
@@ -1629,6 +1658,22 @@ third party.
         self._prep_load_auditlogs()
         self.main_archive.set_parsers(self.parsers)
         self.warn_of_short_names(sizes)
+
+    def keep_usernames(self, names):
+        """Have the username map give ``names`` no value, in any case,
+        unless the user named one with --usernames, and keep them as they
+        are as owners. Every archive's names are kept before any is fed
+        to the map: one node's user 'fedora' would rewrite the OS name in
+        all of them.
+
+        :param names:   The names, in lower case
+        :type names:    ``iterable``
+        """
+        given = {name.lower() for name in self.opts.usernames}
+        self.kept_usernames.update(set(names) - given)
+        for parser in self.parsers:
+            if parser.map_file_key == 'username_map':
+                parser.mapping.kept_names = frozenset(self.kept_usernames)
 
     def _reserve_prep_items(self, prepped):
         """Tell each map the real items the preppers are about to feed it,
@@ -1643,7 +1688,7 @@ third party.
             pname = _parser_kind(parser)
             real = []
             for _, _, found in prepped:
-                files, items, _ = found[pname]
+                files, items = found[pname][:2]
                 real.extend(items)
                 for _, content in files:
                     for line in content.splitlines():
@@ -2353,7 +2398,7 @@ third party.
         :returns:   ``ledger``
         """
         ledger.obfuscate = self.owner_name
-        ledger.kept_names = set(UsernamePrepper.skip_list)
+        ledger.kept_names = set(self.kept_usernames)
         ledger.prepare_names()
         return ledger
 

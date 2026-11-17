@@ -103,7 +103,118 @@ class SoSHostnameMap(SoSMap):
         self.hosts = {}
         # short names the preppers found to be hosts of the report itself
         self._known_names = set()
+        # set by add_domain() while it gives a domain its value
+        self._loading_domain = False
+        # each key in lower case, to the key: names are looked up in any
+        # case, and those a mapping file has in another are found too
+        self._lowered = {}
         super().__init__(*args, **kwargs)
+
+    def insert_to_dataset(self, item, value):
+        super().insert_to_dataset(item, value)
+        self._lowered.setdefault(item.lower(), item)
+
+    def add(self, item):
+        """Give ``item`` a value, stored under its lower case form, so that
+        one value serves it in every case and the case it is first seen in
+        does not decide what is stored, see ``known()``. A domain written
+        as a DN is stored in its dotted form only.
+        """
+        value = self.known(item)
+        if value is not None:
+            return value
+        labels = self._dn_labels(item)
+        if labels is not None:
+            self.add_domain('.'.join(labels))
+            value = self.known(item)
+            return item if value is None else value
+        lowered = item.lower()
+        value = super().add(lowered)
+        if value == lowered:
+            return item
+        return self._in_case_of(item, value)
+
+    @staticmethod
+    def _in_case_of(item, value):
+        """``value`` written in upper case where ``item``, a name with a
+        domain, is, and in lower case otherwise. A short name has its
+        value in every case.
+        """
+        if '.' in item and item.isupper():
+            return value.upper()
+        return value.lower()
+
+    def add_domain(self, domain):
+        """Give ``domain``, a domain the report's configuration names, its
+        value as a domain: loaded whole, under one counter, so that no
+        label of it is taken for a host's name and nothing above it is
+        loaded. Under 'cloud.example.com' loaded so, 'cloud' is no host
+        word, and under 'ellingson.co.uk', 'co.uk' is no domain.
+
+        :param domain:  The domain, in any case
+        :type domain:   ``str``
+
+        :returns:       Its value, or ``domain`` when it has no two labels
+        :rtype:         ``str``
+        """
+        domain = domain.rstrip('.')
+        if '.' not in domain or '' in domain.split('.'):
+            return domain
+        self._loading_domain = True
+        try:
+            return self.add(domain.lower())
+        finally:
+            self._loading_domain = False
+
+    def known(self, item):
+        """The value of ``item`` in any case, see ``_in_case_of()``:
+        'CORP.INITECH.COM' gets the value of 'corp.initech.com'. A domain
+        written as an LDAP DN gets the value of its dotted form, written as
+        a DN.
+        """
+        labels = self._dn_labels(item)
+        if labels is not None:
+            value = self.known('.'.join(labels))
+            return None if value is None else self._as_dn(item, value)
+        value = self.dataset.get(item)
+        if value is None:
+            key = self._lowered.get(item.lower())
+            if key is None:
+                return None
+            value = self._in_case_of(item, self.dataset[key])
+        return value
+
+    # one component of a domain written as an LDAP DN, as 'dc=initech'
+    _dn_part_re = re.compile(r'dc=([a-z0-9-]+)', re.I)
+    _dn_sep_re = re.compile(r'\s*,\s*')
+
+    def _dn_labels(self, item):
+        """The labels of the domain ``item`` writes as the components of
+        an LDAP DN, as 'dc=ad,dc=initech,dc=com' does, else None.
+        """
+        if ',' not in item:
+            return None
+        parts = self._dn_sep_re.split(item)
+        matches = [self._dn_part_re.fullmatch(part) for part in parts]
+        if not all(matches):
+            return None
+        return [match.group(1) for match in matches]
+
+    def _as_dn(self, item, value):
+        """``value``, a domain or a name in one, written as ``item`` writes
+        its domain as a DN: label by label, with its attribute and its
+        separator.
+        """
+        sep = self._dn_sep_re.search(item).group()
+        return sep.join(f"{item[:3]}{label}" for label in value.split('.'))
+
+    def _loaded_dn(self, item):
+        """Whether ``item`` writes, as a DN, a loaded domain or one under
+        it, which a DN found in a file is given a value for.
+        """
+        labels = self._dn_labels(item)
+        return labels is not None and \
+            self.domain_name_in_loaded_domains('.'.join(labels).lower())
 
     def mark_known(self, items):
         for item in items:
@@ -150,6 +261,8 @@ class SoSHostnameMap(SoSMap):
         return item
 
     _host_re = re.compile(r'^host(\d+)$')
+    # the value of a host's name, as against a domain's
+    _host_value_re = re.compile(r'(?:host\d+|unknown)\.')
     _domain_re = re.compile(r'^obfuscateddomain(\d+)')
     # a domain entry's value: obfuscateddomainN.tld
     _domain_value_re = re.compile(r'^(obfuscateddomain\d+)\.([^.]+)$')
@@ -283,12 +396,14 @@ class SoSHostnameMap(SoSMap):
 
     def candidate(self, item):
         _, item, _ = self._strip_edges(item)
-        if item in self.dataset:
+        if self.known(item) is not None:
             return None
+        if self._dn_labels(item) is not None:
+            return item.lower() if self._loaded_dn(item) else None
         split = self._split_name(item)
-        if split is None or split[0] in self.dataset:
+        if split is None or self.known(split[0]) is not None:
             return None
-        return split[0]
+        return split[0].lower()
 
     def _split_name_prefix(self, item):
         """Split a word of ``filename_prefixes`` and its separator off the
@@ -323,8 +438,13 @@ class SoSHostnameMap(SoSMap):
         # in the returned string to not mangle the string replacement in the
         # context of the file or filename
         prefix, item, suffix = self._strip_edges(item)
-        if item in self.dataset:
-            return prefix + self.dataset[item] + suffix
+        value = self.known(item)
+        if value is not None:
+            return prefix + value + suffix
+        if self._dn_labels(item) is not None:
+            if self._loaded_dn(item):
+                item = super().get(item)
+            return prefix + item + suffix
         split = self._split_name(item)
         if split is None:
             # no match => return the original string with optional
@@ -346,8 +466,10 @@ class SoSHostnameMap(SoSMap):
         if len(host) == 1:
             # we have a shortname for a host
             return self.sanitize_short_name(host[0].lower())
-        if len(host) == 2:
-            # we have just a domain name, e.g. example.com
+        if len(host) == 2 or self._loading_domain or \
+                '.'.join(host[:-1]).lower() in self._domains:
+            # a domain, e.g. example.com, or one the configuration names,
+            # loaded whole, in this case or another
             ob_item = self.sanitize_domain(host)
         else:
             # we have an FQDN, e.g. foo.example.com
@@ -359,6 +481,13 @@ class SoSHostnameMap(SoSMap):
                 # 'www.myhost.example.com' with 'myhost.example.com' known
                 # keeps the value of 'myhost.example.com'
                 ob_item = f'{hostname.lower()}.{known}'
+            elif known and self._host_value_re.match(known.lower()):
+                # a name under a host's, as 'smtp.myhost.example.com', is
+                # written under that host's value, a common word as it is
+                label = hostname.lower()
+                if label not in self.common_words:
+                    label = self.sanitize_short_name(label)
+                ob_item = f'{label}.{known.lower()}'
             else:
                 # obfuscate the short name
                 if len(hostname) > 2:

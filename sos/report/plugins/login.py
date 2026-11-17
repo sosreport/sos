@@ -17,7 +17,8 @@ class Login(Plugin, IndependentPlugin):
     profiles = ('system', 'identity')
 
     def setup(self):
-        self.add_cmd_output("last -F", root_symlink="last")
+        # -w, or last writes a user name longer than 8 characters cut short
+        self.add_cmd_output("last -F -w", root_symlink="last")
         self.add_cmd_output([
             "last -F reboot",
             "last -F shutdown",
