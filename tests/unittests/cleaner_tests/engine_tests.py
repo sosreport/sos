@@ -10,6 +10,7 @@ import ast
 import codecs
 import errno
 import grp
+import json
 import lzma
 import os
 import pwd
@@ -26,6 +27,7 @@ import sos.utilities
 from sos.cleaner import SoSCleaner
 from sos.cleaner.archives.members import FIRST_USER_ID
 from sos.cleaner.exceptions import CleanerFatalError
+from sos.cleaner.archives import MANIFEST
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.mappings.ip_map import SoSIPMap
@@ -76,8 +78,9 @@ class PassOneScanTests(_ArchiveFixture, unittest.TestCase):
         self.assertEqual(files['etc/hosts'],
                          ('scan', tuple(p for p in (
                              'hostname_map', 'ip_map', 'ipv6_map', 'mac_map',
-                             'keyword_map', 'username_map'))))
+                             'keyword_map', 'username_map')), ()))
         self.assertNotIn('ip_map', files['installed-rpms'].parsers)
+        self.assertEqual(files['installed-rpms'].lookups, ('ip_map',))
         self.assertNotIn('etc/remote-host', files)
 
     def _assert_candidate_matches_get(self, new_map, items, in_name=False):
@@ -147,20 +150,6 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         return cleaner, {p.map_file_key: p.mapping for p in cleaner.parsers}
 
     @staticmethod
-    def _misses(cleaner):
-        """Every ``pass_two_misses`` written to the manifest, in order."""
-        section = cleaner.cleaner_md.add_section.return_value
-        return [call.args[1] for call in section.add_field.call_args_list
-                if call.args[0] == 'pass_two_misses']
-
-    @staticmethod
-    def _tree(root):
-        tree = {}
-        for path, state in _ArchiveFixture._snapshot(root).items():
-            tree[os.path.relpath(path, root)] = state
-        return tree
-
-    @staticmethod
     def _read(path):
         with open(path, encoding='utf-8') as f:
             return f.read()
@@ -186,15 +175,43 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         self.assertEqual(self._misses(cleaner), [{}])
 
     def test_cleaning_a_cleaned_report_again_adds_nothing(self):
-        workdir, root = self._fixture(self.FILES)
+        workdir, root = self._fixture(
+            {**self.FILES, MANIFEST: '{"components": {"report": {}}}'})
         cleaner, maps = self._clean(workdir, root)
         found = {key: dict(_map.dataset) for key, _map in maps.items()}
         self.assertTrue(found['hostname_map'] and found['ip_map'])
+        # the cleaning is noted, for the run below to see
+        with open(join(root, MANIFEST), encoding='utf-8') as manifest:
+            self.assertEqual(
+                json.load(manifest)['components']['cleaner']['cleaned_by'],
+                'sos clean')
         cleaned = self._snapshot(root)
         self._clean_with(cleaner, root)
         self.assertEqual({key: dict(_map.dataset)
                           for key, _map in maps.items()}, found)
         self.assertEqual(self._snapshot(root), cleaned)
+        self.assertEqual(self._misses(cleaner), [{}, {}])
+        cleaner.finalize()
+
+    def test_a_real_address_equal_to_an_earlier_value_gets_its_own(self):
+        workdir, root = self._fixture(self.FILES)
+        cleaner, maps = self._clean(workdir, root)
+        fake = maps['ip_map'].dataset['10.0.0.1']
+        mac = maps['mac_map'].dataset['52:54:00:12:34:56']
+        # a report sos clean has not cleaned, whose own addresses are the
+        # values the first one's were given
+        other = join(workdir, 'sosreport-other')
+        os.makedirs(join(other, 'etc'))
+        with open(join(other, 'etc/hosts'), 'w', encoding='utf-8') as f:
+            f.write(f"10.0.0.1 and {fake}\nlink/ether {mac} brd\n")
+        self._clean_with(cleaner, other)
+        own = maps['ip_map'].dataset[fake]
+        own_mac = maps['mac_map'].dataset[mac]
+        self.assertNotIn(own, ('10.0.0.1', fake))
+        self.assertNotIn(own_mac, ('52:54:00:12:34:56', mac))
+        with open(join(other, 'etc/hosts'), encoding='utf-8') as f:
+            self.assertEqual(f.read(), f"{fake} and {own}\n"
+                                       f"link/ether {own_mac} brd\n")
         self.assertEqual(self._misses(cleaner), [{}, {}])
         cleaner.finalize()
 
@@ -207,7 +224,7 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         })
         _, maps = self._clean(workdir, root, keep_binary=True)
         hosts = maps['hostname_map']
-        tree = self._tree(root)
+        tree = self._tree_of(root)
         self.assertFalse([path for path in tree if 'example.com' in path])
         self.assertEqual(tree[join(
             'var/log/remote', hosts.get('acid-burn.example.com'))][1],
@@ -687,7 +704,7 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
             os.symlink('../var/log/remote/acid-burn.example.com',
                        join(root, 'etc/remote-host'))
             cleaner, _ = self._clean(workdir, root, jobs=jobs)
-            trees.append(self._tree(root))
+            trees.append(self._tree_of(root))
             sections.append(cleaner.compile_mapping_dict())
             self.assertEqual(self._misses(cleaner), [{}])
         self.assertEqual(trees[0], trees[1])
@@ -695,6 +712,38 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         self.assertFalse([path for path in trees[0] if 'phreak' in path or
                           'acid-burn' in path])
         self.assertNotIn('acid-burn', trees[0]['etc/remote-host'][1])
+
+
+class NameFormTests(_ArchiveFixture, unittest.TestCase):
+    """An address or MAC in a file or directory name is found as in file
+    content, whatever form it is written in there"""
+
+    def test_names_get_the_values_of_the_content(self):
+        workdir, root = self._fixture({
+            'sos_commands/networking/ip_-o_addr':
+                '2: eth0 inet 10.250.7.5/24 brd 10.250.7.255\n'
+                '2: eth0 link/ether 52:54:00:ab:cd:ef\n',
+            'sos_commands/networking/ping_-c_3_10.250.7.5': 'ok\n',
+            'sos_commands/networking/ethtool_-P_52-54-00-AB-CD-EF': 'ok\n',
+            'sos_commands/networking/arp_10.250.7.9': 'ok\n',
+            'var/lib/gibson/10.250.7.5/garbage': 'ok\n',
+        })
+        cleaner = self._cleaner(workdir, start=True)
+        cleaner.generate_parser_item_regexes()
+        _ArchiveFixture._clean_with(cleaner, root)
+        names = '\n'.join(_ArchiveFixture._tree_of(root))
+        maps = {p.map_file_key: p.mapping for p in cleaner.parsers}
+        for real in ('10.250.7', '52:54:00', '52-54-00'):
+            self.assertNotIn(real, names)
+        address = maps['ip_map'].get('10.250.7.5')
+        self.assertIn(f'ping_-c_3_{address}', names)
+        self.assertIn(f'gibson/{address}/garbage', names)
+        self.assertIn(f"ethtool_-P_{maps['mac_map'].get('52:54:00:ab:cd:ef')}",
+                      names)
+        # found only in a name, and given its value in pass one
+        self.assertIn('10.250.7.9', maps['ip_map'].dataset)
+        self.assertEqual(_ArchiveFixture._misses(cleaner), [{}])
+        cleaner.finalize()
 
 
 class ByteOrderMarkTests(_ArchiveFixture, unittest.TestCase):

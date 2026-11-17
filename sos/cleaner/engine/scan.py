@@ -13,6 +13,7 @@ to be handled, and every item each map would have to allocate, with the
 place it is first seen.
 """
 
+import ipaddress
 from collections import namedtuple
 
 # how a file is handled; see SoSObfuscationArchive.classify_file()
@@ -21,7 +22,7 @@ SYMLINK = 'symlink'          # renamed with the other symlinks
 REMOVE = 'remove'            # binary, certificate key or removed certificate
 KEEP = 'keep'                # kept as it is: binary or certificate kept
 PACKED = 'packed'            # a --pack-dir tarball not unpacked
-UNPARSED = 'unparsed'        # every parser skips it: left alone
+UNPARSED = 'unparsed'        # every parser skips it: left alone, name kept
 CERTIFICATE = 'certificate'  # converted to text, then cleaned
 SCAN = 'scan'                # cleaned
 FAILED = 'failed'            # pass one failed on it: removed and counted
@@ -29,14 +30,12 @@ FAILED = 'failed'            # pass one failed on it: removed and counted
 # the actions whose content is cleaned
 CLEANED = (CERTIFICATE, SCAN)
 
-FileAction = namedtuple('FileAction', ('action', 'parsers'))
-FileAction.__doc__ = """How a file is handled, and the keys of the parsers
-that clean it, for ``CLEANED`` actions."""
-
-Proposal = namedtuple('Proposal', ('sections', 'summary'))
-Proposal.__doc__ = """What an allocation round produced: every map's
-section of the mapping file after it, and per map key the items it
-allocated, each with the path it was first seen in."""
+FileAction = namedtuple('FileAction', ('action', 'parsers', 'lookups'),
+                        defaults=((),))
+FileAction.__doc__ = """How a file is handled, and for ``CLEANED`` actions
+the keys of the parsers that clean it, and of those that skip it by their
+own ``parser_skip_files`` and only replace in it what their maps already
+hold, see ``SoSCleanerParser.looking_up_only()``."""
 
 
 class ScanResult():
@@ -68,19 +67,19 @@ class ScanResult():
             for item, position in found.items():
                 self.add(key, item, position)
 
-    def ordered(self, key, test=None, by_length=False):
+    def ordered(self, key, test=None, rank=None):
         """The items found for map ``key``, in order of first position.
 
         :param test:        Take only the items this returns True for
         :type test:         ``callable``
 
-        :param by_length:   Order by length first, then position
-        :type by_length:    ``bool``
+        :param rank:        What orders the items before their position
+        :type rank:         ``callable``
         """
         found = self.items.get(key, {})
         chosen = [item for item in found if test is None or test(item)]
-        if by_length:
-            chosen.sort(key=lambda item: (len(item), found[item], item))
+        if rank is not None:
+            chosen.sort(key=lambda item: (rank(item), found[item], item))
         else:
             chosen.sort(key=lambda item: (found[item], item))
         return chosen
@@ -102,6 +101,19 @@ def _not_domain(item):
     return item.count('.') != 1
 
 
+def _ipv4_nesting(item):
+    """Networks before addresses written with a prefix length, and each
+    shortest prefix first, so that a network is placed inside every
+    network holding it that the same round finds, and an address after
+    them all."""
+    try:
+        written = ipaddress.IPv4Interface(item)
+    except ValueError:
+        return (True, 0)
+    return (written.ip != written.network.network_address,
+            written.network.prefixlen)
+
+
 def allocation_order(result):
     """The candidates in ``result`` in the order an allocation round takes
     them, as ``(map key, item)``: IPv4 items with a prefix length, IPv6
@@ -116,14 +128,15 @@ def allocation_order(result):
 
     :rtype:         ``list``
     """
-    steps = [('ip_map', _network, False), ('ipv6_map', _network, False),
-             ('ip_map', _bare, False), ('ipv6_map', _bare, False),
-             ('hostname_map', _domain, False),
-             ('hostname_map', _not_domain, True), ('mac_map', None, False)]
+    steps = [('ip_map', _network, _ipv4_nesting),
+             ('ipv6_map', _network, None),
+             ('ip_map', _bare, None), ('ipv6_map', _bare, None),
+             ('hostname_map', _domain, None),
+             ('hostname_map', _not_domain, len), ('mac_map', None, None)]
     ordered = {key for key, _, _ in steps}
-    steps.extend((key, None, False)
+    steps.extend((key, None, None)
                  for key in sorted(set(result.items) - ordered))
-    return [(key, item) for key, test, by_length in steps
-            for item in result.ordered(key, test, by_length)]
+    return [(key, item) for key, test, rank in steps
+            for item in result.ordered(key, test, rank)]
 
 # vim: set et ts=4 sw=4 :

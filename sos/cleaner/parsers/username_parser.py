@@ -26,5 +26,9 @@ class SoSUsernameParser(SoSCleanerParser):
     map_file_key = 'username_map'
     map_class = SoSUsernameMap
 
+    def _may_match(self, line):
+        """No line holds a match: the parser has no pattern."""
+        return False
+
     def _parse_line(self, line):
         return line, 0

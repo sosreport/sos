@@ -1,0 +1,353 @@
+# This file is part of the sos project: https://github.com/sosreport/sos
+#
+# This copyrighted material is made available to anyone wishing to use,
+# modify, copy, or redistribute it subject to the terms and conditions of
+# version 2 of the GNU General Public License.
+#
+# See the LICENSE file in the source distribution for further information.
+
+import ipaddress
+import struct
+import time
+import unittest
+
+from sos.cleaner.parsers.ip_parser import SoSIPParser
+from sos.cleaner.parsers.mac_parser import SoSMacParser, with_eui64
+from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser, compact_form
+
+
+class KnownFormTests(unittest.TestCase):
+    """Pass two replaces known items where they are written in other forms
+    than their own, by lookup alone: nothing is given a value there and no
+    miss is counted. Forms that say what they are, as an interface named
+    after its MAC address or chronyc's hex, are also found in pass one."""
+
+    MAC = '52:54:00:12:34:56'
+
+    def _frozen(self, parser, *known):
+        """``parser`` holding the items of the lines ``known``, as pass
+        two runs it."""
+        for line in known:
+            parser.parse_line(line)
+        parser.mapping.freeze()
+        self.addCleanup(parser.mapping.thaw)
+        return parser
+
+    def _assert_cleaned(self, parser, cases):
+        for line, cleaned in cases:
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line)[0], cleaned)
+        self.assertEqual(parser.mapping.misses, {})
+
+    def test_mac_address_forms(self):
+        parser = self._frozen(SoSMacParser(config={}),
+                              f"link/ether {self.MAC} brd",
+                              'link/ether 52:54:00:ab:cd:ef brd')
+        fake = parser.mapping.dataset[self.MAC].replace(':', '')
+        lettered = parser.mapping.dataset['52:54:00:ab:cd:ef'].replace(':', '')
+        self._assert_cleaned(parser, (
+            ('E: ID_NET_NAME_MAC=enx525400123456',
+             f"E: ID_NET_NAME_MAC=enx{fake}"),
+            ('3: wlx525400123456: <BROADCAST>', f"3: wlx{fake}: <BROADCAST>"),
+            ('HWaddr 525400123456 seen', f"HWaddr {fake} seen"),
+            ('MAC: 525400123456', f"MAC: {fake}"),
+            ('MAC: 525400ABCDEE', 'MAC: 525400ABCDEE'),
+            ('BMC MAC 525400ABCDEF', f"BMC MAC {lettered.upper()}"),
+            ('bmc mac 525400abcdef', f"bmc mac {lettered}"),
+            ('2    enp1s0  1     0     525400123456',
+             f"2    enp1s0  1     0     {fake}"),
+            ('mac-address 5254.0012.3456 port',
+             f"mac-address {fake[:4]}.{fake[4:8]}.{fake[8:]} port"),
+            # inside longer runs of hex, not an address
+            ('id 0x525400123456ff', 'id 0x525400123456ff'),
+            ('sum abc525400123456', 'sum abc525400123456'),
+            ('v 1.5254.0012.3456', 'v 1.5254.0012.3456'),
+        ))
+
+    def test_a_mac_address_in_an_interface_name_is_found_in_pass_one(self):
+        parser = SoSMacParser(config={})
+        self.assertEqual(
+            parser.scan_line('E: ID_NET_NAME_MAC=enx525400abcdef'),
+            [('52:54:00:ab:cd:ef', 22)])
+        # the bare digits alone could be anything
+        self.assertEqual(parser.scan_line('HWaddr 525400abcdef'), [])
+        parser.mapping.freeze()
+        self.addCleanup(parser.mapping.thaw)
+        parser.mapping.miss_context = 'udev'
+        parser.parse_line('E: ID_NET_NAME_MAC=enx525400abcdef')
+        self.assertEqual(parser.mapping.misses, {'52:54:00:ab:cd:ef': 'udev'})
+
+    def test_a_dhclient_client_identifier_is_found_and_replaced(self):
+        parser = SoSMacParser(config={})
+        for line, mac, column in (
+                ('option dhcp-client-identifier 1:0:c:29:7c:d1:5e;',
+                 '00:0c:29:7c:d1:5e', 32),
+                ('send dhcp-client-identifier 1:3C:FD:FE:A1:B2:C4;',
+                 '3c:fd:fe:a1:b2:c4', 30)):
+            with self.subTest(line=line):
+                self.assertEqual(parser.scan_line(line), [(mac, column)])
+        fake = parser.mapping.get('00:0c:29:7c:d1:5e')
+        # as dhclient writes it, with no leading zeros, and in upper case
+        # where it was written so
+        self.assertEqual(
+            parser.parse_line('option dhcp-client-identifier '
+                              '1:0:c:29:7c:d1:5e;')[0],
+            'option dhcp-client-identifier 1:' + ':'.join(
+                f"{int(octet, 16):x}" for octet in fake.split(':')) + ';')
+        upper = parser.mapping.get('3c:fd:fe:a1:b2:c4').upper()
+        self.assertEqual(
+            parser.parse_line('send dhcp-client-identifier '
+                              '1:3C:FD:FE:A1:B2:C4;')[0],
+            f"send dhcp-client-identifier 1:{upper};")
+        for line in ('id 1:3c:fd:fe:a1:b2:c3:d4', 'at 2:1:3c:fd:fe:a1:b2:c3',
+                     'v 1:2:3:4:5:6'):
+            with self.subTest(line=line):
+                self.assertEqual(parser.scan_line(line), [])
+
+    def test_a_time_stamp_is_not_a_mac_address(self):
+        parser = SoSMacParser(config={})
+        for line in ('backup-2021-04-23-10-53-02-00.tar',
+                     '2021-04-23-10-53-02-00', '1-52-54-00-12-34-56'):
+            with self.subTest(line=line):
+                self.assertEqual(parser.scan_line(line), [])
+                self.assertEqual(parser.parse_line(line), (line, 0))
+
+    def test_eui64_address_in_a_socket_table(self):
+        parser = self._frozen(SoSMacParser(config={}),
+                              f"link/ether {self.MAC} brd")
+        fake = parser.mapping.dataset[self.MAC]
+        address = ipaddress.IPv6Address('fe80::5054:ff:fe12:3456')
+        faked = ipaddress.IPv6Address(with_eui64(str(address), fake))
+        digits = f"{int(address):032X}"
+        swapped = ''.join(bytes.fromhex(digits[at:at + 8])[::-1].hex().upper()
+                          for at in range(0, 32, 8))
+        fake_digits = f"{int(faked):032X}"
+        fake_swapped = ''.join(
+            bytes.fromhex(fake_digits[at:at + 8])[::-1].hex().upper()
+            for at in range(0, 32, 8))
+        rest = ':0222 00000000000000000000000000000000:0000 07 00000000'
+        self._assert_cleaned(parser, (
+            (f"  12: {swapped}{rest}", f"  12: {fake_swapped}{rest}"),
+            (f"  12: {digits}{rest}", f"  12: {fake_digits}{rest}"),
+        ))
+
+    def test_known_addresses_after_a_hyphen(self):
+        parser = self._frozen(SoSIPParser(config={}),
+                              'inet 10.20.30.71/24 brd 10.20.30.255',
+                              'peer 172.17.1.10')
+        fake = parser.mapping.known('10.20.30.71')
+        other = parser.mapping.known('172.17.1.10')
+        self._assert_cleaned(parser, (
+            ('host-10.20.30.71 is up', f"host-{fake} is up"),
+            ('<primitive id="ip-172.17.1.10-instance_attributes"',
+             f'<primitive id="ip-{other}-instance_attributes"'),
+            ('by-path/ip-10.20.30.71:3260-iscsi-iqn',
+             f"by-path/ip-{fake}:3260-iscsi-iqn"),
+            ('name x.10.20.30.71', f"name x.{fake}"),
+            # a version is never given a value
+            ('kernel-4.18.0.305.el8', 'kernel-4.18.0.305.el8'),
+            ('pkg-1.10.20.30.71', 'pkg-1.10.20.30.71'),
+        ))
+
+    def test_a_known_address_that_ends_an_snmp_oid(self):
+        parser = self._frozen(SoSIPParser(config={}),
+                              'inet 10.20.30.71/24 brd 10.20.30.255')
+        fake = parser.mapping.known('10.20.30.71')
+        self._assert_cleaned(parser, (
+            ('iso.3.6.1.2.1.4.20.1.1.10.20.30.71 = IpAddress: 10.20.30.71',
+             f"iso.3.6.1.2.1.4.20.1.1.{fake} = IpAddress: {fake}"),
+            ('.1.3.6.1.2.1.4.22.1.2.2.10.20.30.71 = Hex-STRING: 52 54',
+             f".1.3.6.1.2.1.4.22.1.2.2.{fake} = Hex-STRING: 52 54"),
+            # as a MIB names it
+            ('IP-MIB::ipNetToMediaPhysAddress.2.10.20.30.71 = STRING: 52:54',
+             f"IP-MIB::ipNetToMediaPhysAddress.2.{fake} = STRING: 52:54"),
+            ('SNMPv2-SMI::mib-2.4.20.1.1.10.20.30.71 = IpAddress: x',
+             f"SNMPv2-SMI::mib-2.4.20.1.1.{fake} = IpAddress: x"),
+            ('IP-MIB::ipAdEntIfIndex.10.20.30.71.5 = INTEGER: 2',
+             'IP-MIB::ipAdEntIfIndex.10.20.30.71.5 = INTEGER: 2'),
+            # four numbers that do not end the OID, and a version's
+            ('iso.3.6.1.2.1.4.20.1.1.10.20.30.71.5 = 1',
+             'iso.3.6.1.2.1.4.20.1.1.10.20.30.71.5 = 1'),
+            ('v 2.10.20.30.71', 'v 2.10.20.30.71'),
+        ))
+
+    def test_addresses_an_ovs_flow_writes_as_numbers(self):
+        ip = self._frozen(SoSIPParser(config={}), 'inet 10.128.2.15/23',
+                          'via 10.128.2.1', 'vip 172.30.0.10')
+        mac = self._frozen(SoSMacParser(config={}), 'ether 52:54:00:11:12:13',
+                           'ether 00:16:3e:11:22:33')
+
+        def number(item):
+            fake = ip.mapping.known(item)
+            return f"0x{int(ipaddress.IPv4Address(fake.split('/')[0])):x}"
+
+        host, router, vip = (number(item) for item in
+                             ('10.128.2.15', '10.128.2.1', '172.30.0.10'))
+        zero_cool, other = (mac.mapping.known(item).replace(':', '')
+                            for item in ('00:16:3e:11:22:33',
+                                         '52:54:00:11:12:13'))
+        self._assert_cleaned(ip, (
+            ('priority=100,ip,reg14=0x2,metadata=0x5 actions=load:0xa80020f'
+             '->NXM_NX_XXREG0[96..127],load:0xa800201->NXM_NX_XXREG0[64..95]',
+             f"priority=100,ip,reg14=0x2,metadata=0x5 actions=load:{host}"
+             f"->NXM_NX_XXREG0[96..127],load:{router}->NXM_NX_XXREG0[64..95]"),
+            ('ct_state=+new+trk,tcp,reg1=0xac1e000a,reg2=0x1bb/0xffff',
+             f"ct_state=+new+trk,tcp,reg1={vip},reg2=0x1bb/0xffff"),
+            ('arp,reg0=0xa800201/0xffffffff actions=set_field:0xac1e000a'
+             '->ip_dst',
+             f"arp,reg0={router}/0xffffffff actions=set_field:{vip}->ip_dst"),
+            # a number that is no register's, and one the map does not know
+            ('cookie=0xa80020f, xreg0=0xa80020f id=0xa80020f reg3=0xa80020e',
+             'cookie=0xa80020f, xreg0=0xa80020f id=0xa80020f reg3=0xa80020e'),
+        ))
+        self._assert_cleaned(mac, (
+            ('actions=load:0x163e112233->NXM_OF_ETH_DST[],'
+             'set_field:0x163e112233->eth_src',
+             f"actions=load:0x{zero_cool.lstrip('0')}->NXM_OF_ETH_DST[],"
+             f"set_field:0x{zero_cool.lstrip('0')}->eth_src"),
+            ('load:0x525400111213->NXM_NX_ARP_SHA[]',
+             f"load:0x{other}->NXM_NX_ARP_SHA[]"),
+            # a number loaded into a field that holds no address
+            ('load:0x163e112233->NXM_NX_REG0[]',
+             'load:0x163e112233->NXM_NX_REG0[]'),
+        ))
+
+    def test_addresses_the_kernel_writes_in_hex(self):
+        parser = self._frozen(SoSIPParser(config={}),
+                              '10.0.2.0/24 dev enp1s0', 'via 10.0.2.2',
+                              'inet 10.0.2.15/24', 'peer 64.250.112.70')
+        net, gateway, host, peer = (
+            bytes(int(p) for p in parser.mapping.known(a).split('/')[0]
+                  .split('.'))
+            for a in ('10.0.2.0/24', '10.0.2.2', '10.0.2.15',
+                      '64.250.112.70'))
+        rest = '\t0003\t0\t0\t100\t00FFFFFF\t0\t0\t0'
+        self._assert_cleaned(parser, (
+            # little endian, as on x86_64
+            (f"enp1s0\t0002000A\t0202000A{rest}",
+             f"enp1s0\t{net[::-1].hex().upper()}\t"
+             f"{gateway[::-1].hex().upper()}{rest}"),
+            # big endian, as on s390x
+            (f"enc1\t0A000200\t0A000202{rest}",
+             f"enc1\t{net.hex().upper()}\t{gateway.hex().upper()}{rest}"),
+            ('   2: 0F02000A:0016 4670FA40:D2F4 01 00000000:00000000',
+             f"   2: {host[::-1].hex().upper()}:0016 "
+             f"{peer[::-1].hex().upper()}:D2F4 01 00000000:00000000"),
+            ('10002: 0F02000A:0016 00000000:0000 0A 00000000:00000000',
+             f"10002: {host[::-1].hex().upper()}:0016 00000000:0000 0A "
+             f"00000000:00000000"),
+            # an IPv4 client of an IPv6 socket
+            ('   0: 0000000000000000FFFF00000F02000A:0016 '
+             '00000000000000000000000000000000:0000 0A',
+             f"   0: 0000000000000000FFFF0000{host[::-1].hex().upper()}:0016 "
+             f"00000000000000000000000000000000:0000 0A"),
+            # not a route or socket line
+            ('Flags 0F02000A', 'Flags 0F02000A'),
+        ))
+
+    def test_ipvs_tables_and_audit_socket_addresses(self):
+        parser = self._frozen(SoSIPParser(config={}),
+                              'vip 10.0.2.100 real 10.0.2.15 client '
+                              '64.250.112.70')
+        vip, real, client = (
+            bytes(int(p) for p in parser.mapping.known(a).split('.'))
+            .hex().upper()
+            for a in ('10.0.2.100', '10.0.2.15', '64.250.112.70'))
+        self._assert_cleaned(parser, (
+            # /proc/net/ip_vs and ip_vs_conn, in network byte order
+            ('TCP  0A000264:0050 rr ', f"TCP  {vip}:0050 rr "),
+            ('  -> 0A00020F:0050      Masq    1      0          0',
+             f"  -> {real}:0050      Masq    1      0          0"),
+            ('TCP 40FA7046 D2F4 0A000264 0050 0A00020F 0050 ESTABLISHED',
+             f"TCP {client} D2F4 {vip} 0050 {real} 0050 ESTABLISHED"),
+            # an AF_INET sockaddr, and an AF_INET6 one of an IPv4 client
+            ('type=SOCKADDR msg=audit(1.2:3): '
+             'saddr=020000500A00020F0000000000000000',
+             'type=SOCKADDR msg=audit(1.2:3): '
+             f"saddr=02000050{real}0000000000000000"),
+            ('saddr=0A0001BB0000000000000000000000000000FFFF0A00020F00000000',
+             'saddr=0A0001BB0000000000000000000000000000FFFF'
+             f"{real}00000000"),
+            # a firewall mark is no address
+            ('FWM  0A00020F rr ', 'FWM  0A00020F rr '),
+        ))
+
+    def test_anycast6_and_audit_socket_addresses(self):
+        parser = SoSIPv6Parser(config={})
+        anycast = '2    eth0            2a021234567800010000000000000000     1'
+        self.assertEqual(parser.scan_line(anycast),
+                         [('2a02:1234:5678:1::', 21)])
+        parser = self._frozen(parser, 'inet6 2a02:1234:5678:1::5/64',
+                              'anycast 2a02:1234:5678:1::')
+        net = parser.mapping.known('2a02:1234:5678:1::')
+        host = parser.mapping.known('2a02:1234:5678:1::5')
+        self._assert_cleaned(parser, (
+            (anycast, anycast.replace('2a021234567800010000000000000000',
+                                      compact_form(net))),
+            ('saddr=0A0001BB000000002A02123456780001000000000000000500000000',
+             f"saddr=0A0001BB00000000{compact_form(host).upper()}"
+             '00000000'),
+        ))
+        # a socket table, as a little endian host writes it and a big one
+        row = ('   0: {}:0016 00000000000000000000000000000000:0000 0A '
+               '00000000:00000000')
+        for word in ('<4I', '>4I'):
+            real, fake, other = (
+                ''.join(f"{part:08X}" for part in struct.unpack(
+                    word, ipaddress.IPv6Address(address).packed))
+                for address in ('2a02:1234:5678:1::5', host.split('/')[0],
+                                '2a02:1234:5678:2::7'))
+            self._assert_cleaned(parser, (
+                (row.format(real), row.format(fake)),
+                # that of an address the map does not know
+                (row.format(other), row.format(other))))
+
+    def test_chronyc_hex(self):
+        parser = SoSIPParser(config={})
+        tracking = 'Reference ID    : 563B50AA (palmers.nobody.at)'
+        clock = 'Reference ID    : 47505300 (GPS)'
+        self.assertEqual(parser.scan_line(tracking), [('86.59.80.170', 18)])
+        self.assertEqual(parser.scan_line(clock), [])
+        parser = self._frozen(parser, tracking, 'inet 10.0.2.15/24')
+        refid = bytes(int(p) for p in
+                      parser.mapping.known('86.59.80.170').split('.'))
+        local = parser.mapping.known('10.0.2.15')
+        self._assert_cleaned(parser, (
+            (tracking, f"Reference ID    : {refid.hex().upper()} "
+                       f"(palmers.nobody.at)"),
+            (clock, clock),
+            ('Local address   : 10.0.2.15 (0A00020F)',
+             f"Local address   : {local} "
+             f"({bytes(int(p) for p in local.split('.')).hex().upper()})"),
+        ))
+
+    def test_known_items_in_names_are_looked_up(self):
+        ipv4 = self._frozen(SoSIPParser(config={}), 'inet 10.20.30.71/24')
+        ipv6 = self._frozen(SoSIPv6Parser(config={}),
+                            'addr fd12:3456:789a::5/64')
+        mac = self._frozen(SoSMacParser(config={}), f"ether {self.MAC}")
+        fake = mac.mapping.dataset[self.MAC]
+        for parser, name, expected in (
+                (ipv4, 'ping-10.20.30.71',
+                 f"ping-{ipv4.mapping.known('10.20.30.71')}"),
+                (ipv6, 'x_fd12:3456:789a::5',
+                 f"x_{ipv6.mapping.known('fd12:3456:789a::5')}"),
+                (mac, 'ethtool_-i_enx525400123456',
+                 f"ethtool_-i_enx{fake.replace(':', '')}"),
+                (mac, f"x_{self.MAC}", f"x_{fake}")):
+            with self.subTest(name=name):
+                self.assertEqual(parser.parse_string_for_keys(name), expected)
+
+    def test_names_are_not_matched_against_every_key(self):
+        parser = SoSIPParser(config={})
+        for third in range(200):
+            for fourth in range(1, 251):
+                parser.mapping.dataset[f"10.1.{third}.{fourth}"] = \
+                    f"100.0.{third}.{fourth}"
+        name = 'sos_commands/networking/ping_-c1_10.1.199.250'
+        start = time.process_time()
+        for _ in range(200):
+            cleaned = parser.parse_string_for_keys(name)
+        self.assertLess(time.process_time() - start, 2)
+        self.assertEqual(cleaned,
+                         'sos_commands/networking/ping_-c1_100.0.199.250')

@@ -25,6 +25,7 @@ from sos.cleaner import SoSCleaner
 from sos.cleaner.mapfile import MapFile, FORMAT
 from sos.cleaner.exceptions import (CleanerFatalError, CleanerTerminated,
                                     EXIT_TERMINATED)
+from sos.cleaner.archives import MANIFEST
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.mappings.ip_map import SoSIPMap
 from sos.cleaner.mappings.mac_map import SoSMacMap
@@ -35,6 +36,61 @@ from sos.cleaner.mappings.username_map import SoSUsernameMap
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _in_place_cleaner,
                                                          _run_cleaner)
+
+
+class NoteCleanedTests(unittest.TestCase):
+    """sos clean notes in a report's manifest that it cleaned it, which is
+    how a later run knows to take the values in it for values."""
+
+    def _archive(self, manifest=None, link=False):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        root = join(workdir, 'sosreport-fixture')
+        os.makedirs(join(root, 'sos_reports'))
+        if manifest is not None:
+            path = (join(workdir, 'manifest.json') if link
+                    else join(root, MANIFEST))
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(manifest)
+            if link:
+                os.symlink(path, join(root, MANIFEST))
+        archive = DataDirArchive(root, workdir, False, 'obfuscate')
+        archive.extract()
+        return archive, join(root, MANIFEST)
+
+    @staticmethod
+    def _read(path):
+        with open(path, encoding='utf-8') as f:
+            return f.read()
+
+    def test_a_cleaning_is_noted_once(self):
+        archive, path = self._archive('{"components": {"report": {}}}')
+        self.assertFalse(archive.cleaned_before)
+        archive.note_cleaned()
+        noted = json.loads(self._read(path))
+        self.assertEqual(noted['components']['report'], {})
+        self.assertEqual(noted['components']['cleaner']['cleaned_by'],
+                         'sos clean')
+        again = DataDirArchive(archive.archive_path, archive.tmpdir, False,
+                               'obfuscate')
+        again.extract()
+        self.assertTrue(again.cleaned_before)
+        written = self._read(path)
+        again.note_cleaned()
+        self.assertEqual(self._read(path), written)
+
+    def test_what_is_no_manifest_is_left_alone(self):
+        for manifest, link in (('{"components": {"report": {}}}', True),
+                               ('not json', False), ('[]', False),
+                               (None, False)):
+            with self.subTest(manifest=manifest, link=link):
+                archive, path = self._archive(manifest, link=link)
+                self.assertFalse(archive.cleaned_before)
+                archive.note_cleaned()
+                if manifest is None:
+                    self.assertFalse(os.path.exists(path))
+                else:
+                    self.assertEqual(self._read(path), manifest)
 
 
 def _stubborn_worker(ready):

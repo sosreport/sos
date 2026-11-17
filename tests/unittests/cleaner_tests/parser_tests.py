@@ -6,8 +6,13 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import os
+import random
 import re
+import shutil
+import tempfile
 import unittest
+from os.path import join
 
 from sos.cleaner.mapfile import FORMAT
 from sos.cleaner.parsers.ip_parser import SoSIPParser
@@ -19,7 +24,11 @@ from sos.cleaner.parsers.username_parser import SoSUsernameParser
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings import LineTokens
-from tests.unittests.cleaner_tests.cleaner_utils import _fold_in
+from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
+                                                         _fold_in,
+                                                         _in_place_cleaner,
+                                                         _run_cleaner,
+                                                         _write_tree)
 
 
 class CleanerParserTests(unittest.TestCase):
@@ -62,11 +71,16 @@ class CleanerParserTests(unittest.TestCase):
         self.assertNotIn(fake.split('/')[0], self.ip_parser.mapping.dataset)
 
     def test_ip_parser_filename_boundary(self):
-        self.ip_parser.mapping.add('10.73.0.1')
-        for name in ('ip_neigh_10.73.0.100', 'ip_neigh_110.73.0.1',
-                     'ip_neigh_1.10.73.0.1'):
-            self.assertEqual(self.ip_parser.parse_string_for_keys(name),
-                             name)
+        fake = self.ip_parser.mapping.get('10.73.0.1')
+        # another address beside the known one gets its own value
+        for name in ('ip_neigh_10.73.0.100', 'ip_neigh_110.73.0.1'):
+            _test = self.ip_parser.parse_string_for_keys(name)
+            self.assertNotIn('73.0.1', _test)
+            self.assertNotIn(fake, _test)
+            self.assertEqual(_test, self.ip_parser.parse_line(name)[0])
+        # nor is the known one taken from a longer run of octets
+        name = 'ip_neigh_1.10.73.0.1'
+        self.assertNotIn(fake, self.ip_parser.parse_string_for_keys(name))
         for prefix, suffix in (('ip_', '-eth0'), ('ping_', '.txt')):
             _test = self.ip_parser.parse_string_for_keys(
                 f'{prefix}10.73.0.1{suffix}'
@@ -267,7 +281,7 @@ class CleanerParserTests(unittest.TestCase):
 
     def test_hostname_kept_short_names(self):
         self.assertEqual(SoSHostnameMap.skip_keys,
-                         ['www', 'api', 'ldap', 'ldaps'])
+                         ['www', 'api', 'ldap', 'ldaps', 'localhost'])
         parser = SoSHostnameParser(config={})
         parser.mapping.add('ellingson.com')
         domain = parser.mapping.get('ellingson.com')
@@ -646,6 +660,61 @@ class TokenIndexTests(unittest.TestCase):
         self.assertEqual(self._substituted(_map, 'is zero-cool here'),
                          {'zero-cool'})
 
+    def test_basic_tokens_are_what_the_splitter_gives(self):
+        splitter = SoSHostnameMap._token_split_re
+        lines = [
+            'Crash-Override.example.com runs crash_override', '', '   ',
+            'caf\u00e9 na\u00efve \u00fcber-user \u4e2d\u6587host9',
+            'tab\there\r\n', 'a', '0', '__init__', 'x' * 500 + ' y9',
+            # bytes that were not UTF-8, as a file is read, and surrogates
+            # no file gives
+            '\udcff\udc80abc def', '\ud800lone \udfffend',
+            # letters whose lower case is not one character, or is ASCII
+            'I\u0307stanbul \u0130zmir \u212aelvin stra\u00dfe',
+        ]
+        razor = random.Random(1995)
+        alphabet = 'abcXYZ019 -_.:/\u00e9\u00df\u0130\u212a\udc80\ud800\t'
+        lines += [''.join(razor.choices(alphabet, k=razor.randint(0, 40)))
+                  for _ in range(5000)]
+        for line in lines:
+            tokens = set(splitter.split(line.lower()))
+            tokens.discard('')
+            self.assertEqual(LineTokens(line).get(splitter), tokens,
+                             repr(line))
+
+    def _fleet(self):
+        """A map with more hosts under one first word than are looked
+        for one by one, of several lengths, and a few under others"""
+        _map = SoSHostnameMap()
+        hosts = [f"node-{num:03}" for num in range(40)]
+        hosts += ['node-a', 'node-7', 'node-007-b', 'node_x', 'nodes-1',
+                  'no-de', 'gibson-1', 'gibson-2']
+        # a first word that can overlap itself in a line
+        hosts += [f"aa-{num}" for num in range(20)]
+        for host in hosts:
+            _map.add_regex_item(host)
+        _map.generate_compiled_regexes()
+        return _map
+
+    FLEET_LINES = (
+        'node-001 up', 'x node-001 node-039 node-a', 'NODE-010.',
+        'nodenode-005 and node', 'node node node node-007-b node_x',
+        'node-7 node-007 node-0071', 'node', 'node- 001', 'nodes-1 no-de',
+        'gibson-1 node-020 gibson-2', 'a node-00', 'node-039node-038',
+        'xaaa-7 aa-19 aa-190',
+        ' '.join(['node'] * 30) + ' node-015', 'nothing here',
+        ' '.join(f"word{num}" for num in range(60)) + ' node-033',
+    )
+
+    def test_large_group_index_finds_what_the_scan_finds(self):
+        _map = self._fleet()
+        for line in self.FLEET_LINES:
+            self.assertEqual(self._substituted(_map, line),
+                             self._substituted(_map, line, scan=True), line)
+        self.assertEqual(
+            self._substituted(_map, 'x node-001 node-039 node-a'),
+            {'node-001', 'node-039', 'node-a'})
+
     def test_strict_maps_keep_scanning(self):
         # a strict boundary admits a match inside a token, after %XX
         for _map in (self._map(strict_tokenisation=True),
@@ -856,10 +925,17 @@ class KnownItemSubstitutionTests(unittest.TestCase):
 
     def test_value_just_written_is_not_searched(self):
         parser = self._parser({'gibson': 'razor', 'razor': 'blade'})
+        # in a report sos clean has not cleaned, 'razor' as it stands is a
+        # real item: only the value written where 'gibson' stood is not
+        parser.mapping.values_real = True
         self.assertEqual(parser.parse_line('gibson and razor')[0],
                          'razor and blade')
         self.assertEqual(parser.parse_string_for_keys('gibson_razor.log'),
                          'razor_blade.log')
+        # in one it has, 'razor' is taken for the value it equals
+        parser.mapping.values_real = False
+        self.assertEqual(parser.parse_line('gibson and razor')[0],
+                         'razor and razor')
 
     def test_overlapping_items_are_settled_by_length_then_name(self):
         parser = self._parser({'zero-cool': 'word1', 'cool-zero': 'word2',
@@ -878,3 +954,333 @@ class KnownItemSubstitutionTests(unittest.TestCase):
         parser = self._parser({'gibson': r'ra\1zor'})
         self.assertEqual(parser.parse_line('gibson Gibson xgibson'),
                          (r'ra\1zor ra\1zor xgibson', 2))
+
+
+class SkippedFileTests(unittest.TestCase):
+    """A file a parser skips by its own list still has the items its map
+    holds replaced, by lookup alone; a file the user names with
+    --skip-cleaning-files is left as it is, content and name."""
+
+    FILES = {
+        'etc/yum.repos.d/acme.repo':
+            'baseurl=http://10.20.30.40/repo\nproxy=http://10.20.30.41:3128\n',
+        'sos_commands/dnf/dnf_-C_repolist_--verbose':
+            'Repo-baseurl : http://10.20.30.40/repo\n'
+            'Repo-mirrors : http://10.20.30.42/mirrors\n',
+        'sos_commands/dnf/dnf_list_installed':
+            'libreoffice-core.x86_64  1:6.4.7.2-5.el8  @10.20.30.40\n',
+        'installed-rpms': 'libreoffice-core-6.4.7.2-5.el8.x86_64\n',
+        'etc/dnsmasq.conf': 'dhcp-range=fd12:3456:789a::10,fd12:3456:789a::9\n'
+                            'server=fd12:3456:789a::1\n',
+        'sos_commands/networking/ip_-6_addr':
+            'inet6 fd12:3456:789a::1/64 scope global\n',
+        'var/log/packaging.log': 'fetched from 10.20.30.41 version 9.8.7.6\n',
+        'etc/myapp/10.20.30.40.conf': 'peer 10.20.30.40\n',
+    }
+
+    def _clean(self, **opts):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        cleaner, parsers = _in_place_cleaner(self, workdir, start=False,
+                                             quiet=True, **opts)
+        target = join(workdir, 'target')
+        _write_tree(target, self.FILES)
+        cleaner.set_target_path(target)
+        cleaner.execute()
+        cleaner.finalize()
+        cleaned = {}
+        for dirname, _, files in os.walk(target):
+            for name in files:
+                with open(join(dirname, name), encoding='utf-8') as f:
+                    cleaned[os.path.relpath(join(dirname, name),
+                                            target)] = f.read()
+        return cleaned, parsers
+
+    def test_known_items_are_replaced_in_files_skipped_by_a_parser(self):
+        cleaned, parsers = self._clean()
+        ips = parsers['ip_map'].mapping
+        ipv6 = parsers['ipv6_map'].mapping
+        repo, proxy = ips.get('10.20.30.40'), ips.get('10.20.30.41')
+        # the repolist is no package list: an address only it has is
+        # found there
+        self.assertEqual(
+            cleaned['sos_commands/dnf/dnf_-C_repolist_--verbose'],
+            f"Repo-baseurl : http://{repo}/repo\n"
+            f"Repo-mirrors : http://{ips.get('10.20.30.42')}/mirrors\n")
+        # in a package list, a version is no address, and a known address
+        # is still one
+        self.assertEqual(
+            cleaned['sos_commands/dnf/dnf_list_installed'],
+            f"libreoffice-core.x86_64  1:6.4.7.2-5.el8  @{repo}\n")
+        self.assertEqual(cleaned['installed-rpms'],
+                         self.FILES['installed-rpms'])
+        self.assertEqual(cleaned['var/log/packaging.log'],
+                         f"fetched from {proxy} version 9.8.7.6\n")
+        self.assertNotIn('6.4.7.2', ips.dataset)
+        self.assertNotIn('9.8.7.6', ips.dataset)
+        # a host known with its prefix length is known without it; one no
+        # other file holds is left as written, as nothing is allocated here
+        self.assertEqual(
+            cleaned['etc/dnsmasq.conf'],
+            "dhcp-range=fd12:3456:789a::10,fd12:3456:789a::9\n"
+            f"server={ipv6.known('fd12:3456:789a::1')}\n")
+        self.assertNotIn('fd12:3456:789a::10', ipv6.dataset)
+
+    def test_a_file_the_user_names_is_left_as_it_is(self):
+        cleaned, parsers = self._clean(
+            skip_cleaning_files=['etc/myapp/*', 'installed-rpms'])
+        fake = parsers['ip_map'].mapping.get('10.20.30.40')
+        self.assertEqual(cleaned['etc/myapp/10.20.30.40.conf'],
+                         'peer 10.20.30.40\n')
+        self.assertEqual(cleaned['etc/yum.repos.d/acme.repo'].split('\n')[0],
+                         f"baseurl=http://{fake}/repo")
+        self.assertEqual(cleaned['installed-rpms'],
+                         self.FILES['installed-rpms'])
+
+    def test_no_miss_and_no_remembered_answer_from_a_skipped_file(self):
+        parser = SoSIPParser(config={})
+        parser.parse_line('inet 10.20.30.40/24')
+        parser.mapping.freeze()
+        self.addCleanup(parser.mapping.thaw)
+        parser.remember()
+        with parser.looking_up_only():
+            self.assertEqual(
+                parser.parse_line('pkg 6.4.7.2 from 10.20.30.40')[0],
+                f"pkg 6.4.7.2 from {parser.mapping.get('10.20.30.40')}")
+        self.assertEqual(parser.mapping.misses, {})
+        # the same text in a file the parser cleans is a miss
+        parser.mapping.miss_context = 'var/log/messages'
+        parser.parse_line('peer 6.4.7.2')
+        self.assertEqual(parser.mapping.misses,
+                         {'6.4.7.2': 'var/log/messages'})
+
+    def test_anchored_ignores(self):
+        parser = SoSIPParser(config={})
+        for kept in ('8.8.8.8', '8.8.4.4', '1.1.1.1', '1.0.0.1', '127.0.0.5',
+                     '169.254.1.1', '0.0.0.0', '224.0.0.251'):
+            with self.subTest(kept=kept):
+                self.assertEqual(parser.parse_line(f"dns {kept} up")[0],
+                                 f"dns {kept} up")
+        for real in ('8.8.8.85', '8.8.4.45', '1.2.3.4', '1.10.20.30'):
+            with self.subTest(real=real):
+                self.assertNotIn(real, parser.parse_line(f"at {real} up")[0])
+
+    def test_localhost_is_kept_only_as_itself(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add('ellingson.com')
+        domain = parser.mapping.get('ellingson.com')
+        self.assertEqual(parser.parse_line('localhost.ellingson.com')[0],
+                         f"localhost.{domain}")
+        cleaned = parser.parse_line('localhost-db.ellingson.com')[0]
+        self.assertTrue(cleaned.startswith('host'))
+        self.assertTrue(cleaned.endswith(f".{domain}"))
+        self.assertEqual(parser.parse_line('ping localhost')[0],
+                         'ping localhost')
+        self.assertNotIn('localhost', parser.mapping.dataset)
+
+    def test_names_joined_with_underscores(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add('ellingson.com')
+        fqdn = parser.parse_line('gibson.ellingson.com')[0]
+        domain = parser.mapping.get('ellingson.com')
+        parser.mapping.freeze()
+        self.addCleanup(parser.mapping.thaw)
+        for line, cleaned in (
+                ('cert gibson_ellingson_com.pem',
+                 f"cert {fqdn.replace('.', '_')}.pem"),
+                ('x_GIBSON_ELLINGSON_COM y',
+                 f"x_{fqdn.replace('.', '_')} y"),
+                ('realm ellingson_com', f"realm {domain.replace('.', '_')}"),
+                ('net_ipv4_conf_all_com', 'net_ipv4_conf_all_com'),
+                ('zz_ellingson_community', 'zz_ellingson_community')):
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line)[0], cleaned)
+        self.assertEqual(
+            parser.parse_string_for_keys('ssl-build/gibson_ellingson_com'),
+            f"ssl-build/{fqdn.replace('.', '_')}")
+        self.assertEqual(parser.mapping.misses, {})
+
+    def test_a_version_is_not_looked_up_as_an_address(self):
+        parser = SoSIPParser(config={})
+        # an RPM epoch, as a log has it, makes a version look like one
+        parser.parse_line('Installed: fw-1:39.31.5.1-119.fc34.noarch')
+        parser.parse_line('inet 10.20.30.40/24')
+        parser.mapping.freeze()
+        self.addCleanup(parser.mapping.thaw)
+        fake = parser.mapping.get('10.20.30.40')
+        self.assertEqual(parser.parse_line('fw-39.31.5.1-119.fc34')[0],
+                         'fw-39.31.5.1-119.fc34')
+        with parser.looking_up_only():
+            for line, cleaned in (
+                    ('fw.noarch  1:39.31.5.1-119.fc34  @anaconda',
+                     'fw.noarch  1:39.31.5.1-119.fc34  @anaconda'),
+                    ('fw-39.31.5.1-119.fc34.noarch',
+                     'fw-39.31.5.1-119.fc34.noarch'),
+                    ('baseurl=http://10.20.30.40/repo',
+                     f"baseurl=http://{fake}/repo")):
+                with self.subTest(line=line):
+                    self.assertEqual(parser.parse_line(line)[0], cleaned)
+
+    def test_an_unknown_mac_keeps_its_case(self):
+        parser = SoSMacParser(config={})
+        parser.parse_line('link/ether 52:54:00:12:34:56 brd')
+        parser.mapping.freeze()
+        self.addCleanup(parser.mapping.thaw)
+        line = 'link/ether 52:54:00:12:34:56 brd FF:FF:FF:FF:FF:FF'
+        self.assertTrue(parser.parse_line(line)[0].endswith(
+            ' brd FF:FF:FF:FF:FF:FF'))
+        signature = 'sig 30:B7:9D:BA:C3:E9:91:8A:'
+        with parser.looking_up_only():
+            self.assertEqual(parser.parse_line(signature)[0], signature)
+
+
+class MustStayTests(_ArchiveFixture, unittest.TestCase):
+    """Text that only looks like an item stays as written: records,
+    versions, identifiers, times, scopes and device addresses, beside the
+    items of the same report that are cleaned."""
+
+    KNOWN = (('hostname_map', 'crash-override.example.com'),
+             ('ip_map', '10.0.0.5'),
+             ('ipv6_map', '2a02:1234:5678:9abc::5'),
+             ('mac_map', '52:54:00:12:34:56'),
+             ('username_map', 'zerocool'),
+             ('keyword_map', 'acidburn'))
+    POSITIVE = {
+        'sos_commands/networking/ip_addr':
+            'inet 10.0.0.5/24 brd 10.0.0.255 scope global eth0\n'
+            'inet6 2a02:1234:5678:9abc::5/64 scope global\n'
+            'link/ether 52:54:00:12:34:56 brd ff:ff:ff:ff:ff:ff\n',
+        'etc/hosts': '10.0.0.1 crash-override.example.com crash-override\n',
+        'sos_commands/host/hostname': 'crash-override.example.com\n',
+        'sos_commands/login/lastlog_-u_1000-60000':
+            'Username Port From Latest\nzerocool pts/0 10.0.0.9 Mon\n',
+    }
+    STAY = {
+        'sos_commands/getent/getent_passwd': (
+            'root:x:0:0:root:/root:/bin/bash',
+            'bin:x:1:1:bin:/bin:/sbin/nologin',
+            'dbus:x:81:81:System message bus:/:/sbin/nologin',
+            'chrony:x:992:987::/var/lib/chrony:/sbin/nologin',
+            'polkitd:x:114:114::/var/lib/polkit-1:/sbin/nologin',
+            'systemd-oom:x:999:999:systemd Userspace OOM Killer:/:'
+            '/usr/sbin/nologin',
+            'nobody:x:65534:65534:Kernel Overflow User:/:/sbin/nologin',
+            'avahi:x:70:70:Avahi mDNS/DNS-SD Stack:/var/run/avahi-daemon:'
+            '/sbin/nologin',
+            'cafe:x:4294967294:4294967294::/:/sbin/nologin',
+            'dead:x:bad:beef::/:/sbin/nologin',
+        ),
+        'etc/group': ('wheel:x:10:', 'kvm:x:36:qemu', 'docker:x:988:',
+                      'ace:x:173:', 'fad:x:1:2:3'),
+        'etc/shadow': ('root:!locked::0:99999:7:::',
+                       'bin:*:19820:0:99999:7:::',
+                       'chrony:!!:19820::::::',
+                       'abc:*:19820:0:99999:7:::',
+                       'beef:!*:19820::::::'),
+        'etc/gshadow': ('wheel:::', 'kvm:!::qemu', 'add:!::'),
+        'installed-rpms': (
+            'kernel-5.14.0-427.13.1.el9_4.x86_64  Mon 01 Jan 2024 10:15:01',
+            'openssl-libs-3.0.7-27.el9.x86_64',
+            'glibc-2.34-100.el9_4.2.x86_64',
+        ),
+        'var/log/versions.log': (
+            'Linux version 5.14.0-427.13.1.el9_4.x86_64 #1 SMP',
+            'package 1:openssl-1.1.1k-9.el8_7.x86_64 and '
+            'qemu-kvm-17:8.2.0-11.el9_4',
+            'ii  libc6:amd64  2.35-0ubuntu3.8  amd64  GNU C Library',
+            'ii  libssl3:amd64  1:3.0.2-0ubuntu1.15  amd64',
+            'firmware-version: 22.31.1014 (MT_0000000359)',
+            'bios_version 2.19.1 and release 1.2:abcd::1',
+            'version 2.4.1-3.el9 build 10:2.4.1, epoch 2:1.0',
+        ),
+        'var/log/ids.log': (
+            '1.3.6.1.4.1.311.21.8.1234567.7654321.1.2',
+            'Extended Key Usage 1.3.6.1.5.5.7.3.1',
+            'iso.3.6.1.2.1.1.3.0 = Timeticks: (12345) 0:02:03.45',
+            'UUID=3e6f1b2a-9c4d-4e8f-a1b2-c3d4e5f60718 / xfs defaults 0 0',
+            'ARRAY /dev/md0 metadata=1.2 '
+            'UUID=4a3b2c1d:5e6f7a8b:9c0d1e2f:3a4b5c6d',
+            'machine-id 0123456789abcdef0123456789abcdef',
+            'LV UUID ZD2xYv-f5bN-PzqR-9z8h-3Hc0-TtV1-3eX1Yp',
+            'sha1: da39a3ee5e6b4b0d3255bfef95601890afd80709',
+            'MD5:3c:5a:7b:91:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55 key',
+            'SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU root',
+        ),
+        'var/log/times.log': (
+            '2026-11-17 20:25:11,957 INFO: [cleaner] started',
+            'at 12:34:56.789 and 12:34:56:789 then 23:59:59',
+            'uptime 10:15:01 up 3 days, load 0.15',
+            'Elapsed 1:18.36 and duration 01:02:03:04',
+            '[  123.456789] usb 1-1: new high-speed USB device number 2',
+            'Timestamp: 2026-11-17T20:25:11+00:00 or 20:25:11.957Z',
+        ),
+        'var/log/scopes.log': (
+            '0::/system.slice/sshd.service',
+            '12:cpuset:/',
+            '1:name=systemd:/user.slice/user-1000.slice/session-2.scope',
+            'std::vector<std::string>::iterator and std::cout',
+            'SomeFuncUsed::ADiffFunc and boost::asio::ip::tcp::socket',
+            'Foo::Bar() at ceph::buffer::list::iterator',
+            'OLD-AUID="unset" AUID="unset" and unset HISTFILE',
+        ),
+        'var/log/devices.log': (
+            '0000:3b:00.0 Ethernet controller [0200]: Intel E810-C '
+            '[8086:1592] (rev 02)',
+            '00:1f.6 Ethernet controller: Intel Corporation',
+            '[0:0:0:0]    disk    ATA      Samsung SSD 860  4B6Q  /dev/sda',
+            'scsi 2:0:0:0: Direct-Access     ATA  ST1000DM003  CC45',
+            'Bus 001 Device 002: ID 8087:0024 Intel Corp. Hub',
+            'pci 0000:00:02.0: [8086:9a49] type 00 class 0x030000',
+            'PCI_SLOT_NAME=0000:3b:00.1',
+            'link/ether 00:00:00:00:00:00 brd ff:ff:ff:ff:ff:ff',
+            'inet6 ::1/128 scope host and inet 127.0.0.1/8 and 0.0.0.0',
+            'Listen [::]:443 and ports 22:tcp, ssh:22, 8080:80, ratio 16:9',
+        ),
+    }
+
+    def _lines(self):
+        return [line for lines in self.STAY.values() for line in lines]
+
+    def test_no_parser_finds_an_item_in_a_line(self):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        cleaner = self._cleaner(workdir, known=self.KNOWN)
+        cleaner.generate_parser_item_regexes()
+        lines = self._lines()
+        for parser in cleaner.parsers:
+            for line in lines:
+                with self.subTest(parser=parser.name, line=line):
+                    self.assertEqual(parser.scan_line(line), [])
+            parser.mapping.freeze()
+            try:
+                for line in lines:
+                    with self.subTest(parser=parser.name, line=line):
+                        self.assertEqual(parser.parse_line(line)[0], line)
+            finally:
+                self.assertFalse(parser.mapping.thaw())
+
+    def test_a_cleaned_report_keeps_every_line(self):
+        files = {name: ''.join(f"{line}\n" for line in lines)
+                 for name, lines in self.STAY.items()}
+        for name, content in self.POSITIVE.items():
+            files[name] = files.get(name, '') + content
+        workdir, root = self._fixture(files)
+        cleaner, _ = _run_cleaner(self, join(workdir, 'run'), root,
+                                  False)
+        self.assertFalse(cleaner.incomplete)
+        cleaned = ''
+        for name, lines in self.STAY.items():
+            out = self._read(join(root, name)).splitlines()
+            for line in lines:
+                with self.subTest(name=name, line=line):
+                    self.assertIn(line, out)
+        for name in self.POSITIVE:
+            cleaned += self._read(join(root, name))
+        for item in ('10.0.0.5', '2a02:1234', '52:54:00:12', 'zerocool',
+                     'crash-override'):
+            self.assertNotIn(item, cleaned)
+
+    @staticmethod
+    def _read(path):
+        with open(path, encoding='utf-8') as f:
+            return f.read()

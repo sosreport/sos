@@ -33,7 +33,7 @@ from sos import __version__
 from sos.component import SoSComponent
 from sos.cleaner.mapfile import MapFile, merge_section
 from sos.cleaner.archives.members import MemberLedger
-from sos.cleaner.engine.scan import Proposal, ScanResult, allocation_order
+from sos.cleaner.engine.scan import ScanResult, allocation_order
 from sos.cleaner.exceptions import (CleanerFatalError, CleanerTerminated,
                                     EXIT_FAILED, EXIT_INCOMPLETE,
                                     EXIT_TERMINATED, system_failure)
@@ -52,6 +52,7 @@ from sos.cleaner.preppers.usernames import UsernamePrepper
 from sos.cleaner.archives.sos import (SoSReportArchive, SoSReportDirectory,
                                       SoSCollectorArchive,
                                       SoSCollectorDirectory)
+from sos.cleaner.archives import MANIFEST
 from sos.cleaner.archives.generic import DataDirArchive, TarballArchive
 from sos.cleaner.archives.insights import InsightsArchive
 from sos.utilities import (get_human_readable, import_module,
@@ -179,6 +180,10 @@ def _arc_worker(pool):
         arc.renames = []
         for parser in arc.parsers:
             parser.mapping.freeze()
+    # no map changes in this process from here on
+    for parser in arc.parsers:
+        parser.mapping.values_real = not arc.cleaned_before
+        parser.remember()
     try:
         while True:
             item = pool.next_file()
@@ -1008,15 +1013,25 @@ third party.
     @property
     def incomplete(self):
         """Whether what was written falls short of the target obfuscated in
-        full: pass two left items as written, a directory kept a name that
-        was to be obfuscated, or a report of a nested target was left out.
-        The command then exits with
+        full: pass two left items as written, an item could not be given a
+        value, a directory kept a name that was to be obfuscated, or a
+        report of a nested target was left out. The command then exits with
         ``EXIT_INCOMPLETE``. A file removed because it could not be
         obfuscated is warned of and does not count: the cleaner removes
         what it cannot obfuscate as a matter of course.
         """
         return bool(self.missed or self.unrenamed or self.left_out or
-                    self.late_names)
+                    self.late_names or self.unallocated)
+
+    @property
+    def unallocated(self):
+        """The items a map could not give a value, which are left as
+        written wherever they stand: ``{item: why}``.
+        """
+        found = {}
+        for parser in self.parsers:
+            found.update(parser.mapping.unallocated)
+        return found
 
     def incomplete_msg(self):
         """What to say on exit about what ``incomplete`` found."""
@@ -1040,6 +1055,14 @@ third party.
                 f"renamed and keep names that were to be obfuscated. They "
                 f"are listed "
                 f"in the log at debug level (-v).")
+        if self.unallocated:
+            pump = sorted(self.unallocated)
+            named = ', '.join(pump[:10]) + (', ...' if len(pump) > 10
+                                            else '')
+            said.append(
+                f"{len(pump)} items could not be given an obfuscated value "
+                f"and were left as written wherever they stand: {named}. "
+                f"Why is in the log at debug level (-v).")
         if self.late_names:
             late = sorted(self.late_names)
             named = ', '.join(late[:10]) + (', ...' if len(late) > 10 else '')
@@ -1181,6 +1204,20 @@ third party.
         except Exception as err:
             self.log_error(f"Could not rewrite private map file "
                            f"{self.private_map[0]}: {err}")
+
+    @contextlib.contextmanager
+    def values_as_found(self, archive):
+        """While in this context, the maps take a text equal to one of
+        their values as ``archive`` has it: for a value only if sos clean
+        cleaned the archive before, see ``SoSMap.taken_as_fake()``. Pass
+        one and pass two of the archive, its allocation round and its
+        prepping run so, each worker setting it for itself.
+        """
+        real = not archive.cleaned_before
+        with contextlib.ExitStack() as stack:
+            for parser in self.parsers:
+                stack.enter_context(parser.mapping.values_as_real(real))
+            yield
 
     @contextlib.contextmanager
     def locked_round(self):
@@ -1667,6 +1704,9 @@ third party.
             except Exception as err:
                 self.log_debug(f"Could not list what the {prepper.name} "
                                f"prepper reads: {err}")
+        # for cleaned_before, which prepping reads first: kept here, it is
+        # not read from the end of the node's tarball
+        wanted.paths.add(MANIFEST)
         for index, harvest in NodeHarvest(self, self.report_paths,
                                           wanted).run().items():
             archive = self.report_paths[index]
@@ -1734,10 +1774,9 @@ third party.
         if not result.items:
             return
         with self.locked_round():
-            proposal = self.allocate_round(result)
+            summary = self.allocate_round(result)
         if self.dry_run:
-            for item, path in proposal.summary.get('hostname_map',
-                                                   {}).items():
+            for item, path in summary.get('hostname_map', {}).items():
                 self.proposed.setdefault('hostname_map', {}).setdefault(
                     item, path)
 
@@ -1765,7 +1804,9 @@ third party.
             self._reserve_prep_items(prepped)
             # then pump it into the maps
             for prepper, archive, found in prepped:
-                self._prepare_archive_with_prepper(archive, prepper, found)
+                with self.values_as_found(archive):
+                    self._prepare_archive_with_prepper(archive, prepper,
+                                                       found)
         self._prep_load_auditlogs()
         self.main_archive.set_parsers(self.parsers)
         self.warn_of_short_names(sizes)
@@ -1857,7 +1898,7 @@ third party.
             start_time = datetime.now()
             arc_md.add_field('start_time', start_time)
             result = self.scan_report(archive)
-            with self.locked_round():
+            with self.locked_round(), self.values_as_found(archive):
                 self.allocate_round(result)
             archive.report_msg("Beginning obfuscation...")
             self.pass_two_started = True
@@ -1929,8 +1970,10 @@ third party.
                 archive.ledger.note_rename(parent, new_name, old_name,
                                            current=current)
         unrenamed = []
-        top_name = self.rename_nodes(archive, misses, unrenamed)
-        self.dress_ledger(archive.ledger)
+        with self.values_as_found(archive):
+            top_name = self.rename_nodes(archive, misses, unrenamed)
+            self.dress_ledger(archive.ledger)
+        archive.note_cleaned()
         # under the names the renames gave them, and with the owner names
         # the maps write
         archive.repack_dirs()
@@ -1987,8 +2030,9 @@ third party.
         """
         try:
             result = self.scan_report(archive)
-            proposal = self.allocate_round(result)
-            for key, found in proposal.summary.items():
+            with self.values_as_found(archive):
+                summary = self.allocate_round(result)
+            for key, found in summary.items():
                 for item, path in found.items():
                     self.proposed.setdefault(key, {}).setdefault(
                         item, os.path.join(archive.archive_name, path))
@@ -2177,6 +2221,8 @@ third party.
 
         :raises CleanerFatalError: if a worker failed
         """
+        if task == 'obfuscate':
+            self.prepare_lookups()
         # get_files() gives paths as the workers open them: absolute, or
         # relative to the working directory, as the target was given
         pool = WorkerPool(archive, task, self._files_by_size(archive),
@@ -2276,7 +2322,8 @@ third party.
         result = ScanResult()
         for part in parts:
             result.merge(part)
-        self.scan_names(archive, result)
+        with self.values_as_found(archive):
+            self.scan_names(archive, result)
         return result
 
     def scan_names(self, archive, result):
@@ -2322,9 +2369,9 @@ third party.
         :param result:  What pass one found
         :type result:   ``ScanResult``
 
-        :returns:   The maps after the round, and every key it added with
+        :returns:   Per map key, every key the round added, each with
                     where the candidate that added it was first seen
-        :rtype:     ``Proposal``
+        :rtype:     ``dict``
         """
         maps = {p.map_file_key: p.mapping for p in self.parsers}
         for key, found in result.items.items():
@@ -2347,7 +2394,7 @@ third party.
             self.late_names.update(
                 item for item in summary.get('hostname_map', {})
                 if '.' not in item)
-        return Proposal(self.compile_mapping_dict(), summary)
+        return summary
 
     def obfuscate_file(self, filename):
         with self.late_round():
@@ -2489,6 +2536,14 @@ third party.
             for parser in self.parsers:
                 name = parser.parse_string_for_keys(name)
         return name
+
+    def prepare_lookups(self):
+        """Make the tables the parsers look known items up in, once, before
+        the workers of pass two are started, see
+        ``SoSCleanerParser.prepare_lookups()``.
+        """
+        for parser in self.parsers:
+            parser.prepare_lookups()
 
     def owner_name(self, name):
         """An owner or group name of an archive member as the maps write it

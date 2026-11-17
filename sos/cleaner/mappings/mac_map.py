@@ -8,9 +8,13 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import itertools
 import re
 
 from sos.cleaner.mappings import SoSMap
+
+# a 48-bit address as the map stores it
+_SIX_OCTETS = re.compile(r'[0-9a-f]{2}(?:[:_][0-9a-f]{2}){5}')
 
 
 class SoSMacMap(SoSMap):
@@ -91,28 +95,51 @@ class SoSMacMap(SoSMap):
     def candidate(self, item):
         return super().candidate(self.normalize(item))
 
+    def known(self, item):
+        return self.dataset.get(self.normalize(item))
+
+    def bare_values(self):
+        """The 48-bit addresses the map knows, real to fake, as 12 hex
+        digits in lower case with no separators; the value of the form
+        with colons where two forms of one address have values.
+
+        :rtype: ``dict``
+        """
+        return self.lookup_table('bare', self._bare_table)
+
+    def _bare_table(self):
+        table = {}
+        for real, fake in sorted(self.dataset.items(),
+                                 key=lambda item: ':' not in item[0]):
+            if _SIX_OCTETS.fullmatch(real) and _SIX_OCTETS.fullmatch(fake):
+                table.setdefault(re.sub('[:_]', '', real),
+                                 re.sub('[:_]', '', fake))
+        return table
+
     def sanitize_item(self, item):
         """Obfuscate the device hextets, and append those to our 'vendor'
-        hextet
+        hextet: the next count no value has, and past ff:ff:ff the first
+        free one from the start, as a loaded value may have moved the
+        counter there.
         """
-        hexdigits = "0123456789abcdef"
-        self.ob_hextets_cnt += 1
-        # we need to convert the counter to a triple of double hex-digits
-        hextets = [
-            self.ob_hextets_cnt >> 16,
-            (self.ob_hextets_cnt >> 8) % 256,
-            self.ob_hextets_cnt % 256
-        ]
-        hextets = tuple(f'{hexdigits[i//16]}{hexdigits[i % 16]}'
-                        for i in hextets)
-
         # match 64-bit IPv6 MAC addresses matching MM:MM:MM:FF:FE:SS:SS:SS
         if self._mac6_re.match(item):
-            return self.mac6_template % hextets
+            template = self.mac6_template
         # match 64-bit IPv6 MAC addresses matching MMMM:MMFF:FESS:SSSS
-        if self._mac6_quad_re.match(item):
-            return self.mac6_quad_template % hextets
+        elif self._mac6_quad_re.match(item):
+            template = self.mac6_quad_template
         # match 48-bit IPv4 MAC addresses
-        if self._mac_re.match(item):
-            return self.mac_template % hextets
-        return None
+        elif self._mac_re.match(item):
+            template = self.mac_template
+        else:
+            return None
+        for count in itertools.chain(range(self.ob_hextets_cnt + 1, 1 << 24),
+                                     range(1, self.ob_hextets_cnt + 1)):
+            # the counter as a triple of double hex-digits
+            value = template % (f"{count >> 16:02x}",
+                                f"{(count >> 8) % 256:02x}",
+                                f"{count % 256:02x}")
+            if self.value_free(value):
+                self.ob_hextets_cnt = count
+                return value
+        raise ValueError('no device hextets left for an obfuscated MAC')

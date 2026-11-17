@@ -9,12 +9,26 @@
 # See the LICENSE file in the source distribution for further information.
 
 import bisect
+import contextlib
+import itertools
 import logging
 import math
 import re
 
 
 soslog = logging.getLogger('sos')
+
+# the basic token splitter: whatever is not a lower-case letter or a digit
+BASIC_SPLIT = re.compile(r'[^a-z0-9]+')
+# a table for bytes.translate() that does the same to UTF-8, where a byte
+# below 0x80 is always a character of its own: every byte that is not such
+# a letter or digit becomes a space
+_SPLIT_TABLE = bytes(
+    byte if chr(byte) in 'abcdefghijklmnopqrstuvwxyz0123456789' else 0x20
+    for byte in range(256))
+# a group of complex items of this size or smaller is looked for item by
+# item, see SoSMap._complex_in()
+SMALL_GROUP = 8
 
 
 class LineTokens():
@@ -37,8 +51,15 @@ class LineTokens():
         try:
             return self._sets[splitter]
         except KeyError:
-            tokens = set(splitter.split(self.lower))
-            tokens.discard('')
+            if splitter is BASIC_SPLIT:
+                # the same tokens as the regex gives, in less than half
+                # the time
+                tokens = set(
+                    self.lower.encode('utf-8', 'surrogatepass')
+                    .translate(_SPLIT_TABLE).decode('ascii').split())
+            else:
+                tokens = set(splitter.split(self.lower))
+                tokens.discard('')
             self._sets[splitter] = tokens
             return tokens
 
@@ -98,7 +119,7 @@ class SoSMap():
     # directly follows a %XX escape sequence.
     strict_token_lookup = False
 
-    _token_split_re = re.compile(r'[^a-z0-9]+')
+    _token_split_re = BASIC_SPLIT
     # Strict version treats complete escape sequences as delimiters
     # Matches: non-alphanumeric OR escape sequences (URI, octal, ANSI)
     # ANSI: real \x1B[params m OR corrupted b;N;Nm (lowercase; input is
@@ -111,16 +132,6 @@ class SoSMap():
 
     # version of this map's section in the mapping file
     version = 1
-    # what fold_in() keeps of the map it rebuilds: what the cleaner set on
-    # it, what it noted while cleaning, and the regexes made of its items,
-    # which the items it gains are then added to
-    kept_in_fold = (
-        'before_allocate', 'miss_context', 'misses', '_frozen',
-        '_bad_items', '_regexes_made', '_regex_source', 'compiled_regexes',
-        'compiled_search', '_simple_tokens', '_complex_items',
-        '_complex_index', '_complex_always', '_regex_dict',
-        '_string_key_regexes',
-    )
 
     def __init__(self, _static_regex=re.compile(r'(?!)'),
                  strict_tokenisation=False, config=None):
@@ -134,18 +145,28 @@ class SoSMap():
         self._added = None
         self.initializing = True
         self.dataset = {}
-        # normalised obfuscated values, see value_key()
-        self.values = set()
+        # normalised obfuscated values, see value_key(), each to the item
+        # that holds it, normalised the same way
+        self.values = {}
         # items the parser matched that sanitize_item() refused, kept so a
         # repeat is ignored without storing an identity entry
         self._bad_items = set()
+        # those of them that were valid items, which are left as written
+        # for want of a value: {item: why}, for the cleaner to count
+        self.unallocated = {}
         # real items about to be given values, see reserve()
         self._reserved = set()
+        # whether a text that is one of the map's values is a real item,
+        # as in an archive sos clean has not cleaned, see taken_as_fake()
+        self.values_real = False
         # set by freeze(): add() records what it would allocate in misses,
         # under miss_context, the path being cleaned, instead
         self._frozen = False
         self.misses = {}
         self.miss_context = ''
+        # cleared where an item a frozen map does not hold is no miss, see
+        # SoSCleanerParser.looking_up_only()
+        self.counting_misses = True
         self._regexes_made = set()
         # the item each compiled regex, keyed in lower case, was made from
         self._regex_source = {}
@@ -153,12 +174,13 @@ class SoSMap():
         self.compiled_search = re.compile('(?!)')  # no match
         self._simple_tokens = set()
         self._complex_items = []
-        # complex items by their first token, and those that start with a
-        # delimiter; see _index_complex_item()
+        # complex items by their first token, the same by first token and
+        # length, and those that start with a delimiter; see
+        # _index_complex_item()
         self._complex_index = {}
+        self._complex_sizes = {}
         self._complex_always = []
         self._regex_dict = {}
-        self._string_key_regexes = {}
         self._static_regex = _static_regex
         # Select token splitter based on strict_tokenisation setting.
         # NOTE: Token lookup parsers always use basic splitting, regardless of
@@ -242,9 +264,14 @@ class SoSMap():
 
     def load_config(self, entries, section=None):
         # pylint: disable=unused-argument
-        """Rebuild every derived structure of this map from the mapping file
-        section. The base map only knows the dataset; maps with indexes or
-        counters override this and read what they need from ``section``.
+        """Load the entries of a mapping file section, and build every
+        structure derived from them. The base map only knows the dataset;
+        maps with indexes or counters override this and read what they need
+        from ``section``. A map may already hold some of the entries, as
+        when ``fold_in()`` loads another run's onto it: every structure is
+        then built as a union or a maximum of what the map held and what
+        the entries give, so that a second load keeps what the first load
+        and the run built, and an entry the map holds changes nothing.
 
         :param entries:     ``{real: fake}`` as written by ``export_entries``
         :type entries:      ``dict``
@@ -279,7 +306,7 @@ class SoSMap():
         """
         if not item or item in self.skip_keys or item in self._bad_items:
             return True
-        if self.value_known(item) or self.too_short(item):
+        if self.taken_as_fake(item) or self.too_short(item):
             return True
         for skip in self.ignore_matches:
             if re.match(skip, item, re.I):
@@ -313,7 +340,7 @@ class SoSMap():
 
     def insert_to_dataset(self, item, value):
         self.dataset[item] = value
-        self.values.add(self.value_key(value))
+        self.values.setdefault(self.value_key(value), self.value_key(item))
         if self._added is not None:
             self._added.append(item)
 
@@ -338,47 +365,27 @@ class SoSMap():
     def _miss(self, item):
         """``add()`` on a frozen map: an item pass one did not find. One
         the map could not obfuscate anyway is ignored as a live run ignores
-        it, not counted.
+        it, not counted. Where misses are not counted, the item is answered
+        as ``known()`` answers it.
         """
+        if not self.counting_misses:
+            value = self.known(item)
+            return item if value is None else value
         if self.validate_item(item):
             self.misses.setdefault(item, self.miss_context)
         else:
             self._bad_items.add(item)
         return item
 
-    def rebuilt(self, section):
-        """A new map of this kind loaded from ``section``, for
-        ``fold_in()`` to make this map of when another run's entries are
-        taken in, so the allocators avoid every value in it. Keys this map
-        holds that the section does not spell out keep their values.
-
-        :param section:     This map's section, merged with another run's
-        :type section:      ``dict``
-
-        :returns:   The new map
-        :rtype:     ``SoSMap``
-
-        :raises ValueError: when ``section`` cannot be loaded
-        """
-        fresh = type(self)(self._static_regex,
-                           strict_tokenisation=self.strict_tokenisation,
-                           config=section)
-        if fresh.section_discarded:
-            raise ValueError(fresh.section_error)
-        fresh.given_items = self.given_items
-        fresh._reserved = set(self._reserved)
-        for item, value in self.dataset.items():
-            if item not in fresh.dataset:
-                fresh.insert_to_dataset(item, value)
-        return fresh
-
     def fold_in(self, section):
         """Take in ``section``: this map's own section merged with what
         another run committed to the mapping file since this run read it.
-        The map becomes the one ``rebuilt()`` loads from it, so that it
-        never gives out a value the other run gave out, and goes on
-        answering as before for everything it held. A section that cannot
-        be loaded leaves the map as it is.
+        It is loaded onto the map as it stands, see ``load_config()``, so
+        that the map never gives out a value the other run gave out and
+        goes on answering as before for everything it held. Nothing else
+        of the map changes: a call may be under way, as an ``add()`` that
+        opened the round this is part of, and what it set stays set. A
+        section that cannot be loaded leaves the map as it is.
 
         :param section:     This map's section, merged with another run's
         :type section:      ``dict``
@@ -388,11 +395,19 @@ class SoSMap():
 
         :raises ValueError: when ``section`` cannot be loaded
         """
-        fresh = self.rebuilt(section)
-        gained = [item for item in fresh.dataset if item not in self.dataset]
-        kept = {name: getattr(self, name) for name in self.kept_in_fold}
-        self.__dict__.update(fresh.__dict__)
-        self.__dict__.update(kept)
+        if section.get('version') != self.version:
+            raise ValueError(f"section version {section.get('version')!r} "
+                             f"does not match map version {self.version}")
+        # a load that would fail on a new map would fail half way on this
+        pumped = type(self)(self._static_regex,
+                            strict_tokenisation=self.strict_tokenisation,
+                            config=section)
+        if pumped.section_discarded:
+            raise ValueError(pumped.section_error)
+        count = len(self.dataset)
+        self.load_config(section['entries'], section)
+        self.__dict__.pop('_lookup_tables', None)
+        gained = list(itertools.islice(self.dataset, count, None))
         if self.compile_regexes:
             for item in gained:
                 self.add_regex_item(item)
@@ -451,6 +466,26 @@ class SoSMap():
         """
         return not self.value_known(value) and not self.is_real(value)
 
+    def taken_as_fake(self, item):
+        """Whether ``item``, found in an archive, is taken for one of the
+        map's values, and so left as written. It is only where sos clean
+        has cleaned the archive before: elsewhere whatever wrote the
+        archive wrote it, as a real address can equal the value an
+        earlier archive's address was given, and it is a real item. A
+        parser never takes the values it writes itself for items, as it
+        does not look again where it wrote one.
+        """
+        return not self.values_real and self.value_known(item)
+
+    @contextlib.contextmanager
+    def values_as_real(self, real=True):
+        """Set ``values_real`` to ``real`` while in this context."""
+        was, self.values_real = self.values_real, real
+        try:
+            yield
+        finally:
+            self.values_real = was
+
     def value_known(self, item):
         """Whether ``item`` is an obfuscated value this map has produced or
         loaded, so that it must not be obfuscated again.
@@ -463,19 +498,85 @@ class SoSMap():
         """
         return self.value_key(item) in self.values
 
+    def known(self, item):
+        """The value of ``item`` where the map knows it, else None, found
+        without giving it a value or counting a miss. This is how other
+        written forms of known items are replaced: by lookup alone. Maps
+        that answer an item in more forms than their keys override this.
+
+        :param item:    The text found
+        :type item:     ``str``
+
+        :rtype:         ``str`` or ``None``
+        """
+        return self.dataset.get(item)
+
+    def lookup_table(self, name, build):
+        """The table ``build()`` makes from the dataset, made again only
+        once the dataset has grown, as it does when an item is given a
+        value. ``fold_in()`` drops every table, since what it loads may
+        change a value without growing the dataset.
+
+        :param name:    What the table is kept under
+        :type name:     ``str``
+
+        :param build:   Makes the table from the dataset
+        :type build:    ``callable``
+        """
+        size = len(self.dataset)
+        tables = self.__dict__.setdefault('_lookup_tables', {})
+        made = tables.get(name)
+        if made is None or made[0] != size:
+            made = tables[name] = (size, build())
+        return made[1]
+
     def add_sanitised_item_to_dataset(self, item):
         # an item is never given itself, as a real 98.0.0.1 would be
-        self._reserved.update(self.real_forms(item))
+        self.reserve([item])
         try:
-            self.insert_to_dataset(item, self.sanitize_item(item))
+            value = self.sanitize_item(item)
+            refused = self.refusal(item, value)
+            if refused:
+                raise ValueError(f"refused '{value}': {refused}")
+            self.insert_to_dataset(item, value)
         except Exception as err:  # pylint: disable=broad-except
-            # the parser matched something sanitize_item() cannot handle,
-            # such as an OID the IPv4 pattern took for an address. Remember
-            # it so the next lookup is ignored outright; it is never stored,
-            # so no identity entry reaches the mapping file
+            # a valid item that could not be given a value, as when the
+            # map's values have run out, is left as written. Remember it
+            # so the next lookup is ignored outright, and is never stored,
+            # so no identity entry reaches the mapping file; and count it,
+            # as the run cannot say it obfuscated everything it found
             self._bad_items.add(item)
+            self.unallocated[item] = f"{err.__class__.__name__}: {err}"
             soslog.debug(f"[cleaner] {self.cname} could not obfuscate "
                          f"'{item}': {err}")
+
+    def refusal(self, item, value):
+        """Why ``value``, which ``sanitize_item()`` gave ``item``, must not
+        be stored, or None. Whatever a map's allocator does, no value is
+        the item itself, a real item, or the value of another item, so
+        that no two items look the same in what is written and no real
+        item is written as a value. Two spellings of one item, which
+        ``value_key()`` makes one, may share a value, as an address with
+        and without its prefix length do, and so may the items of a value
+        the map gives out shared, see ``shared_value()``.
+
+        :rtype:     ``str`` or None
+        """
+        if value == item:
+            return "it is the item itself"
+        mine = self.value_key(item)
+        phantom = self.values.get(self.value_key(value), mine)
+        if phantom != mine and not self.shared_value(value):
+            return "another item holds it already"
+        if self.is_real(value):
+            return "it is a real item"
+        return None
+
+    def shared_value(self, value):  # pylint: disable=unused-argument
+        """Whether ``value`` is one the map gives to more than one item by
+        design, which no item holds alone. The base map has none.
+        """
+        return False
 
     def add(self, item):
         """Add a particular item to the map, generating an obfuscated pair
@@ -527,8 +628,12 @@ class SoSMap():
         :param item:    The unobfuscated item to generate a regex for
         :type item:     ``str``
         """
-        if self.ignore_item(item):
-            return
+        # a key equal to a value is looked for in every archive: where the
+        # archive takes it for the value, see taken_as_fake(), the parser
+        # leaves it as written
+        with self.values_as_real():
+            if self.ignore_item(item):
+                return
         # skip items already in the _regexes_made set and items detected by
         # parser._parse_line via the static regex_pattern
         if (item not in self._regexes_made and
@@ -554,11 +659,7 @@ class SoSMap():
             _reg = self.get_regex_result(item)
             if self.use_token_lookup:
                 self._regex_dict[item] = _reg
-                if self._is_simple_token(item):
-                    self._simple_tokens.add(item)
-                else:
-                    self._complex_items.append(item)
-                    self._index_complex_item(item)
+                self._file_token_item(item)
             else:
                 self.compiled_regexes.append((item, _reg))
                 self.compiled_regexes.sort(
@@ -572,18 +673,13 @@ class SoSMap():
                 self._regex_dict = {
                     item: self.get_regex_result(item) for item in keys
                 }
-            self._simple_tokens = {
-                item for item in self._regexes_made
-                if self._is_simple_token(item)
-            }
-            self._complex_items = [
-                item for item in self._regexes_made
-                if not self._is_simple_token(item)
-            ]
+            self._simple_tokens = set()
+            self._complex_items = []
             self._complex_index = {}
+            self._complex_sizes = {}
             self._complex_always = []
-            for item in self._complex_items:
-                self._index_complex_item(item)
+            for item in self._regexes_made:
+                self._file_token_item(item)
         else:
             if not only_search:
                 self.compiled_regexes = [
@@ -604,6 +700,16 @@ class SoSMap():
         """
         return self._token_splitter.search(item) is None
 
+    def _file_token_item(self, item):
+        """File ``item`` as a simple token, or as a complex item under
+        its first token.
+        """
+        if self._is_simple_token(item):
+            self._simple_tokens.add(item)
+        else:
+            self._complex_items.append(item)
+            self._index_complex_item(item)
+
     def _index_complex_item(self, item):
         """File a complex item under its first token, so a line is only
         searched for it when the line holds that token.
@@ -611,8 +717,43 @@ class SoSMap():
         first = self._token_splitter.split(item, maxsplit=1)[0]
         if first:
             self._complex_index.setdefault(first, []).append(item)
+            self._complex_sizes.setdefault(first, {}).setdefault(
+                len(item), set()).add(item)
         else:
             self._complex_always.append(item)
+
+    def _complex_in(self, first, line_lower):
+        """The complex items filed under ``first`` that ``line_lower``
+        holds anywhere, as a substring. A few items are looked for one by
+        one. Where hosts are named 'node-001' to 'node-500' that would be
+        five hundred searches of every line with the word 'node' in it:
+        instead, the text at each place the line has the first token is
+        looked up among the items, once for each length they come in. An
+        item starts with its first token, so it is found either way.
+
+        :param first:       A first token, lower case, that items share
+        :type first:        ``str``
+
+        :param line_lower:  The line in lower case
+        :type line_lower:   ``str``
+
+        :returns:   The items found
+        :rtype:     ``list`` or ``set``
+        """
+        items = self._complex_index[first]
+        sizes = self._complex_sizes[first]
+        if len(items) <= SMALL_GROUP or \
+                line_lower.count(first) * len(sizes) >= len(items):
+            return [item for item in items if item in line_lower]
+        found = set()
+        at = line_lower.find(first)
+        while at >= 0:
+            for size, group in sizes.items():
+                piece = line_lower[at:at + size]
+                if piece in group:
+                    found.add(piece)
+            at = line_lower.find(first, at + 1)
+        return found
 
     def get_matched_items(self, line, tokens=None):
         """Return (item, regex) pairs for items that match in the line.
@@ -638,16 +779,25 @@ class SoSMap():
             for item in found & self._simple_tokens:
                 result.append((item, self._regex_dict[item]))
             if self._index_complex:
+                index = self._complex_index
+                # set.intersection() walks all of a dict it is given, so
+                # give it the index only while that is the shorter walk
+                if len(index) < len(found):
+                    firsts = found.intersection(index)
+                else:
+                    firsts = [token for token in found if token in index]
                 complex_items = [
-                    item for token in found.intersection(self._complex_index)
-                    for item in self._complex_index[token]
+                    item for first in firsts
+                    for item in self._complex_in(first, line_lower)
                 ]
-                complex_items.extend(self._complex_always)
+                complex_items.extend(
+                    item for item in self._complex_always
+                    if item in line_lower)
             else:
-                complex_items = self._complex_items
+                complex_items = [item for item in self._complex_items
+                                 if item in line_lower]
             for item in complex_items:
-                if item in line_lower:
-                    result.append((item, self._regex_dict[item]))
+                result.append((item, self._regex_dict[item]))
 
             if len(result) > 1:
                 result.sort(key=lambda x: len(x[0]), reverse=True)
@@ -733,41 +883,18 @@ class SoSMap():
         item = self._apply_word_boundaries(self.get_regex_escape(item))
         return re.compile(item, re.I)
 
-    def _string_key_pattern(self, key):
-        """Pattern for ``key`` as a whole token inside a bare string. Maps
-        whose keys can be a prefix of a longer key of the same kind, such as
-        IPv4 addresses, override this to tighten the boundaries.
-        """
-        return rf'(?<![0-9a-zA-Z:]){re.escape(key)}(?![0-9a-zA-Z:])'
-
-    def get_string_key_regex(self, key):
-        """Regex used when substituting ``key`` inside a filename or other
-        bare string, so that a key is only replaced as a whole token and
-        never inside a longer key that happens to contain it.
-
-        :param key:     The unobfuscated item to build the regex for
-        :type key:      ``str``
-
-        :returns:       A compiled regex matching ``key`` as a whole token
-        :rtype:         ``re.Pattern``
-        """
-        try:
-            return self._string_key_regexes[key]
-        except KeyError:
-            reg = re.compile(self._string_key_pattern(key), re.I)
-            self._string_key_regexes[key] = reg
-            return reg
-
     def sanitize_item(self, item):
         """Perform the obfuscation relevant to the item being added to the map.
 
-        This should be overridden by each type of map that subclasses SoSMap
+        Each type of map that subclasses SoSMap overrides this: the base map
+        has no values to give, and an item it is asked for is left as
+        written and counted, see ``add_sanitised_item_to_dataset()``.
 
         Positional arguments:
 
             :param item:        The plaintext object to obfuscate
         """
-        return item
+        raise NotImplementedError(f"{self.cname} has no values to give")
 
     def get(self, item):
         """Retrieve an item's obfuscated counterpart from the map. If the item

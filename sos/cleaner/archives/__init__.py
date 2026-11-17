@@ -33,12 +33,14 @@ from sos.cleaner.exceptions import CleanerFatalError, system_failure
 from sos.cleaner.archives.members import MemberLedger, member_parts
 from sos.utilities import (file_is_binary, sos_get_command_output,
                            file_is_certificate, BlockXZFile)
+from sos import __version__
 
 # maximum length, in bytes, of a single path component
 NAME_MAX = 255
 # longest file extension, in bytes, to keep when shortening a name
 NAME_EXT_MAX = 16
-
+# where an sos report or collect archive has its manifest
+MANIFEST = 'sos_reports/manifest.json'
 
 # the byte order marks of the encodings a file to clean may be in besides
 # UTF-8, longest first: a UTF-32 mark starts with the UTF-16 one
@@ -312,6 +314,8 @@ class SoSObfuscationArchive():
         # the paths of every file and link it has
         self.prep_files = None
         self.members_read = None
+        # see cleaned_before
+        self._cleaned_before = None
         self.log_info(
             f"Loaded {self.archive_path} as type {self.description}"
         )
@@ -450,13 +454,14 @@ class SoSObfuscationArchive():
     def set_parsers(self, parsers):
         self.parsers = parsers  # TODO: include this in __init__?
 
-    def _cleaning_parsers(self, action):
+    def _cleaning_parsers(self, action, lookups=False):
         """The parsers that clean a file ``classify_file()`` gave
         ``action``, in their order: pass one scans the file with exactly
-        those that pass two cleans it with.
+        those that pass two cleans it with. With ``lookups``, pass two's
+        parsers: those and the ones that only look up known items in it.
         """
-        return [_p for _p in self.parsers
-                if _p.map_file_key in action.parsers]
+        keys = action.parsers + action.lookups if lookups else action.parsers
+        return [_p for _p in self.parsers if _p.map_file_key in keys]
 
     def obfuscate_line(self, line, parsers=None):
         """Run a line through each of the obfuscation parsers, keeping a
@@ -538,13 +543,21 @@ class SoSObfuscationArchive():
                 # cleaned under the name of its text form
                 action = CERTIFICATE
                 rel_name = f"{rel_name}.text"
-        parsers = tuple(
-            _p.map_file_key for _p in self.parsers
-            if not any(_skip.match(rel_name) for _skip in _p.skip_patterns)
-        )
-        if not parsers:
+        # a file the user named is left alone by every parser; one a
+        # parser skips by its own list gets the items its map already holds
+        # replaced, as a package list does the address of a repository
+        parsers = []
+        lookups = []
+        for _p in self.parsers:
+            if any(_skip.match(rel_name) for _skip in _p.user_skip_patterns):
+                continue
+            if any(_skip.match(rel_name) for _skip in _p.skip_patterns):
+                lookups.append(_p.map_file_key)
+            else:
+                parsers.append(_p.map_file_key)
+        if not parsers and not lookups:
             return FileAction(UNPARSED, ())
-        return FileAction(action, parsers)
+        return FileAction(action, tuple(parsers), tuple(lookups))
 
     def set_miss_context(self, rel_name):
         """Name the path being cleaned, for the misses a frozen map
@@ -602,9 +615,13 @@ class SoSObfuscationArchive():
                 filename = self.certificate_to_text(filename)
                 rel_name = os.path.relpath(filename,
                                            start=self.extracted_path)
-            _parsers = self._cleaning_parsers(action)
+            _parsers = self._cleaning_parsers(action, lookups=True)
             self.log_debug(f"Obfuscating {rel_name or filename}")
-            subs = self._rewrite_file(filename, _parsers)
+            with contextlib.ExitStack() as looking:
+                for _p in _parsers:
+                    if _p.map_file_key in action.lookups:
+                        looking.enter_context(_p.looking_up_only())
+                subs = self._rewrite_file(filename, _parsers)
             if subs:
                 self.update_sub_count(subs)
 
@@ -738,8 +755,8 @@ class SoSObfuscationArchive():
 
     def scan_name(self, name, rel_name, result, column=0):
         """Record the items in a name that renaming it would allocate. A
-        name is cleaned by every parser's ``parse_string_for_keys()``, in
-        which only the parsers with compiled regexes run their pattern.
+        name is cleaned by every parser's ``parse_string_for_keys()``,
+        which runs the parser's pattern on it.
 
         :param name:        The name, or path, as it would be renamed
         :param rel_name:    The path the name belongs to, for its position
@@ -747,8 +764,6 @@ class SoSObfuscationArchive():
         :param column:      Where ``name`` starts at that position
         """
         for parser in self.parsers:
-            if not parser.compile_regexes:
-                continue
             for item, col in parser.scan_name(name):
                 result.add(parser.map_file_key, item,
                            (rel_name, 0, column + col))
@@ -1024,6 +1039,9 @@ class SoSObfuscationArchive():
         # before the permissions are changed for the cleaner's own use
         self.ledger = ledger or MemberLedger.from_tree(self.extracted_path)
         self.packed_dirs = self._load_packed_dirs()
+        if self.cleaned_before:
+            self.log_info("Cleaned by sos clean before: a value found in it "
+                          "is taken for one")
         # if we're running as non-root (e.g. collector), then we can have a
         # situation where a particular path has insufficient permissions for
         # us to rewrite the contents and/or add it to the ending tarfile.
@@ -1402,6 +1420,60 @@ class SoSObfuscationArchive():
         # don't fail on dir-level symlinks
         return False
 
+    def _manifest(self):
+        """The archive's manifest, or {} where it has none that reads."""
+        content = self.get_file_content(MANIFEST)
+        if not content:
+            return {}
+        try:
+            manifest = json.loads(content)
+        except ValueError as err:
+            self.log_debug(f"Could not read the manifest: {err}")
+            return {}
+        return manifest if isinstance(manifest, dict) else {}
+
+    @property
+    def cleaned_before(self):
+        """Whether sos clean has cleaned the archive before, as a section
+        of the cleaner's in its manifest says: 'sos report --clean' and
+        'sos collect --clean' write one, and sos clean adds one to the
+        manifest of an archive it cleans, see ``note_cleaned()``. Only in
+        such an archive is a text equal to a value taken for one, see
+        ``SoSMap.taken_as_fake()``. Read once, before the archive is
+        cleaned.
+        """
+        if self._cleaned_before is None:
+            components = self._manifest().get('components')
+            self._cleaned_before = (isinstance(components, dict) and
+                                    'cleaner' in components)
+        return self._cleaned_before
+
+    def note_cleaned(self):
+        """Add a section of the cleaner's to the manifest of the archive,
+        where it has one without, once pass two has cleaned it, so that a
+        later run takes the values in the archive for values, see
+        ``cleaned_before``.
+        """
+        path = os.path.join(self.extracted_path, MANIFEST)
+        if os.path.islink(os.path.dirname(path)) or os.path.islink(path) \
+                or not os.path.isfile(path):
+            return
+        manifest = self._manifest()
+        components = manifest.get('components')
+        if not isinstance(components, dict) or 'cleaner' in components:
+            return
+        components['cleaner'] = {'cleaned_by': 'sos clean',
+                                 'version': __version__}
+        try:
+            with open(path, 'w', encoding='utf-8') as technotronic:
+                json.dump(manifest, technotronic, indent=4)
+        except OSError as err:
+            if system_failure(err):
+                raise CleanerFatalError(
+                    f"could not write {MANIFEST}: {err}") from err
+            self.log_info(f"Could not note the cleaning in {MANIFEST}: "
+                          f"{err}")
+
     def _load_packed_dirs(self):
         """Load the list of directories the report '--pack-dir' option packed
         into tarballs, as recorded in the archive's manifest, and translate
@@ -1415,11 +1487,11 @@ class SoSObfuscationArchive():
         :returns:   Archive-relative paths of packed directory tarballs
         :rtype:     ``list``
         """
-        manifest = self.get_file_content('sos_reports/manifest.json')
+        manifest = self._manifest()
         if not manifest:
             return []
         try:
-            report_md = json.loads(manifest)['components']['report']
+            report_md = manifest['components']['report']
             return [
                 f"{path.rstrip(os.sep).lstrip(os.sep)}.tar"
                 for path in report_md.get('packed_dirs', [])

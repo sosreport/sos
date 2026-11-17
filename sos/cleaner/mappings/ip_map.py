@@ -8,9 +8,11 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import bisect
 import ipaddress
+import itertools
 import logging
-import re
+import math
 
 from sos.cleaner.mappings import OccupiedRanges, SoSMap
 
@@ -41,6 +43,15 @@ def _align_up(value, size):
     return (value + size - 1) // size * size
 
 
+def _block_at(blocks, value):
+    """The ``(start, end)`` of sorted, disjoint ``blocks`` that holds
+    ``value``, or None."""
+    i = bisect.bisect_right(blocks, (value, math.inf)) - 1
+    if i >= 0 and blocks[i][1] >= value:
+        return blocks[i]
+    return None
+
+
 class IPv4PoolExhausted(Exception):
     """Raised when no fake IPv4 address is left for a request"""
 
@@ -61,16 +72,19 @@ class SoSIPMap(OccupiedRanges, SoSMap):
     however, when retrieved by SoSCleaner any values will be strings.
     """
 
+    # matched from the start of an item, which may carry a netmask
     ignore_matches = [
-        r'127.*',
+        r'127\.',
         r'::1',
-        r'0\.(.*)?',
-        r'1\.(.*)?',
-        r'8.8.8.8',
-        r'8.8.4.4',
-        r'169.254.*',
+        r'0\.',
+        # public DNS resolvers, as a whole address
+        r'1\.1\.1\.1(/|$)',
+        r'1\.0\.0\.1(/|$)',
+        r'8\.8\.8\.8(/|$)',
+        r'8\.8\.4\.4(/|$)',
+        r'169\.254\.',
         r'2(2[4-9]|3[0-9])\.',   # 224.x.x.x – 239.x.x.x (RFC 5771 multicast)
-        r'255.*',
+        r'255\.',
     ]
 
     compile_regexes = False
@@ -84,7 +98,25 @@ class SoSIPMap(OccupiedRanges, SoSMap):
         self._host_cursor = {}     # fake IPv4Network -> next host offset
         # the fake side of the allocator: sorted (start, end) integer pairs
         # for every reserved range and allocated or loaded fake network
+        # that is not inside another
         self._occupied = []
+        # fake IPv4Network -> sorted (start, end) of the fake networks
+        # placed inside it, as their real networks are inside its real one
+        self._children = {}
+        # every value given, as an integer; and every key's address with
+        # its value's, as integers: where a network can go inside another
+        # is read from these, see _block_free(). They are sorted only when
+        # read, see _sort_given(): an insert in order for each value would
+        # take time in the square of their number
+        self._given = []
+        self._given_real = []
+        self._given_sorted = True
+        # (fake IPv4Network, block size) -> the next place to try for a
+        # network of that size inside it, see _nested_network()
+        self._nest_cursor = {}
+        # the real addresses in the fake pool, sorted, as integers: no
+        # fake network is placed where it would hold one
+        self._real_in_pool = []
         self._regions = {}         # prefixlen -> base of its current region
         self._region_cursor = {}   # prefixlen -> next candidate int
         self._claimed_regions = set()  # every region base ever claimed
@@ -101,10 +133,26 @@ class SoSIPMap(OccupiedRanges, SoSMap):
         # a fake address is the same address with or without its netmask
         return value.split('/', maxsplit=1)[0]
 
-    def _string_key_pattern(self, key):
-        # a digit, or a dot and a digit, on either side means the string
-        # holds a longer address that merely contains this one
-        return rf'(?<!\d)(?<!\d\.){re.escape(key)}(?!\d)(?!\.\d)'
+    def insert_to_dataset(self, item, value):
+        super().insert_to_dataset(item, value)
+        try:
+            real = int(ipaddress.IPv4Address(self.value_key(item)))
+            fake = int(ipaddress.IPv4Address(self.value_key(value)))
+        except ValueError:
+            # load_config() refuses the entry
+            return
+        self._given.append(fake)
+        self._given_real.append((real, fake))
+        self._given_sorted = False
+
+    def _sort_given(self):
+        """Sort what insert_to_dataset() added to ``_given`` and
+        ``_given_real`` since they were last read. Both are in order up to
+        it, which the sort runs through once."""
+        if not self._given_sorted:
+            self._given.sort()
+            self._given_real.sort()
+            self._given_sorted = True
 
     def validate_item(self, item):
         try:
@@ -143,6 +191,66 @@ class SoSIPMap(OccupiedRanges, SoSMap):
         # fallback to the default map behavior of adding it fresh
         return self.add(item)
 
+    def known(self, item):
+        value = self.dataset.get(item)
+        if value is None and '/' not in item:
+            value = self._bare_to_cidr.get(item)
+        return value
+
+    def hex_values(self):
+        """The addresses and network addresses the map knows, as 8 hex
+        digits in upper case, as the kernel and chrony write them: real to
+        fake in network byte order, and the same in reverse byte order.
+
+        :rtype: ``tuple``, ``(dict, dict)``
+        """
+        return self.lookup_table('hex', self._hex_tables)
+
+    def _hex_tables(self):
+        big, little = {}, {}
+        for real, fake in self.dataset.items():
+            try:
+                real_bytes = bytes(int(part) for part in
+                                   real.split('/')[0].split('.'))
+                fake_bytes = bytes(int(part) for part in
+                                   fake.split('/')[0].split('.'))
+            except ValueError:
+                continue
+            big.setdefault(real_bytes.hex().upper(), fake_bytes.hex().upper())
+            little.setdefault(real_bytes[::-1].hex().upper(),
+                              fake_bytes[::-1].hex().upper())
+        return big, little
+
+    def reserve(self, items):
+        super().reserve(items)
+        for kate in items:
+            self._note_real(kate)
+
+    def _note_real(self, item):
+        """Note the address of ``item``, a real item, if it is in the fake
+        pool, see ``_first_real()``."""
+        try:
+            addr = int(ipaddress.IPv4Interface(
+                item.lstrip(self._filt_chars)).ip)
+        except ValueError:
+            return
+        i = bisect.bisect_left(self._real_in_pool, addr)
+        if POOL_START <= addr <= POOL_END and \
+                self._real_in_pool[i:i + 1] != [addr]:
+            self._real_in_pool.insert(i, addr)
+
+    def _first_real(self, start, end):
+        """The first real address between ``start`` and ``end``, or None: a
+        fake network there would give out a real network, or an address
+        some real host has, as a fake."""
+        i = bisect.bisect_left(self._real_in_pool, start)
+        if i < len(self._real_in_pool) and self._real_in_pool[i] <= end:
+            return self._real_in_pool[i]
+        return None
+
+    def _holds_real(self, start, end):
+        return self._first_real(start, end) is not None
+
     def candidate(self, item):
         item = item.lstrip(self._filt_chars)
         if item in self.dataset:
@@ -168,15 +276,17 @@ class SoSIPMap(OccupiedRanges, SoSMap):
         return ipaddress.IPv4Network((net_int, plen)), hit
 
     @staticmethod
-    def _longest_match(index, addr):
+    def _longest_match(index, addr, below=33):
         """The entry of ``index``, ``{prefixlen: {network int: value}}``,
-        for the longest prefix that holds ``addr``.
+        for the longest prefix shorter than ``below`` that holds ``addr``.
 
         :returns:   The network as an integer, its prefix length and the
                     value, or None
         :rtype:     ``tuple``
         """
         for plen in sorted(index, reverse=True):
+            if plen >= below:
+                continue
             # addr with its last 32 - plen bits cleared, its network address
             # at plen bits. addr has 32 bits, so the one bits the shift
             # pushes past bit 31 drop out at the first &, and the last &
@@ -194,6 +304,8 @@ class SoSIPMap(OccupiedRanges, SoSMap):
         """
 
         addr = ipaddress.ip_interface(item)
+        # no item is ever given itself
+        self.reserve([item])
         if '/' not in item:
             return self._sanitize_host(addr.ip)
         network = addr.network
@@ -210,8 +322,13 @@ class SoSIPMap(OccupiedRanges, SoSMap):
                 # hosts of a network that fell back are singles too
                 fake_host = self._new_obfuscated_single_address()
             else:
-                fake_host = str(self._allocate_host(fake_net, addr.ip,
-                                                    network))
+                # in a network known inside this one, if its fake is
+                # inside this one's fake as well
+                inner, inner_fake = self._enclosing_network(addr.ip)
+                if inner_fake is None or not inner_fake.subnet_of(fake_net):
+                    inner, inner_fake = network, fake_net
+                fake_host = str(self._allocate_host(inner_fake, addr.ip,
+                                                    inner))
         self._bare_to_cidr[str(addr.ip)] = fake_host
         return f"{fake_host}/{network.prefixlen}"
 
@@ -301,7 +418,14 @@ class SoSIPMap(OccupiedRanges, SoSMap):
             return fake_net.broadcast_address
         offset = self._host_cursor.get(fake_net, 1)
         last = fake_net.num_addresses - 1
+        base = int(fake_net.network_address)
+        children = self._children.get(fake_net, ())
         while offset < last:
+            # the networks inside this one give their own hosts
+            child = _block_at(children, base + offset)
+            if child is not None:
+                offset = child[1] - base + 1
+                continue
             candidate = fake_net.network_address + offset
             offset += 1
             if self.value_free(str(candidate)):
@@ -324,30 +448,142 @@ class SoSIPMap(OccupiedRanges, SoSMap):
 
     def _new_obfuscated_single_address(self):
         """The next single address: sequential from the cursor, skipping last
-        octets 0 and 255 and any value this map already knows.
+        octets 0 and 255 and any value this map already knows. Past the end
+        of the range, the first free one from its start, as a loaded value
+        near the end may have moved the cursor there.
         """
-        cursor = self._single_cursor
-        while True:
-            cursor += 1
-            if cursor > SINGLE_END:
-                raise IPv4PoolExhausted(
-                    'no single IPv4 address left between 98.0.0.1 and '
-                    '99.255.255.254')
+        for cursor in itertools.chain(
+                range(self._single_cursor + 1, SINGLE_END + 1),
+                range(SINGLE_START + 1, self._single_cursor + 1)):
             if cursor % 256 in (0, 255):
                 continue
             _addr = str(ipaddress.IPv4Address(cursor))
             if self.value_free(_addr):
                 self._single_cursor = cursor
                 return _addr
+        raise IPv4PoolExhausted('no single IPv4 address left between '
+                                '98.0.0.1 and 99.255.255.254')
 
     def _new_obfuscated_network(self, network):
         """Allocate and record the fake network for ``network``, keeping its
-        prefix length. Raises ``IPv4PoolExhausted`` when nothing fits.
+        prefix length: inside the fake of the smallest known network that
+        holds it, where there is room, else on its own. Raises
+        ``IPv4PoolExhausted`` when nothing fits.
         """
-        fake = self._allocate_network(network.prefixlen)
+        fake = self._nested_network(network)
+        if fake is None:
+            fake = self._allocate_network(network.prefixlen)
+        # never stored where it is refused, so never written or kept
+        refused = self.refusal(str(network), str(fake))
+        if refused:
+            raise ValueError(f"refused '{fake}' for '{network}': {refused}")
         self._index_network(network, fake)
         self.insert_to_dataset(str(network), str(fake))
         return fake
+
+    def _nested_network(self, network):
+        """A fake for ``network`` inside the fake of the smallest known
+        network that holds it, so that its hosts are in that network as
+        the real ones are, or None where no known network holds it or its
+        fake has no room. The block is aligned and free for it, see
+        ``_block_free()``, and is the fake's first or last only where
+        ``network`` starts or ends where its parent does. Tried first are
+        the blocks that hold values its own addresses were given, as
+        where its parent gave its hosts their values before it was known;
+        then its parent's first or last block where it may take one; then
+        the others in order, from where the last network of its size was
+        placed in that fake.
+
+        :param network: The real network
+        :type network:  ``ipaddress.IPv4Network``
+
+        :rtype:     ``ipaddress.IPv4Network`` or None
+        """
+        found = self._longest_match(self._net_index, network.network_address,
+                                    below=network.prefixlen)
+        if found is None:
+            return None
+        self._sort_given()
+        net_int, plen, fake_parent = found
+        parent = ipaddress.IPv4Network((net_int, plen))
+        size = network.num_addresses
+        base = int(fake_parent.network_address)
+        count = fake_parent.num_addresses // size
+        lowest = 0 if network.network_address == parent.network_address \
+            else 1
+        highest = count - 1 \
+            if network.broadcast_address == parent.broadcast_address \
+            else count - 2
+        children = self._children.setdefault(fake_parent, [])
+
+        def placed(slot):
+            start = base + slot * size
+            if not self._block_free(network, start, start + size - 1,
+                                    children):
+                return None
+            bisect.insort(children, (start, start + size - 1))
+            return ipaddress.IPv4Network((start, network.prefixlen))
+
+        lo = bisect.bisect_left(self._given_real,
+                                (int(network.network_address), -1))
+        hi = bisect.bisect_right(self._given_real,
+                                 (int(network.broadcast_address), math.inf))
+        preferred = [(fake - base) // size
+                     for _, fake in self._given_real[lo:hi]
+                     if 0 <= fake - base < fake_parent.num_addresses]
+        preferred += [slot for slot in (0, count - 1)
+                      if slot in (lowest, highest)]
+        tried = set()
+        for slot in preferred:
+            if slot in tried or not lowest <= slot <= highest:
+                continue
+            tried.add(slot)
+            fake = placed(slot)
+            if fake is not None:
+                return fake
+        key = (fake_parent, size)
+        cursor = self._nest_cursor.get(key, 1)
+        for slot in range(cursor, count - 1):
+            if slot in tried:
+                continue
+            fake = placed(slot)
+            if fake is not None:
+                self._nest_cursor[key] = slot + 1
+                return fake
+        self._nest_cursor[key] = max(cursor, count - 1)
+        return None
+
+    def _block_free(self, network, start, end, children):
+        """Whether the aligned block from ``start`` to ``end`` can be the
+        fake of ``network``: no real address of the run is in it, no other
+        fake network is in it or holds it, and every value in it is that
+        of an address in ``network``, its network and broadcast addresses
+        only at the block's first and last, so that no value moves to a
+        network its address is not in.
+        """
+        if self._holds_real(start, end):
+            return False
+        # aligned blocks either nest or are apart: one in the way holds
+        # the start or is inside this block
+        i = bisect.bisect_left(children, (start, -1))
+        if _block_at(children, start) is not None or \
+                (i < len(children) and children[i][0] <= end):
+            return False
+        first = int(network.network_address)
+        last = int(network.broadcast_address)
+        for at in range(bisect.bisect_left(self._given, start),
+                        bisect.bisect_right(self._given, end)):
+            fake = self._given[at]
+            real = self.values.get(str(ipaddress.IPv4Address(fake)))
+            try:
+                real = int(ipaddress.IPv4Address(real))
+            except ValueError:
+                return False
+            if not first <= real <= last or \
+                    (fake == start) != (real == first) or \
+                    (fake == end) != (real == last):
+                return False
+        return True
 
     def _region_blocker(self, start, end):
         """The end of a claimed region overlapping the range, or None."""
@@ -356,9 +592,9 @@ class SoSIPMap(OccupiedRanges, SoSMap):
                 return base + REGION_SIZE - 1
         return None
 
-    def _next_free_region(self):
-        """The lowest in-pool /8 that no prefix length has claimed and no
-        single occupied block covers entirely.
+    def _free_regions(self):
+        """Each in-pool /8 that no prefix length has claimed and no single
+        occupied block covers entirely, lowest first.
         """
         for base in range(POOL_START, POOL_END + 1, REGION_SIZE):
             if base in self._claimed_regions:
@@ -367,9 +603,27 @@ class SoSIPMap(OccupiedRanges, SoSMap):
             blocker = self._blocker(base, end)
             if blocker and blocker[0] <= base and blocker[1] >= end:
                 continue
-            return base
-        raise IPv4PoolExhausted('no free /8 region left between 100.0.0.0 '
-                                'and 223.255.255.255')
+            yield base
+
+    def _place_in_region(self, plen, base, cursor):
+        """The first free aligned /``plen`` from ``cursor`` to the end of
+        the region at ``base``, occupied and with the prefix length's
+        cursor moved past it, or None where there is no room.
+        """
+        size = 1 << (32 - plen)
+        region_end = base + REGION_SIZE - 1
+        start = _align_up(cursor, size)
+        while start + size - 1 <= region_end:
+            end = start + size - 1
+            blocker = self._blocker(start, end)
+            real = self._first_real(start, end)
+            if blocker is None and real is None:
+                self._occupy(start, end)
+                self._region_cursor[plen] = end + 1
+                return ipaddress.IPv4Network((start, plen))
+            past = max(blocker[1] if blocker else 0, real or 0)
+            start = _align_up(past + 1, size)
+        return None
 
     def _allocate_network(self, plen):
         """The next free fake network of ``plen`` bits: an aligned block from
@@ -392,31 +646,30 @@ class SoSIPMap(OccupiedRanges, SoSMap):
                 end = start + size - 1
                 blocker = self._blocker(start, end)
                 region_end = self._region_blocker(start, end)
-                if blocker is None and region_end is None:
+                real = self._first_real(start, end)
+                if blocker is None and region_end is None and real is None:
                     self._occupy(start, end)
                     return ipaddress.IPv4Network((start, plen))
-                past = max(blocker[1] if blocker else 0, region_end or 0)
+                past = max(blocker[1] if blocker else 0, region_end or 0,
+                           real or 0)
                 start = _align_up(past + 1, size)
             raise IPv4PoolExhausted(f"no room left in the fake pool for a "
                                     f"/{plen}")
-        while True:
-            if plen not in self._regions:
-                base = self._next_free_region()
+        if plen in self._regions:
+            placed = self._place_in_region(plen, self._regions[plen],
+                                           self._region_cursor[plen])
+            if placed is not None:
+                return placed
+        # a region is claimed only for a network placed in it, so one that
+        # fits nowhere leaves every region to the other prefix lengths
+        for base in self._free_regions():
+            placed = self._place_in_region(plen, base, base)
+            if placed is not None:
                 self._regions[plen] = base
-                self._region_cursor[plen] = base
                 self._claimed_regions.add(base)
-            region_end = self._regions[plen] + REGION_SIZE - 1
-            start = _align_up(self._region_cursor[plen], size)
-            while start + size - 1 <= region_end:
-                end = start + size - 1
-                blocker = self._blocker(start, end)
-                if blocker is None:
-                    self._occupy(start, end)
-                    self._region_cursor[plen] = end + 1
-                    return ipaddress.IPv4Network((start, plen))
-                start = _align_up(blocker[1] + 1, size)
-            # the region is full; the next pass claims another
-            del self._regions[plen]
+                return placed
+        raise IPv4PoolExhausted(f"no room left in the fake pool for a "
+                                f"/{plen}")
 
     def export_section(self):
         section = super().export_section()
@@ -432,18 +685,23 @@ class SoSIPMap(OccupiedRanges, SoSMap):
         # 0.0.0.0 is never obfuscated, whatever a file holds for it
         entries = {item: value for item, value in entries.items()
                    if item.split('/', maxsplit=1)[0] != '0.0.0.0'}
+        # the fake networks placed before this load, as by an earlier one
+        # or by the run, see fold_in()
+        held = set(self._networks.values())
         super().load_config(entries, section)
-        self.fallback = [net for net in (section or {}).get('fallback', [])
-                         if net.split('/', maxsplit=1)[0] != '0.0.0.0']
+        self.fallback = list(dict.fromkeys(self.fallback + [
+            net for net in (section or {}).get('fallback', [])
+            if net.split('/', maxsplit=1)[0] != '0.0.0.0']))
         fallen = set(self.fallback)
         highest_host = {}     # fake IPv4Network -> highest fake host int
-        highest_net = {}      # prefixlen -> highest fake network end int
         bare_fakes = []
+        loaded_nets = []
         for item, value in entries.items():
             # an entry that is not a pair of addresses raises, and the
             # section is discarded
             real = ipaddress.IPv4Interface(item)
             fake = ipaddress.IPv4Interface(value)
+            self._note_real(item)
             if '/' not in item:
                 bare_fakes.append(fake.ip)
                 continue
@@ -460,24 +718,14 @@ class SoSIPMap(OccupiedRanges, SoSMap):
                 bare_fakes.append(fake.ip)
             elif real.ip == real.network.network_address:
                 self._index_network(real.network, fake.network)
-                start = int(fake.network.network_address)
-                end = int(fake.network.broadcast_address)
-                self._occupy(start, end)
-                plen = fake.network.prefixlen
-                if plen > 8:
-                    self._claimed_regions.add(start - start % REGION_SIZE)
-                    highest_net[plen] = max(highest_net.get(plen, 0), end)
+                loaded_nets.append(fake.network)
             else:
                 self._bare_to_cidr[str(real.ip)] = str(fake.ip)
-                if not self._is_edge(fake.ip, fake.network):
-                    highest_host[fake.network] = max(
-                        highest_host.get(fake.network, 0), int(fake.ip))
-        # a bare fake inside a loaded fake network advances that network's
-        # cursor; any other inside the single range advances that cursor
-        fake_index = {}
-        for fake_net in self._networks.values():
-            fake_index.setdefault(fake_net.prefixlen, {})[
-                int(fake_net.network_address)] = fake_net
+                bare_fakes.append(fake.ip)
+        fake_index = self._place_loaded(loaded_nets, held)
+        # a host's fake inside a loaded fake network advances the cursor of
+        # the smallest that holds it; any other inside the single range
+        # advances that cursor
         for fake_ip in bare_fakes:
             found = self._longest_match(fake_index, fake_ip)
             if found is not None:
@@ -488,10 +736,43 @@ class SoSIPMap(OccupiedRanges, SoSMap):
             elif SINGLE_START < int(fake_ip) <= SINGLE_END:
                 self._single_cursor = max(self._single_cursor, int(fake_ip))
         for fake_net, highest in highest_host.items():
-            self._host_cursor[fake_net] = \
-                highest - int(fake_net.network_address) + 1
-        # a length's region is the /8 holding its highest loaded fake and
-        # its cursor sits just past that fake
+            self._host_cursor[fake_net] = max(
+                self._host_cursor.get(fake_net, 1),
+                highest - int(fake_net.network_address) + 1)
+
+    def _place_loaded(self, fakes, held=frozenset()):
+        """Occupy the loaded fake networks ``fakes``: each inside the
+        smallest other that holds it, as a network placed there is, and
+        the rest on their own. A length's region is the /8 of the pool
+        holding its highest fake on its own, and its cursor sits just past
+        that fake. The fake networks in ``held`` were placed before, and
+        are only looked at.
+
+        :returns:   Every fake network, ``{prefixlen: {int: network}}``
+        :rtype:     ``dict``
+        """
+        fake_index = {}
+        highest_net = {}      # prefixlen -> highest fake network end int
+        for fake in sorted(set(fakes) | held,
+                           key=lambda net: (net.prefixlen,
+                                            net.network_address)):
+            start = int(fake.network_address)
+            end = int(fake.broadcast_address)
+            found = self._longest_match(fake_index, fake.network_address,
+                                        below=fake.prefixlen)
+            if found is not None:
+                if fake not in held:
+                    bisect.insort(self._children.setdefault(found[2], []),
+                                  (start, end))
+            else:
+                if fake not in held:
+                    self._occupy(start, end)
+                if fake.prefixlen > 8 and POOL_START <= start <= POOL_END:
+                    self._claimed_regions.add(start - start % REGION_SIZE)
+                    highest_net[fake.prefixlen] = max(
+                        highest_net.get(fake.prefixlen, 0), end)
+            fake_index.setdefault(fake.prefixlen, {})[start] = fake
         for plen, end in highest_net.items():
             self._regions[plen] = end - end % REGION_SIZE
             self._region_cursor[plen] = end + 1
+        return fake_index

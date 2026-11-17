@@ -9,12 +9,12 @@
 import json
 import logging
 import random
+import time
 import unittest
 from ipaddress import ip_address, ip_interface, ip_network
 from unittest import mock
 
-from sos.cleaner.mappings.ip_map import (SoSIPMap, IPv4PoolExhausted,
-                                         SINGLE_END, RESERVED)
+from sos.cleaner.mappings.ip_map import SoSIPMap, RESERVED
 from sos.cleaner.mappings.ipv6_map import (SoSIPv6Map, GLOBAL_PREFIX,
                                            PRIVATE_PREFIX)
 
@@ -110,30 +110,65 @@ class IPMapRebuildTests(unittest.TestCase):
         ip_map.insert_to_dataset('10.73.1.10/32', '98.0.1.9/32')
         self.assertEqual(ip_map.get('10.73.1.11'), '98.0.1.10')
 
-    def test_ip_map_single_pool_exhaustion_raises(self):
-        ip_map = SoSIPMap()
-        ip_map._single_cursor = SINGLE_END - 2
-        self.assertEqual(ip_map.get('10.73.3.1'), '99.255.255.253')
-        self.assertEqual(ip_map.get('10.73.3.2'), '99.255.255.254')
-        with self.assertRaises(IPv4PoolExhausted):
-            ip_map.sanitize_item('10.73.3.3')
-
     def test_ip_map_enclosing_network_is_longest_prefix(self):
         ip_map = SoSIPMap()
         # 100.0.0.0/8 holds the reserved 100.64.0.0/10, so the first
-        # /8 block lands on 101; the first /16 region is 100.0.0.0/8
+        # /8 block lands on 101; the /16 in it is placed in its fake, in
+        # the first block that has neither its network address nor a host
         self.assertEqual(ip_map.get('10.0.0.0/8'), '101.0.0.0/8')
-        self.assertEqual(ip_map.get('10.1.0.0/16'), '100.0.0.0/16')
-        self.assertEqual(ip_map.get('10.1.2.3'), '100.0.0.1')
+        self.assertEqual(ip_map.get('10.1.0.0/16'), '101.1.0.0/16')
+        self.assertEqual(ip_map.get('10.1.2.3'), '101.1.0.1')
         self.assertEqual(ip_map.get('10.9.9.9'), '101.0.0.1')
-        self.assertEqual(ip_map.get('10.1.0.0'), '100.0.0.0')
+        self.assertEqual(ip_map.get('10.1.0.0'), '101.1.0.0')
         self.assertEqual(ip_map.get('10.255.255.255'), '101.255.255.255')
+
+    def test_a_network_that_fits_nowhere_claims_no_region(self):
+        ip_map = SoSIPMap()
+        # a real address in every /12 of the pool, as public clients'
+        # are in a web server's logs: no fake /12 can hold none
+        ip_map.reserve([str(ip_address(start + 5)) for start in range(
+            int(ip_address('100.0.0.0')), int(ip_address('224.0.0.0')),
+            1 << 20)])
+        with self.assertLogs('sos', level='WARNING'):
+            self.assertRegex(ip_map.get('172.16.0.0/12'),
+                             r'^98\.0\.0\.\d+/12$')
+        self.assertEqual(ip_map._claimed_regions, set())
+        self.assertEqual(ip_map.fallback, ['172.16.0.0/12'])
+        # every network of another length is still placed
+        for network in ('10.20.0.0/16', '10.30.40.0/24', '10.30.40.64/26'):
+            with self.subTest(network=network):
+                fake = ip_network(ip_map.get(network))
+                self.assertFalse(str(fake).startswith('98.'))
+        self.assertEqual(len(ip_map._claimed_regions), 2)
+
+    def test_a_network_is_nested_by_the_values_given_before_it(self):
+        # a value below a network's, given after it, is put before it once
+        # a network is nested: one where its parent starts takes the first
+        # block of its parent's value
+        ip_map = SoSIPMap()
+        parent = ip_network(ip_map.get('10.73.0.0/16'))
+        ip_map.get('10.80.6.202')
+        nested = ip_network(ip_map.get('10.73.0.0/20'))
+        self.assertEqual(nested.network_address, parent.network_address)
+        # and an address after one higher: a network found later takes the
+        # block that holds its address's value, which the network nested
+        # before it could not
+        ip_map = SoSIPMap()
+        for item in ('10.73.0.0/16', '10.73.32.66', '10.73.60.127',
+                     '10.73.230.121', '10.73.187.152', '10.73.194.104/30'):
+            ip_map.get(item)
+        self.assertIn(ip_address(ip_map.get('10.73.187.152')),
+                      ip_network(ip_map.get('10.73.187.152/30')))
 
 
 class IPv6MapTests(unittest.TestCase):
     """The integer-based IPv6 map: fake networks under 534f::/16 and
     fd53::/16 that never nest, hosts inside them, and a rebuild from the
     mapping file that continues every cursor"""
+
+    def _fake_nets(self, ipv6_map):
+        return [n.fake_network for n in ipv6_map.networks.values()
+                if not n.fallen]
 
     def _assert_disjoint(self, nets):
         ordered = sorted(nets, key=lambda n: int(n.network_address))
@@ -204,8 +239,10 @@ class IPv6MapTests(unittest.TestCase):
 
     def test_ipv6_special_addresses(self):
         ipv6_map = SoSIPv6Map()
+        self.assertIsNone(SoSIPv6Map().known('not:an:address'))
         for item in ('::1', '::1/128', '::', '::/0', 'fe80::1',
                      'fe80::5054:ff:fe12:3456/64', 'FE80::1'):
+            self.assertIsNone(SoSIPv6Map().known(item))
             self.assertTrue(ipv6_map.ignore_item(item), item)
             self.assertEqual(ipv6_map.get(item), item)
         # a real address under the private marker prefix is not a fake
@@ -310,6 +347,154 @@ class IPv6MapTests(unittest.TestCase):
                 with self.subTest(order=order, item=item):
                     self.assertEqual(loaded.get(item), value)
 
+    def test_a_real_address_under_a_fake_prefix_is_never_a_value(self):
+        # a site's ULA prefix may be drawn under fd53::/16 too
+        for items in (['fd53:0:0:1::5'], ['fd53:0:0:1::/64', 'fd00:1::/64'],
+                      ['fd00:1::/64', 'fd53:0:0:1::/64'],
+                      ['fd53:0:1::/48', 'fd53:0:1::9']):
+            with self.subTest(items=items):
+                # as a round of an archive not cleaned before gives them
+                ipv6_map = SoSIPv6Map()
+                ipv6_map.values_real = True
+                ipv6_map.reserve(items)
+                values = [ipv6_map.get(item) for item in items]
+                self.assertEqual(ipv6_map.unallocated, {})
+                for item, value in zip(items, values):
+                    self.assertNotEqual(item, value)
+                fakes = self._fake_nets(ipv6_map)
+                for item in items:
+                    real = ip_interface(item).ip
+                    self.assertFalse([net for net in fakes if real in net])
+
+    def test_a_real_address_under_a_fake_prefix_is_never_a_value_later(self):
+        # the mapping file holds it: a later run, which does not reserve
+        # it, places what is new as the run that did would
+        first = SoSIPv6Map()
+        first.reserve(['fd53:0:0:5::7'])
+        first.get('fd53:0:0:5::7')
+        section = json.loads(json.dumps(first.export_section()))
+        later = SoSIPv6Map(config=section)
+        items = ['fd00:a::/64', 'fd00:b::/64', 'fd00:c::/64', 'fd00:d::/64']
+        for ipv6_map in (first, later):
+            ipv6_map.reserve(items)
+        self.assertEqual([later.get(item) for item in items],
+                         [first.get(item) for item in items])
+        self.assertEqual(later.unallocated, {})
+        self.assertNotIn('fd53:0:0:5::/64', later.dataset.values())
+
+    def test_an_ipv6_identity_entry_is_never_written(self):
+        ipv6_map = SoSIPv6Map()
+        ipv6_map.get('2001:db8:5::7/64')
+        net = ipv6_map.networks[ip_network('2001:db8:5::/64')]
+        net.hosts['2001:db8:5::9'] = '2001:db8:5::9'
+        with self.assertLogs('sos', level='WARNING') as logs:
+            entries = ipv6_map.export_section()['entries']
+        self.assertIn('2001:db8:5::9', logs.output[0])
+        self.assertNotIn('2001:db8:5::9', entries['2001:db8:5::/64']['hosts'])
+        self.assertIn('2001:db8:5::7', entries['2001:db8:5::/64']['hosts'])
+
+
+class NestedNetworkTests(unittest.TestCase):
+    """A network inside a known network gets its fake inside that
+    network's fake, the outer network's hosts are given around it, and a
+    loaded map keeps both."""
+
+    def test_a_network_inside_another_keeps_its_place_at_the_edges(self):
+        ip_map = SoSIPMap()
+        outer = ip_network(ip_map.get('10.20.0.0/16'))
+        host = ip_address(ip_map.get('10.20.99.1'))
+        # at the outer network's start, at its end, and at neither
+        start = ip_network(ip_map.get('10.20.0.0/24'))
+        end = ip_network(ip_map.get('10.20.255.0/24'))
+        middle = ip_network(ip_map.get('10.20.7.0/24'))
+        for inner in (start, end, middle):
+            self.assertTrue(inner.subnet_of(outer), inner)
+        self.assertEqual(end.broadcast_address, outer.broadcast_address)
+        for inner in (start, middle):
+            self.assertNotEqual(inner.broadcast_address,
+                                outer.broadcast_address)
+        self.assertNotEqual(middle.network_address, outer.network_address)
+        # the first block holds a host the /16 already gave, so a network
+        # at its start cannot have it and is placed past its hosts
+        self.assertNotIn(host, start)
+        self.assertNotIn(host, middle)
+        self.assertEqual(len({start, end, middle}), 3)
+
+    def test_the_outer_networks_hosts_are_given_around_those_inside(self):
+        ip_map = SoSIPMap()
+        outer = ip_network(ip_map.get('10.30.0.0/24'))
+        inner = ip_network(ip_map.get('10.30.0.0/30'))
+        self.assertEqual(inner, ip_network((outer.network_address, 30)))
+        hosts = [ip_address(ip_map.get(f'10.30.0.{n}')) for n in range(4, 9)]
+        for host in hosts:
+            self.assertIn(host, outer)
+            self.assertNotIn(host, inner)
+        inside = ip_address(ip_map.get('10.30.0.2'))
+        self.assertIn(inside, inner)
+        self.assertEqual(len(set(hosts + [inside])), 6)
+
+    def test_a_loaded_map_keeps_the_networks_inside_others(self):
+        ip_map = SoSIPMap()
+        for item in ('10.40.0.0/16', '10.40.0.0/24', '10.40.0.9',
+                     '10.40.200.0/24', '10.40.9.9', '10.41.0.0/16'):
+            ip_map.get(item)
+        loaded = SoSIPMap()
+        loaded.load_config(dict(ip_map.dataset),
+                           {'fallback': list(ip_map.fallback)})
+        self.assertEqual(loaded._occupied, ip_map._occupied)
+        self.assertEqual(loaded._children, ip_map._children)
+        # what comes next is what the map it was saved from would give
+        for item in ('10.40.9.10', '10.40.0.10', '10.40.50.0/24',
+                     '10.42.0.0/16', '10.40.0.0/26'):
+            self.assertEqual(loaded.get(item), ip_map.get(item), item)
+        self.assertEqual(loaded._children, ip_map._children)
+
+    @staticmethod
+    def _values_held_twice(ip_map):
+        held = {}
+        for item, value in ip_map.dataset.items():
+            held.setdefault(ip_map.value_key(value), set()).add(
+                ip_map.value_key(item))
+        return {value: reals for value, reals in held.items()
+                if len(reals) > 1}
+
+    def test_a_network_found_later_takes_no_block_another_host_is_in(self):
+        # the /16's hosts were given values before the /17 that holds them
+        # was known, and the /28 is not where they are
+        first = SoSIPMap()
+        first.get('10.20.0.0/16')
+        for num in range(1, 21):
+            first.get(f'10.20.1.{num}')
+        for ip_map in (first, SoSIPMap(config=first.export_section())):
+            with self.subTest(loaded=ip_map is not first):
+                half = ip_network(ip_map.get('10.20.0.0/17'))
+                node = ip_network(ip_map.get('10.20.32.0/28'))
+                self.assertTrue(node.subnet_of(half))
+                hosts = [ip_address(ip_map.get(f'10.20.1.{num}'))
+                         for num in range(1, 21)]
+                self.assertTrue(all(host in half for host in hosts))
+                self.assertFalse([host for host in hosts if host in node])
+                self.assertIn(ip_address(ip_map.get('10.20.32.1')), node)
+                self.assertEqual(self._values_held_twice(ip_map), {})
+                self.assertEqual(ip_map.unallocated, {})
+
+    def test_many_networks_are_placed_inside_one(self):
+        ip_map = SoSIPMap()
+        outer = ip_network(ip_map.get('10.128.0.0/14'))
+        base = int(ip_address('10.128.0.0'))
+        nodes = [ip_network(ip_map.get(f"{ip_address(base + 64 * num)}/26"))
+                 for num in range(3000)]
+        self.assertTrue(all(node.subnet_of(outer) for node in nodes))
+        self.assertEqual(len(set(nodes)), 3000)
+
+    def test_a_large_block_is_not_read_address_by_address(self):
+        ip_map = SoSIPMap()
+        for item in ('10.0.0.0/8', '10.0.0.5'):
+            ip_map.get(item)
+        start = time.process_time()
+        ip_map.get('10.0.0.0/9')
+        self.assertLess(time.process_time() - start, 1)
+
 
 class IPAllocatorTests(unittest.TestCase):
     """The per-prefix-length region allocator for fake IPv4 networks, its
@@ -332,7 +517,9 @@ class IPAllocatorTests(unittest.TestCase):
                  '172.21.0.0/16', '192.168.7.0/24', '192.168.8.0/24',
                  '10.9.8.0/30', '12.0.0.0/7', '172.22.0.0/15']
         nets = self._nets(ip_map, items)
-        self._assert_disjoint(nets)
+        # the /30 is in 10.0.0.0/8, and so is its fake in the /8's fake
+        self._assert_disjoint(nets[:6] + nets[7:])
+        self.assertTrue(nets[6].subnet_of(nets[0]))
         for item, net in zip(items, nets):
             self.assertEqual(net.prefixlen, int(item.split('/')[1]))
         # the /16s share one region and the /24s another
@@ -373,10 +560,29 @@ class IPAllocatorTests(unittest.TestCase):
         # a direct /10 avoids both the reserved block and the region
         self.assertEqual(ip_map.get('11.0.0.0/10'), '101.0.0.0/10')
         # the 193rd /16 opens a second region
-        more = self._nets(ip_map, (f'11.{i}.0.0/16' for i in range(50)))
+        more = self._nets(ip_map, (f'12.{i}.0.0/16' for i in range(50)))
         self._assert_disjoint(nets + more + [ip_interface(
             '101.0.0.0/10').network])
         self.assertEqual(str(more[-1]), '102.7.0.0/16')
+
+    def test_no_fake_network_holds_a_real_address(self):
+        ip_map = SoSIPMap()
+        # what pass one found in two rounds: a real network and a real
+        # address where the first fake /24s would go, and the network to
+        # place
+        ip_map.reserve(['100.0.1.7', '10.50.0.0/24', 'phreak'])
+        ip_map.reserve(['100.0.0.0/24', '100.0.1.7'])
+        fake = ip_network(ip_map.get('10.50.0.0/24'))
+        self.assertEqual(str(fake), '100.0.2.0/24')
+        # a real network in the pool is never given itself
+        real = ip_map.get('100.0.0.0/24')
+        self.assertNotEqual(real, '100.0.0.0/24')
+        self.assertFalse(ip_network(real).overlaps(fake))
+        self.assertNotIn(ip_address('100.0.1.7'), ip_network(real))
+        # nor is one that pass one did not find, where the next fake /24
+        # would go
+        self.assertEqual(real, '100.0.3.0/24')
+        self.assertEqual(ip_map.get('100.0.4.0/24'), '100.0.5.0/24')
 
     def test_ip_allocator_small_pool_falls_back(self):
         with mock.patch('sos.cleaner.mappings.ip_map.POOL_END',
