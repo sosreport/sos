@@ -53,24 +53,5 @@ class SoSIPv6Parser(SoSCleanerParser):
                  strict_tokenisation=False, no_update=False):
         self.mapping = SoSIPv6Map(
             workdir, self.regex_pattern, strict_tokenisation,
-            no_update=no_update)
-        super().__init__(config, skip_cleaning_files, strict_tokenisation)
-
-    def get_map_contents(self):
-        """Structure the dataset contents properly so that they can be reloaded
-        on subsequent runs correctly.
-        """
-        _d = {
-            'version': self.mapping.version,
-            'networks': {}
-        }
-        for _, _net in self.mapping.networks.items():
-            _d['networks'][_net.original_address] = {
-                'obfuscated': _net.obfuscated_address,
-                'hosts': {}
-            }
-            for host in _net.hosts:
-                _ob_host = _net.hosts[host]
-                _d['networks'][_net.original_address]['hosts'][host] = _ob_host
-
-        return _d
+            no_update=no_update, config=config.get(self.map_file_key))
+        super().__init__(skip_cleaning_files, strict_tokenisation)

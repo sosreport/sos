@@ -9,7 +9,6 @@
 # See the LICENSE file in the source distribution for further information.
 
 import hashlib
-import json
 import logging
 import re
 import os
@@ -25,6 +24,7 @@ import sos.cleaner.preppers
 
 from sos import __version__
 from sos.component import SoSComponent
+from sos.cleaner.mapfile import MapFile
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
@@ -170,7 +170,8 @@ class SoSCleaner(SoSComponent):
 
         self.review_parser_values()
 
-        self.cleaner_mapping = self.load_map_file()
+        self.map_file = self.load_map_file()
+        self.cleaner_mapping = self.map_file.sections
         os.umask(0o77)
         self.in_place = in_place
         self.hash_name = self.policy.get_preferred_hash_name()
@@ -222,6 +223,7 @@ class SoSCleaner(SoSComponent):
             globals()[cls_name](*parser_args)
             for cls_name in parser_names
         ]
+        self.report_discarded_sections()
 
         self.archive_types = [
             SoSReportDirectory,
@@ -256,12 +258,12 @@ class SoSCleaner(SoSComponent):
         section.add_text(cls.__doc__)
 
     def load_map_file(self):
-        """Verifies that the map file exists and has usable content.
+        """Read the mapping file into a ``MapFile``.
 
-        If the provided map file does not exist, or it is empty, we will print
-        a warning and continue on with cleaning building a fresh map
+        A missing or empty file starts a fresh mapping. A file written by a
+        release before mapping format 2 is backed up beside itself and not
+        loaded, and the notice names both paths.
         """
-        _conf = {}
         default_map = '/etc/sos/cleaner/default_mapping'
         if os.path.isdir(self.opts.map_file):
             raise Exception(f"Requested map file {self.opts.map_file} is a "
@@ -271,20 +273,38 @@ class SoSCleaner(SoSComponent):
                 self.log_info(
                     f"Default map file {self.opts.map_file} does not exist, "
                     "will not\nload any obfuscation mapping.")
-        elif os.path.getsize(self.opts.map_file) == 0:
-            self.log_info(f"Map file {self.opts.map_file} is empty, will not "
-                          "load any obfuscation mapping.")
-        else:
-            with open(self.opts.map_file, 'r', encoding='utf-8') as mf:
-                try:
-                    _conf = json.load(mf)
-                except json.JSONDecodeError:
-                    self.log_error("ERROR: Unable to parse map file, json is "
-                                   "malformed. Will not load any mappings.")
-                except Exception as err:
-                    self.log_error("ERROR: Could not load "
-                                   f"'{self.opts.map_file}': {err}")
-        return _conf
+
+        map_file = MapFile(self.opts.map_file, log=self._map_file_log,
+                           explicit=self.opts.map_file != default_map)
+        map_file.read()
+        return map_file
+
+    def _map_file_log(self, level, msg):
+        # a warning reaches the console through the ui log; the sos log
+        # already echoes its own warnings there, so file it as info
+        if level == 'warning':
+            self.ui_log.warning(msg)
+            level = 'info'
+        getattr(self.soslog, level)(self._fmt_log_msg(msg))
+
+    def report_discarded_sections(self):
+        """Back the mapping file up once and say which sections the maps
+        could not load, so the user knows those maps start fresh.
+        """
+        discarded = [p for p in self.parsers if p.mapping.section_discarded]
+        if not discarded:
+            return
+        backup = self.map_file.backup('mismatch', move_cache=False)
+        detail = '; '.join(
+            f"{p.map_file_key}: {p.mapping.section_error}" for p in discarded
+        )
+        self._map_file_log(
+            self.map_file.notice_level,
+            f"Mapping file {self.map_file.path} was backed up to {backup} "
+            f"because these sections could not be loaded and start fresh, "
+            f"so their obfuscation will not correlate with earlier runs: "
+            f"{detail}"
+        )
 
     def print_disclaimer(self):
         """When we are directly running `sos clean`, rather than hooking into
@@ -467,11 +487,6 @@ third party.
 
         # we have at least one valid target to obfuscate
         self.completed_reports = []
-        # TODO: as we separate mappings and parsers further, do this in a less
-        # janky manner
-        for parser in self.parsers:
-            if parser.name == 'Hostname Parser':
-                parser.mapping.set_initial_counts()
 
         # Optimize single-archive cleaning: extract once before prepping
         # instead of using tarfile.extractfile() for each file during prep,
@@ -588,20 +603,13 @@ third party.
         same directory as the obfuscated report so that sysadmins have a way
         to 'decode' the obfuscation locally
         """
-        _map = {}
-        for parser in self.parsers:
-            _map[parser.map_file_key] = {}
-            _map[parser.map_file_key].update(parser.get_map_contents())
-
-        return _map
+        return {p.map_file_key: p.get_map_contents() for p in self.parsers}
 
     def write_map_to_file(self, _map, path):
         """Write the mapping to a file on disk that is in the same location as
         the final archive(s).
         """
-        with open(path, 'w', encoding='utf-8') as mf:
-            mf.write(json.dumps(_map, indent=4))
-        return path
+        return self.map_file.write(_map, path)
 
     def write_map_for_archive(self, _map):
         try:

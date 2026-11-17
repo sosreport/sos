@@ -8,10 +8,43 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import bisect
+import logging
+import math
 import re
+
+from datetime import datetime
 import os
 import tempfile
 from pathlib import Path
+
+
+soslog = logging.getLogger('sos')
+
+
+class OccupiedRanges():
+    """For the address maps: the integer ranges of fake addresses taken,
+    kept in ``self._occupied`` as sorted ``(start, end)`` pairs that never
+    overlap each other.
+    """
+
+    # the map's own list, which it sets before it occupies anything
+    _occupied: list
+
+    def _occupy(self, start, end):
+        bisect.insort(self._occupied, (start, end))
+
+    def _blocker(self, start, end):
+        """The occupied interval overlapping ``start`` to ``end``, or None.
+        Intervals never overlap each other, so only the one with the largest
+        start not past ``end`` can overlap the range.
+        """
+        # math.inf is past every address, so (end, math.inf) sorts after
+        # every interval that starts at or before end
+        i = bisect.bisect_right(self._occupied, (end, math.inf)) - 1
+        if i >= 0 and self._occupied[i][1] >= start:
+            return self._occupied[i]
+        return None
 
 
 class SoSMap():
@@ -52,8 +85,11 @@ class SoSMap():
         r'|(?<![a-z0-9])b(?:;[0-9]+)+m|[^a-z0-9]+'
     )
 
+    # version of this map's section in the mapping file
+    version = 1
+
     def __init__(self, workdir, _static_regex=re.compile(r'(?!)'),
-                 strict_tokenisation=False, no_update=False):
+                 strict_tokenisation=False, no_update=False, config=None):
         # Set strict_tokenisation as instance attribute BEFORE any logic that
         # uses it (e.g., token splitter selection below)
         self.strict_tokenisation = strict_tokenisation
@@ -61,6 +97,9 @@ class SoSMap():
         self.dataset = {}
         # normalised obfuscated values, see value_key()
         self.values = set()
+        # items the parser matched that sanitize_item() refused, kept so a
+        # repeat is ignored without storing an identity entry
+        self._bad_items = set()
         self._regexes_made = set()
         self.compiled_regexes = []
         self.compiled_search = re.compile('(?!)')  # no match
@@ -106,9 +145,91 @@ class SoSMap():
         # tracks only plain-numbered (persistent) files in both modes.
         self.pid_counter = 0
 
+        # set when the mapping file section for this map could not be used
+        self.section_discarded = False
+        self.section_error = None
+        self.cache_backup_path = None
+        if config is not None:
+            self.load_section(config)
+        # the cache replays after the file, so it only adds what the file
+        # does not already hold
         self.load_entries()
         self.initializing = False
         self.generate_compiled_regexes()
+
+    def load_section(self, section):
+        """Load this map's section of the mapping file. A section whose
+        ``version`` differs from this map's is offered to ``upgrade()``; if
+        that returns None the section is discarded, as is a malformed one,
+        and ``section_discarded`` and ``section_error`` tell the cleaner to
+        back the file up and say so.
+
+        :param section:     ``{'version': N, 'entries': {...}}`` plus any
+                            container-level keys the map defines
+        :type section:      ``dict``
+        """
+        if not isinstance(section, dict) or \
+                not isinstance(section.get('entries'), dict):
+            self._discard_section('malformed section')
+            return
+        if section.get('version') != self.version:
+            upgraded = self.upgrade(section)  # pylint: disable=E1128
+            if upgraded is None:
+                self._discard_section(
+                    f"section version {section.get('version')!r} does not "
+                    f"match map version {self.version}")
+                return
+            section = upgraded
+        self.load_config(section['entries'], section)
+
+    def _discard_section(self, reason):
+        self.section_discarded = True
+        self.section_error = reason
+        # the cache beside the file holds the discarded values and would
+        # replay them, so it goes aside with the file's backup
+        if os.path.isdir(self.cache_dir):
+            stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+            self.cache_backup_path = f"{self.cache_dir}.{stamp}.mismatch.bak"
+            os.rename(self.cache_dir, self.cache_backup_path)
+
+    def upgrade(self, section):  # pylint: disable=unused-argument
+        """Return ``section`` rewritten to this map's ``version``, or None to
+        discard it. The base map cannot migrate anything.
+        """
+        return None
+
+    def load_config(self, entries, section=None):
+        # pylint: disable=unused-argument
+        """Rebuild every derived structure of this map from the mapping file
+        section. The base map only knows the dataset; maps with indexes or
+        counters override this and read what they need from ``section``.
+
+        :param entries:     ``{real: fake}`` as written by ``export_entries``
+        :type entries:      ``dict``
+
+        :param section:     The whole section, for container-level keys
+        :type section:      ``dict``
+        """
+        for item, value in entries.items():
+            self.insert_to_dataset(item, value)
+
+    def export_entries(self):
+        """The entries to write for this map, in the shape ``load_config``
+        reads back. An entry whose value is its own key would mark the item
+        as safe for every later run, so none is ever written.
+        """
+        entries = {}
+        for item, value in self.dataset.items():
+            if item == value:
+                soslog.warning(f"[cleaner] {self.cname} holds '{item}' as "
+                               f"its own obfuscation; not writing it")
+                continue
+            entries[item] = value
+        return entries
+
+    def export_section(self):
+        """This map's section of the mapping file."""
+        return {'version': self.version, 'entries': self.export_entries()}
 
     def load_entries(self):
         """ Load cached entries from the disk. This method must be called when
@@ -155,7 +276,9 @@ class SoSMap():
         """Some items need to be completely ignored, for example link-local or
         loopback addresses should not be obfuscated
         """
-        if not item or item in self.skip_keys or self.value_known(item) \
+        if not item or item in self.skip_keys or item in self._bad_items:
+            return True
+        if self.value_known(item) \
                 or (self.ignore_short_items and len(item) <= 3):
             return True
         for skip in self.ignore_matches:
@@ -194,11 +317,15 @@ class SoSMap():
     def add_sanitised_item_to_dataset(self, item):
         try:
             self.insert_to_dataset(item, self.sanitize_item(item))
-        except Exception:
-            # we failed to obfuscate the item as it is not a real IP address
-            # or hostname or similar. Let return the original string and keep
-            # the item->item "mapping" in dataset to save time the next time.
-            self.insert_to_dataset(item, item)
+        except Exception as err:  # pylint: disable=broad-except
+            # the parser matched something sanitize_item() cannot handle,
+            # such as an OID the IPv4 pattern took for an address. Remember
+            # it so the next lookup is ignored outright; it is never stored,
+            # so no identity entry reaches the mapping file
+            self._bad_items.add(item)
+            soslog.debug(f"[cleaner] {self.cname} could not obfuscate "
+                         f"'{item}': {err}")
+            return
         if self.compile_regexes:
             self.add_regex_item(item)
 
@@ -259,7 +386,9 @@ class SoSMap():
             return item
 
         tmpfile = None
-        while not self.dataset.get(item, False):
+        # an item sanitize_item() refuses lands in _bad_items instead of the
+        # dataset, which ends the loop as well
+        while item not in self.dataset and item not in self._bad_items:
             if not tmpfile:
                 # pylint: disable=consider-using-with
                 tmpfile = tempfile.NamedTemporaryFile(dir=self.cache_dir)
@@ -278,7 +407,7 @@ class SoSMap():
             except FileExistsError:
                 self.load_new_entries_from_dir()
 
-        return self.dataset[item]
+        return self.dataset.get(item, item)
 
     def add_regex_item(self, item):
         """Add an item to the regexes dict and then re-sort the list that the
@@ -496,15 +625,3 @@ class SoSMap():
                         os.unlink(f.path)
         except OSError:
             pass  # best-effort; stale files are harmless to subsequent runs
-
-    def conf_update(self, config):
-        """Update the map using information from a previous run to ensure that
-        we have consistent obfuscation between reports
-
-        Positional arguments:
-
-            :param config:    A dict of mappings with the form of
-                              {clean_entry: 'obfuscated_entry'}
-        """
-        for item, value in config.items():
-            self.insert_to_dataset(item, value)

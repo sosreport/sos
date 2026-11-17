@@ -51,12 +51,12 @@ class SoSHostnameMap(SoSMap):
     # wall-clock on archives with thousands of them
     use_token_lookup = True
     strict_token_lookup = True
-    host_count = 0
-    domain_count = 0
 
     def __init__(self, *args, **kwargs):
-        # per-instance state; as class attributes these dicts were shared by
+        # per-instance state; as class attributes these were shared by
         # every map in the process and leaked domains between instances
+        self.host_count = 0
+        self.domain_count = 0
         self._domains = {}
         # top-level domains each loaded domain has been seen with
         self._domain_tlds = {}
@@ -103,6 +103,43 @@ class SoSHostnameMap(SoSMap):
 
     _host_re = re.compile(r'^host(\d+)$')
     _domain_re = re.compile(r'^obfuscateddomain(\d+)')
+    # a domain entry's value: obfuscateddomainN.tld
+    _domain_value_re = re.compile(r'^(obfuscateddomain\d+)\.([^.]+)$')
+    # an FQDN entry's value: hostN (or 'unknown') then the domain's value
+    _fqdn_value_re = re.compile(
+        r'^(host\d+|unknown)\.(obfuscateddomain\d+)\.([^.]+)$')
+
+    def load_config(self, entries, section=None):
+        """Rebuild the hosts, domains, top-level domains and counters from the
+        mapping file section, so that names under a loaded domain are found
+        and the counters continue where the file left them.
+        """
+        for item, value in entries.items():
+            self.insert_to_dataset(item, value)
+            self._learn_entry(item.lower(), value.lower())
+        self.set_initial_counts()
+
+    def _learn_entry(self, item, value):
+        labels = item.split('.')
+        if len(labels) == 1:
+            if self._host_re.match(value):
+                self.hosts[item] = value
+            return
+        match = self._domain_value_re.match(value)
+        if match:
+            self._learn_domain('.'.join(labels[:-1]), labels[-1],
+                               match.group(1))
+            return
+        match = self._fqdn_value_re.match(value)
+        if match:
+            if match.group(1) != 'unknown':
+                self.hosts[labels[0]] = match.group(1)
+            self._learn_domain('.'.join(labels[1:-1]), labels[-1],
+                               match.group(2))
+
+    def _learn_domain(self, dname, tld, ob_domain):
+        self._domains[dname] = ob_domain
+        self._domain_tlds.setdefault(dname, set()).add(tld)
 
     def set_initial_counts(self):
         """Set the initial counter for host and domain obfuscation numbers

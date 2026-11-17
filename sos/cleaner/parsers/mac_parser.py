@@ -66,8 +66,8 @@ class SoSMacParser(SoSCleanerParser):
                  strict_tokenisation=False, no_update=False):
         self.mapping = SoSMacMap(
             workdir, self.regex_pattern, strict_tokenisation,
-            no_update=no_update)
-        super().__init__(config, skip_cleaning_files, strict_tokenisation)
+            no_update=no_update, config=config.get(self.map_file_key))
+        super().__init__(skip_cleaning_files, strict_tokenisation)
 
     def reduce_mac_match(self, match):
         """Strips away leading and trailing non-alphanum characters from any

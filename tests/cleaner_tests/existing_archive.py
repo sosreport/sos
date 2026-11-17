@@ -97,8 +97,8 @@ class ExistingArchiveCleanTest(StageTwoReportTest):
         )[-1]
         with open(map_file, 'r', encoding='utf-8') as mf:
             map_json = json.load(mf)
-        for mapping in map_json:
-            for key, val in map_json[mapping].items():
+        for mapping, section in map_json['maps'].items():
+            for key, val in section['entries'].items():
                 assert key, f"Empty key found in {mapping}"
                 assert val, f"{mapping} mapping for '{key}' empty"
 

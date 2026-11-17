@@ -9,286 +9,396 @@
 # See the LICENSE file in the source distribution for further information.
 
 import ipaddress
+import logging
 
-from sos.cleaner.mappings import SoSMap
+from sos.cleaner.mappings import OccupiedRanges, SoSMap
+
+# every fake global address lies under 534f::/16 and every fake unique local
+# (fc00::/7) address under fd53::/16. 534f::/16 is unassigned, so a real
+# report should not hold it; fd53::/16 is part of fd00::/8, from which sites
+# draw their local prefixes at random, so a real address can lie there too
+# and is obfuscated like any other. Each prefix is shifted into the top 16
+# bits of the 128-bit address (128 - 16 = 112); PREFIX_MASK keeps just those
+PREFIX_BITS = 16
+GLOBAL_PREFIX = 0x534f << 112
+PRIVATE_PREFIX = 0xfd53 << 112
+PREFIX_MASK = 0xffff << 112
+# the top /32 of each prefix, prefix:ffff::/32, holds the single addresses,
+# one each for: a network no fake network can be allocated for, each host
+# of such a network, and each host that no longer fits its fake network.
+# SINGLE_BLOCK is ffff in the second 16 bits (bits 96 to 111), SINGLE_MASK
+# the low 96 bits, which hold a single's number within the block
+SINGLE_BLOCK = 0xffff << 96
+SINGLE_MASK = (1 << 96) - 1
+# a network of this many bits or fewer names a provider or a site, not
+# hosts; it is left as it is
+UNCHANGED_PREFIXLEN = 16
+# 0xfc is 11111100; shifted right by one it is 1111110, the first seven bits
+# of every address in fc00::/7
+ULA_BITS = 0xfc >> 1
+
+soslog = logging.getLogger('sos')
 
 
-class SoSIPv6Map(SoSMap):
+class IPv6PoolExhausted(Exception):
+    """Raised when no fake IPv6 network or address is left for a request"""
+
+
+class SoSIPv6Map(OccupiedRanges, SoSMap):
     """Mapping for IPv6 addresses and networks.
 
     Much like the IP map handles IPv4 addresses, this map is designed to take
     IPv6 strings and obfuscate them consistently to maintain network topology.
     To do this, addresses will be manipulated by the ipaddress library.
 
-    If an IPv6 address is encountered without a netmask, it is assumed to be a
-    /64 address.
+    Every fake global address is under ``534f::/16`` and every fake unique
+    local address under ``fd53::/16``. A real network keeps its prefix
+    length: its fake is the prefix with a per-length counter placed at the
+    network position, checked so that no fake network lies inside or around
+    another. Hosts count up from the fake network address. Addresses of
+    ``/16`` and shorter networks, link-local addresses and the loopback and
+    unspecified addresses are left unchanged.
+
+    If an IPv6 address is encountered without a netmask and it lies in no
+    known network, it is assumed to be a /64 address.
     """
 
-    networks = {}
-
     ignore_matches = [
-        r'^::1/.*',
-        r'::/0',
-        r'fd53:.*',
-        r'^53..:'
+        r'^::1(/.*)?$',
+        r'^::(/.*)?$',
     ]
-
-    first_hexes = ['534f']
 
     compile_regexes = False
     version = 1
 
-    def conf_update(self, config):
-        """Override the base conf_update() so that we can load the existing
-        networks into ObfuscatedIPv6Network() objects for the current run.
-        """
-        if 'networks' not in config:
-            return
-        for network in config['networks']:
-            _orig = ipaddress.ip_network(network)
-            _obfuscated = config['networks'][network]['obfuscated']
-            _net = self._get_network(_orig, _obfuscated)
-            self.insert_to_dataset(_net.original_address,
-                                   _net.obfuscated_address)
-            for host in config['networks'][network]['hosts']:
-                _ob_host = config['networks'][network]['hosts'][host]
-                _net.add_obfuscated_host_address(host, _ob_host)
-                self.insert_to_dataset(host, _ob_host)
+    def __init__(self, *args, **kwargs):
+        # per-instance state, so two maps in one process share nothing
+        self.networks = {}        # real IPv6Network -> ObfuscatedIPv6Network
+        self._net_index = {}      # prefixlen -> {real net int -> network}
+        self._hosts = {}          # compressed real host -> fake host str
+        # the fake side of the allocator: sorted (start, end) integer pairs
+        # for every fake network and both single-address blocks
+        self._occupied = []
+        self._net_cursor = {}     # (prefix int, prefixlen) -> next value
+        self._single_cursor = {GLOBAL_PREFIX: 0, PRIVATE_PREFIX: 0}
+        self.fallback = []
+        for prefix in (GLOBAL_PREFIX, PRIVATE_PREFIX):
+            # the single block from its first address, prefix:ffff:: with
+            # the low 96 bits clear, to its last, with them all set
+            self._occupy(prefix | SINGLE_BLOCK,
+                         prefix | SINGLE_BLOCK | SINGLE_MASK)
+        super().__init__(*args, **kwargs)
+
+    def value_key(self, value):
+        # a fake address is the same address in any spelling, with or
+        # without its prefix length
+        try:
+            return ipaddress.IPv6Address(
+                value.split('/', maxsplit=1)[0]).compressed
+        except ValueError:
+            return value.lower()
+
+    def ignore_item(self, item):
+        if super().ignore_item(item):
+            return True
+        try:
+            addr = ipaddress.IPv6Interface(item)
+        except ValueError:
+            return False
+        if addr.ip.is_link_local:
+            # link-local addresses are not sensitive and are important for
+            # problem analysis, so preserve them as they are
+            return True
+        # a provider or site prefix names no host
+        return '/' in item and addr.ip == addr.network.network_address \
+            and addr.network.prefixlen <= UNCHANGED_PREFIXLEN
 
     def sanitize_item(self, item):
-        _prefix = item.split('/')[-1] if '/' in item else ''
-        _ipaddr = item
-        if not _prefix:
-            # assume a /64 default per protocol
-            _ipaddr += "/64"
-        try:
-            _addr = ipaddress.ip_network(_ipaddr)
-            # ipaddr was an actual network per protocol
-            _net = self._get_network(_addr)
-            _ipaddr = _net.obfuscated_address
-        except ValueError:
-            # A ValueError is raised from the ipaddress module when passing
-            # an address such as 2620:52:0:2d80::4fe/64, which has host bits
-            # '::4fe' set - the /64 is generally interpreted only for network
-            # addresses. We use this behavior to properly obfuscate the network
-            # before obfuscating a host address within that network
-            _addr = ipaddress.ip_network(_ipaddr, strict=False)
-            if _addr.is_link_local:
-                # Link-local addresses are not sensitive and are important for
-                # problem analysis, so preserve the original address as is.
-                return item
-            _net = self._get_network(_addr)
-            if _net.network_addr not in self.dataset:
-                self.insert_to_dataset(_net.original_address,
-                                       _net.obfuscated_address)
-            # then, get the address within the network
-            _hostaddr = ipaddress.ip_address(_ipaddr.split('/')[0])
-            _ipaddr = _net.obfuscate_host_address(_hostaddr)
-
-        if _prefix and '/' not in _ipaddr:
-            return f"{_ipaddr}/{_prefix}"
-        return _ipaddr
-
-    def _get_network(self, address, obfuscated=''):
-        """Attempt to find an existing ObfuscatedIPv6Network object from which
-        to either find an existing obfuscated match, or create a new one. If
-        no such object already exists, create it.
+        """Given an IPv6 address, obfuscate it as a network or as a host of
+        one. The fake value carries a prefix length only when ``item`` did,
+        and the same one.
         """
-        _addr = address.compressed
-        if _addr not in self.networks:
-            self.networks[_addr] = ObfuscatedIPv6Network(address, obfuscated,
-                                                         self.first_hexes)
-        return self.networks[_addr]
+        addr = ipaddress.IPv6Interface(item)
+        if '/' not in item:
+            return self._sanitize_host(addr.ip)
+        network = addr.network
+        if network.prefixlen > 127 or \
+                network.prefixlen <= UNCHANGED_PREFIXLEN:
+            # a /128 names one host; a /16 or shorter says nothing about
+            # the host's network, so the host is placed on its own
+            return f"{self._sanitize_host(addr.ip)}/{network.prefixlen}"
+        net = self._ensure_network(network)
+        if addr.ip == network.network_address:
+            return net.obfuscated_address
+        return f"{self._host_in(net, addr.ip)}/{network.prefixlen}"
+
+    def _sanitize_host(self, ip):
+        """Obfuscate one address: as already seen under another form, else
+        inside its longest known network, else inside a new /64.
+        """
+        fake = self._known_host(ip)
+        if fake is None:
+            net = self._enclosing_network(ip)
+            if net is None:
+                net = self._ensure_network(
+                    ipaddress.IPv6Network((ip, 64), strict=False))
+            fake = self._host_in(net, ip)
+        return fake
+
+    def _known_host(self, ip):
+        key = ip.compressed
+        if key in self._hosts:
+            return self._hosts[key]
+        return self.dataset.get(key)
+
+    def _host_in(self, net, ip):
+        """The fake address for ``ip`` inside ``net``, allocated on first
+        sight and recorded with the network.
+        """
+        fake = self._known_host(ip)
+        if fake is None:
+            if net.fallen:
+                fake = self._new_single(net.prefix)
+            else:
+                fake = self._allocate_host(net, ip)
+            net.hosts[ip.compressed] = fake
+            self._hosts[ip.compressed] = fake
+        return fake
+
+    def _allocate_host(self, net, ip):
+        """The real network address maps to the fake one; every other host
+        takes the next unused offset from the network's cursor, or a single
+        address once the fake network is full.
+        """
+        if ip == net.real.network_address:
+            return ipaddress.IPv6Address(net.fake_int).compressed
+        offset = net.host_cursor
+        while offset < net.capacity:
+            candidate = ipaddress.IPv6Address(net.fake_int + offset)
+            offset += 1
+            if not self.value_known(str(candidate)):
+                net.host_cursor = offset
+                return candidate.compressed
+        net.host_cursor = offset
+        return self._new_single(net.prefix)
+
+    def _enclosing_network(self, ip):
+        """The longest known network that contains ``ip``, or None."""
+        for plen in sorted(self._net_index, reverse=True):
+            shift = 128 - plen
+            # shifted right and back, ip loses its last 128 - plen bits:
+            # what is left is its network address at plen bits
+            hit = self._net_index[plen].get(int(ip) >> shift << shift)
+            if hit is not None:
+                return hit
+        return None
+
+    def _ensure_network(self, network):
+        """The record for ``network``, allocated on first sight. A network
+        that cannot be placed takes a single address instead, keeps its
+        prefix length as text, and is listed in ``fallback`` so it is never
+        read back as a network.
+        """
+        net = self.networks.get(network)
+        if net is None:
+            prefix = self._prefix_for(network)
+            try:
+                fake_int = self._allocate_network(prefix, network.prefixlen)
+                net = ObfuscatedIPv6Network(network, fake_int)
+                self._index_network(net)
+            except IPv6PoolExhausted as err:
+                single = self._new_single(prefix)
+                soslog.warning(
+                    f"[cleaner] No fake network for {network}: {err}. Using "
+                    f"single address {single} instead; its hosts become "
+                    f"single addresses")
+                net = ObfuscatedIPv6Network(
+                    network, int(ipaddress.IPv6Address(single)), fallen=True)
+                self.fallback.append(str(network))
+            self.networks[network] = net
+            self.insert_to_dataset(str(network), net.obfuscated_address)
+        return net
+
+    def _index_network(self, net):
+        self._net_index.setdefault(net.prefixlen, {})[
+            int(net.real.network_address)] = net
+
+    @staticmethod
+    def _prefix_for(network):
+        # whether the first seven bits (128 - 121) are those of fc00::/7
+        if int(network.network_address) >> 121 == ULA_BITS:
+            return PRIVATE_PREFIX
+        return GLOBAL_PREFIX
+
+    def _allocate_network(self, prefix, plen):
+        """The next fake network of ``plen`` bits under ``prefix``: the
+        per-length counter placed at the network position, skipping any
+        value whose range meets an occupied one.
+
+        :param prefix:  ``GLOBAL_PREFIX`` or ``PRIVATE_PREFIX``
+        :type prefix:   ``int``
+
+        :param plen:    The prefix length to allocate
+        :type plen:     ``int``
+
+        :returns:       The fake network address as an integer
+        :rtype:         ``int``
+        """
+        shift = 128 - plen
+        key = (prefix, plen)
+        cursor = self._net_cursor.get(key, 1)
+        # a /plen under the /16 prefix has plen - 16 network bits between
+        # the prefix and its host bits, so 1 << (plen - 16) such networks
+        # fit
+        while cursor < (1 << (plen - PREFIX_BITS)):
+            # the cursor goes in the network bits, above the 128 - plen
+            # host bits and below the prefix; the end has every host bit set
+            start = prefix | (cursor << shift)
+            end = start | ((1 << shift) - 1)
+            blocker = self._blocker(start, end)
+            if blocker is None:
+                self._occupy(start, end)
+                self._net_cursor[key] = cursor + 1
+                return start
+            # jump past the occupied range, whether it lies inside the
+            # candidate or around it: its last address, less the prefix and
+            # shifted right past the host bits, is the number of the /plen
+            # it ends in, and the next number is past it
+            cursor = ((blocker[1] - prefix) >> shift) + 1
+        raise IPv6PoolExhausted(
+            f"no fake /{plen} left under "
+            f"{ipaddress.IPv6Address(prefix).compressed}/{PREFIX_BITS}")
+
+    def _new_single(self, prefix):
+        """The next single address in the prefix's single block, skipping any
+        value this map already knows.
+        """
+        cursor = self._single_cursor[prefix]
+        while True:
+            cursor += 1
+            # prefix | SINGLE_BLOCK is the block's first address,
+            # prefix:ffff::, and the cursor goes in its low 96 bits; no
+            # larger than SINGLE_MASK, it never reaches the ffff above them
+            if cursor > SINGLE_MASK:
+                raise IPv6PoolExhausted(
+                    f"no single address left under "
+                    f"{ipaddress.IPv6Address(prefix | SINGLE_BLOCK)}/32")
+            addr = ipaddress.IPv6Address(prefix | SINGLE_BLOCK | cursor)
+            if not self.value_known(str(addr)):
+                self._single_cursor[prefix] = cursor
+                return addr.compressed
+
+    def _note_single(self, fake_int):
+        """Advance a single-address cursor past a loaded single."""
+        # a single has ffff in its second 16 bits (bits 96 to 111); its
+        # prefix is the top 16 bits and its number the low 96
+        if (fake_int >> 96) & 0xffff == 0xffff:
+            prefix = fake_int & PREFIX_MASK
+            if prefix in self._single_cursor:
+                self._single_cursor[prefix] = max(
+                    self._single_cursor[prefix], fake_int & SINGLE_MASK)
+
+    def load_config(self, entries, section=None):
+        """Rebuild the networks, their hosts, the fake-side index, the
+        occupied ranges and every cursor from the section, as maxima, so the
+        result does not depend on the order the entries are read in.
+
+        Each key of ``entries`` is a real network, each value its obfuscated
+        network and the hosts seen inside it.
+        """
+        self.fallback = list((section or {}).get('fallback', []))
+        fallen = set(self.fallback)
+        for network, entry in entries.items():
+            real = ipaddress.IPv6Network(network)
+            fake_int = int(ipaddress.IPv6Interface(entry['obfuscated']).ip)
+            net = ObfuscatedIPv6Network(real, fake_int,
+                                        fallen=network in fallen)
+            self.networks[real] = net
+            self.insert_to_dataset(str(real), net.obfuscated_address)
+            if net.fallen:
+                self._note_single(fake_int)
+            else:
+                self._index_network(net)
+                # from the network's address to its last, with every host
+                # bit set (capacity - 1 is 128 - prefixlen one bits)
+                self._occupy(fake_int, fake_int | (net.capacity - 1))
+                key = (net.prefix, net.prefixlen)
+                # the network's number under its prefix, as
+                # _allocate_network() counts, and the next one after it
+                cursor = ((fake_int - net.prefix) >> (128 - net.prefixlen)) + 1
+                self._net_cursor[key] = max(self._net_cursor.get(key, 1),
+                                            cursor)
+            for host, fake_host in entry['hosts'].items():
+                net.hosts[host] = fake_host
+                self._hosts[host] = fake_host
+                self.insert_to_dataset(host, fake_host)
+                fake = int(ipaddress.IPv6Address(fake_host))
+                if not net.fallen and \
+                        fake_int <= fake < fake_int + net.capacity:
+                    net.host_cursor = max(net.host_cursor,
+                                          fake - fake_int + 1)
+                else:
+                    self._note_single(fake)
+
+    def export_entries(self):
+        """Each network with its obfuscated network and hosts, in the shape
+        ``load_config`` reads back. Every value is checked to parse; a
+        failure is a bug and raises.
+        """
+        entries = {}
+        for net in self.networks.values():
+            ipaddress.IPv6Interface(net.obfuscated_address)
+            for fake_host in net.hosts.values():
+                ipaddress.IPv6Address(fake_host)
+            entries[str(net.real)] = {
+                'obfuscated': net.obfuscated_address,
+                'hosts': dict(net.hosts),
+            }
+        return entries
+
+    def export_section(self):
+        section = super().export_section()
+        section['fallback'] = list(self.fallback)
+        return section
 
 
 class ObfuscatedIPv6Network():
-    """An abstraction class that represents a network that is (to be) handled
-    by sos.
+    """One real network this map has handled: its fake network address as an
+    integer, the hosts seen inside it, and the cursor for the next host.
 
-    Each distinct IPv6 network that we encounter will have a representative
-    instance of this class, from which new obfuscated subnets and host
-    addresses will be generated.
-
-    This class should be built from an ``ipaddress.IPv6Network`` object. If
-    an obfuscation string is not passed, one will be created during init.
+    A network that could not be placed is ``fallen``: its ``fake_int`` is a
+    single address, rendered with the real prefix length kept as text.
     """
 
-    # dict of counters for obfuscated hexes generation
-    ob_counters = {}
-
-    def __init__(self, addr, obfuscation='', used_hexes=None):
-        """Basic setup for the obfuscated network. Minor validation on the addr
-        used to create the instance, as well as on an optional ``obfuscation``
-        which if set, will serve as the obfuscated_network address.
-
-        :param addr:        The *un*obfuscated network to be handled
-        :type addr:         ``ipaddress.IPv6Network``
-
-        :param obfuscation: An optional pre-determined string representation of
-                            the obfuscated network address
-        :type obfuscation:  ``str``
-
-        :param used_hexes:  A list of already used hexes for the first hextet
-                            of a potential global address obfuscation
-        :type used_hexes:   ``list``
+    def __init__(self, real, fake_int, fallen=False):
         """
-        if not isinstance(addr, ipaddress.IPv6Network):
-            raise Exception('Invalid network: not an IPv6Network object')
-        self.addr = addr
-        self.prefix = addr.prefixlen
-        self.network_addr = addr.network_address.compressed
+        :param real:        The *un*obfuscated network
+        :type real:         ``ipaddress.IPv6Network``
+
+        :param fake_int:    The fake network address, or the single address
+                            a fallen network was given
+        :type fake_int:     ``int``
+
+        :param fallen:      Whether the network took a single address
+        :type fallen:       ``bool``
+        """
+        self.real = real
+        self.fake_int = fake_int
+        self.fallen = fallen
+        self.prefixlen = real.prefixlen
+        # the top 16 bits, GLOBAL_PREFIX or PRIVATE_PREFIX
+        self.prefix = fake_int & PREFIX_MASK
+        # the number of addresses in the network, 2 ** (128 - prefixlen)
+        self.capacity = 1 << (128 - self.prefixlen)
         self.hosts = {}
-        if used_hexes is None:
-            self.first_hexes = ['534f']
-        else:
-            self.first_hexes = used_hexes
-        if not obfuscation:
-            self._obfuscated_network = self._obfuscate_network_address()
-        else:
-            if not isinstance(obfuscation, str):
-                raise TypeError(f"Pre-determined obfuscated network address "
-                                f"must be str, not {type(obfuscation)}")
-            self._obfuscated_network = obfuscation.split('/')[0]
+        self.host_cursor = 1
 
     @property
     def obfuscated_address(self):
-        return f"{self._obfuscated_network}/{self.prefix}"
+        return f"{ipaddress.IPv6Address(self.fake_int).compressed}/" \
+            f"{self.prefixlen}"
 
     @property
-    def original_address(self):
-        return self.addr.compressed
-
-    def generate_hextets(self, hextets):
-        """Generate a set of obfuscated hextets, based on the length of the
-        source hextet. If any hextets are compressed, keep that compression.
-
-        E.G. '::1234:bcd' will generate a leading empty '' hextet, followed by
-        two 4-character hextets, e.g. '::0005:0006'.
-
-        :param hextets:     The extracted hextets from a source address
-        :type hextets:      ``list``
-
-        :returns:           A set of generated hextets for use in an obfuscated
-                            address
-        :rtype:             ``list``
-        """
-        return [self.obfuscate_hex(4) if h else '' for h in hextets]
-
-    def obfuscate_hex(self, length):
-        """Generate a string of size length of hex characters. Due to the need
-        of deterministic generation in concurrent cleaner, generation starts
-        from zero values and is incremented by one (for a given length).
-
-        :param length:  The number of characters to generate
-        :type length:   ``int``
-
-        :returns:       A string of ``length`` hex characters
-        :rtype:         ``str``
-        """
-        val = self.ob_counters.get(length, 0) + 1
-        self.ob_counters[length] = val
-        return f"{val:0{length}x}"
-
-    def _obfuscate_network_address(self):
-        """Generate the obfuscated pair for the network address. This is
-        determined based on the netmask of the network this class was built
-        on top of.
-        """
-        if self.addr.is_global:
-            return self._obfuscate_global_address()
-        if self.addr.is_link_local:
-            # link-local addresses are always fe80::/64. This is not sensitive
-            # in itself, and retaining the information that an address is a
-            # link-local address is important for problem analysis, so don't
-            # obfuscate this network information.
-            return self.network_addr
-        if self.addr.is_private:
-            return self._obfuscate_private_address()
-        return self.network_addr
-
-    def _obfuscate_global_address(self):
-        """Global unicast addresses have a 48-bit global routing prefix and a
-        16-bit subnet. We set the global routing prefix to a static
-        sos-specific identifier that could never be seen in the wild,
-        '534f:'
-
-        We then obfuscate the subnet hextet.
-        """
-        _hextets = self.network_addr.split(':')[1:]
-        _ob_hex = ['534f']
-        if all(not c for c in _hextets):
-            # we have only a single defined hextet, e.g. ff00::/64, so we need
-            # to not use the standard first-hex identifier or we'll overlap
-            # every similar address obfuscation.
-            # Set the leading bits to 53, but increment upwards from there for
-            # when we exceed 256 networks obfuscated in this manner.
-            _start = 53 + (len(self.first_hexes) // 256)
-            _ob_hex = f"{_start}{self.obfuscate_hex(2)}"
-            while _ob_hex in self.first_hexes:
-                # prevent duplicates
-                _ob_hex = f"{_start}{self.obfuscate_hex(2)}"
-            self.first_hexes.append(_ob_hex)
-            _ob_hex = [_ob_hex]
-        ext = self.generate_hextets(_hextets)
-        _ob_hex.extend(ext)
-        return ':'.join(_ob_hex)
-
-    def _obfuscate_private_address(self):
-        """The first 8 bits will always be 'fd', the next 40 bits are meant
-        to be a global ID, followed by 16 bits for the subnet. To keep things
-        relatively simply we maintain the first hextet as 'fd53', and then
-        obfuscate any remaining hextets.
-        """
-        _hextets = self.network_addr.split(':')[1:]
-        _ob_hex = ['fd53']
-        _ob_hex.extend(self.generate_hextets(_hextets))
-        return ':'.join(_ob_hex)
-
-    def obfuscate_host_address(self, addr):
-        """Given an unobfuscated address, generate an obfuscated match for it,
-        and save it to this network for tracking during the execution of clean.
-
-        Note: another way to do this would be to convert the obfuscated network
-        to bytes, and add a random amount to that based on the number of
-        addresses that the network can support and from that new bytes count
-        craft a new IPv6 address. This has the advantage of absolutely
-        guaranteeing the new address is within the network space (whereas the
-        method employed below could *theoretically* generate an overlapping
-        address), but would in turn remove any ability to compress obfuscated
-        addresses to match the general format/syntax of the address it is
-        replacing. For the moment, it is assumed that being able to maintain a
-        quick mental note of "unobfuscated device ff00::1 is obfuscated device
-        53ad::a1b2" is more desirable than "ff00::1 is now obfuscated as
-        53ad::1234:abcd:9876:a1b2:".
-
-        :param addr:        The unobfuscated IPv6 address
-        :type addr:         ``ipaddress.IPv6Address``
-
-        :returns:           An obfuscated address within this network
-        :rtype:             ``str``
-        """
-        def _generate_address(host):
-            return ''.join([
-                self._obfuscated_network,
-                ':'.join(self.generate_hextets(host.split(':')))
-            ])
-
-        if addr.compressed not in self.hosts:
-            # separate host from the address by removing its network prefix
-            _n = self.network_addr.rstrip(':')
-            _host = addr.compressed[len(_n):].lstrip(':')
-            _ob_host = _generate_address(_host)
-            # When _host is empty, all such addresses map to the obfuscated
-            # network prefix. Regeneration cannot disambiguate them, so do
-            # not retry on collision.
-            if _host:
-                while _ob_host in self.hosts.values():
-                    _ob_host = _generate_address(_host)
-            self.add_obfuscated_host_address(addr.compressed, _ob_host)
-        return self.hosts[addr.compressed]
-
-    def add_obfuscated_host_address(self, host, obfuscated):
-        """Adds an obfuscated pair to the class for tracking and ongoing
-        consistency in obfuscation.
-        """
-        self.hosts[host] = obfuscated
+    def fake_network(self):
+        """The fake network, for a network that was placed"""
+        return ipaddress.IPv6Network((self.fake_int, self.prefixlen))
