@@ -176,7 +176,8 @@ class CleanerHookFatalTests(unittest.TestCase):
 
     def test_exit_statuses_tell_incomplete_from_failed(self):
         self.assertEqual((EXIT_INCOMPLETE, EXIT_FAILED), (3, 4))
-        cleaner = mock.Mock(missed=0, left_out=[], failed_files=['garbage'])
+        cleaner = mock.Mock(missed=0, left_out=[], unrenamed=0,
+                            failed_files=['garbage'], unreadable_nodes=[])
         incomplete = SoSCleaner.incomplete.fget
         # a file removed because it could not be obfuscated is not one
         self.assertFalse(incomplete(cleaner))
@@ -184,6 +185,10 @@ class CleanerHookFatalTests(unittest.TestCase):
         self.assertTrue(incomplete(cleaner))
         cleaner.left_out, cleaner.missed = [], 2
         self.assertTrue(incomplete(cleaner))
+        cleaner.missed, cleaner.unrenamed = 0, 1
+        self.assertTrue(incomplete(cleaner))
+        self.assertIn('1 directories or symlinks could not be renamed',
+                      SoSCleaner.incomplete_msg(cleaner))
 
     def test_clean_exits_failed_when_no_report_is_obfuscated(self):
         with tempfile.TemporaryDirectory() as workdir:
@@ -201,6 +206,84 @@ class CleanerHookFatalTests(unittest.TestCase):
                     self.assertRaises(SystemExit) as err:
                 cleaner.execute()
             self.assertEqual(err.exception.code, EXIT_FAILED)
+
+    @staticmethod
+    def _rename_dirs(root, paths, names):
+        """obfuscate_directory_names() over a tree of ``paths`` under
+        ``root``, with ``names`` as what _obfuscate_name() gives, or
+        raises if it is an exception."""
+        for path in paths:
+            os.makedirs(join(root, path))
+
+        def obfuscated(name):
+            new = names.get(name, name)
+            if isinstance(new, Exception):
+                raise new
+            return new
+
+        cleaner = mock.Mock()
+        cleaner._obfuscate_name.side_effect = obfuscated
+        archive = mock.Mock(extracted_path=root)
+        # the names here are short enough to keep as they are
+        archive.fit_name_max.side_effect = lambda name: name
+        archive.get_directory_list.return_value = [
+            path for path, _, _ in os.walk(root)]
+        return SoSCleaner.obfuscate_directory_names(cleaner, archive)
+
+    def test_a_directory_whose_new_name_is_taken_gets_a_free_one(self):
+        # net/host0 is not empty and host1 is: neither is replaced, and
+        # neither stops a rename
+        with tempfile.TemporaryDirectory() as root:
+            unrenamed = self._rename_dirs(
+                root, ('net/gibson/x', 'net/host0/y', 'kate/z', 'host1'),
+                {'gibson': 'host0', 'kate': 'host1'})
+            self.assertEqual(unrenamed, [])
+            self.assertEqual(sorted(os.listdir(root)),
+                             ['host1', 'host1-1', 'net'])
+            self.assertEqual(os.listdir(join(root, 'host1')), [])
+            self.assertEqual(os.listdir(join(root, 'host1-1')), ['z'])
+            self.assertEqual(os.listdir(join(root, 'net', 'host0')), ['y'])
+            self.assertEqual(os.listdir(join(root, 'net', 'host0-1')),
+                             ['x'])
+
+    def test_names_that_obfuscate_to_one_are_settled_in_name_order(self):
+        # whatever order the file system lists them in
+        listdir = os.listdir
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch('sos.cleaner.os.listdir',
+                           side_effect=lambda p: sorted(listdir(p),
+                                                        reverse=True)):
+            self._rename_dirs(root, ('gibson/b', 'Gibson/a'),
+                              {'gibson': 'host0', 'Gibson': 'host0'})
+            self.assertEqual(os.listdir(join(root, 'host0')), ['a'])
+            self.assertEqual(os.listdir(join(root, 'host0-1')), ['b'])
+
+    def test_a_directory_that_cannot_be_renamed_keeps_the_rest_going(self):
+        # net/gibson is renamed before kate: it keeps its name and is
+        # named, and kate is still renamed
+        rename = os.rename
+
+        def refused(src, dst):
+            if os.path.basename(src) == 'gibson':
+                raise PermissionError(13, 'Permission denied')
+            rename(src, dst)
+
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch('sos.cleaner.os.rename', side_effect=refused):
+            unrenamed = self._rename_dirs(
+                root, ('net/gibson/x', 'kate/z'),
+                {'gibson': 'host0', 'kate': 'host1'})
+            self.assertEqual(unrenamed, [join('net', 'gibson')])
+            self.assertEqual(sorted(os.listdir(root)), ['host1', 'net'])
+            self.assertEqual(os.listdir(join(root, 'net')), ['gibson'])
+
+    def test_a_directory_name_a_parser_fails_on_is_not_renamed(self):
+        with tempfile.TemporaryDirectory() as root:
+            unrenamed = self._rename_dirs(
+                root, ('net/gibson/x', 'kate/z'),
+                {'gibson': RuntimeError('garbage'), 'kate': 'host1'})
+            self.assertEqual(unrenamed, [join('net', 'gibson')])
+            self.assertEqual(sorted(os.listdir(root)), ['host1', 'net'])
 
     def test_clean_exits_non_zero_after_writing_an_archive_with_misses(self):
         # pass one of the second run does not find the address
@@ -243,6 +326,41 @@ class CleanerHookFatalTests(unittest.TestCase):
                              "only by the second pass",
                              "1 items were found only by the second pass"):
                     self.assertEqual(said in output, virus, output)
+
+    def test_clean_takes_an_archive_it_wrote_again(self):
+        # as sos clean names what it writes: the top directory has no
+        # '-obfuscated'
+        with tempfile.TemporaryDirectory() as workdir:
+            root = join(workdir, 'sosreport-zerocool')
+            os.makedirs(join(root, 'sos_logs'))
+            with open(join(root, 'ifcfg-eth0'), 'w', encoding='utf-8') as f:
+                f.write('IPADDR=10.20.30.40\n')
+            os.chmod(join(root, 'ifcfg-eth0'), 0o640)
+            tarball = join(workdir, 'sosreport-zerocool-obfuscated.tar')
+            with tarfile.open(tarball, 'w') as tar:
+                tar.add(root, arcname='sosreport-zerocool')
+            shutil.rmtree(root)
+            cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                           jobs=1, quiet=True)
+            cleaner.in_place = False
+            cleaner.from_cmdline = False
+            cleaner.opts.target = tarball
+            with mock.patch.object(SoSCleaner, 'cleanup'), \
+                    mock.patch.object(SoSCleaner, 'write_cleaner_log'), \
+                    self.assertLogs('sos_ui', level='INFO'):
+                self.assertIsNone(cleaner.execute())
+            # beside the archive it was given, which is left as it was
+            again = join(workdir,
+                         'sosreport-zerocool-obfuscated-obfuscated.tar.gz')
+            with tarfile.open(again) as tar:
+                member = tar.getmember(
+                    'sosreport-zerocool-obfuscated/ifcfg-eth0')
+                content = tar.extractfile(member).read()
+            self.assertNotIn(b'10.20.30.40', content)
+            self.assertEqual(member.mode, 0o640)
+            with tarfile.open(tarball) as tar:
+                self.assertIn(b'10.20.30.40', tar.extractfile(
+                    'sosreport-zerocool/ifcfg-eth0').read())
 
     def test_clean_says_why_it_failed_under_quiet(self):
         for quiet in (False, True):

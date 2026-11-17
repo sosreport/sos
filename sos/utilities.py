@@ -765,6 +765,14 @@ class ProgressBar:
         self._last_width = len(content)
         sys.stdout.flush()
 
+    def clear(self):
+        """Blank the bar's line so that something else can be written
+        there. The next update() draws the bar again.
+        """
+        sys.stdout.write(f"\r{' ' * self._last_width}\r")
+        sys.stdout.flush()
+        self._last_width = 0
+
     def finish(self, done=None):
         """Draw the bar a last time, full unless ``done`` says how far
         the work got, and end its line.

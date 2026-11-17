@@ -8,9 +8,7 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
-import glob
 import ipaddress
-import os
 import re
 
 from sos.cleaner.preppers import SoSPrepper
@@ -90,23 +88,7 @@ class HostnamePrepper(SoSPrepper):
     }
 
     def _get_conf_files(self, archive):
-        paths = set()
-        archive_root = None
-        if getattr(archive, 'is_extracted', False):
-            archive_root = archive.extracted_path
-        elif os.path.isdir(getattr(archive, 'archive_path', '')):
-            archive_root = archive.archive_path
-
-        if archive_root:
-            for pattern in self.sssd_conf_patterns:
-                full_pattern = os.path.join(archive_root, pattern.lstrip('/'))
-                for full_path in glob.glob(full_pattern):
-                    if os.path.isfile(full_path):
-                        paths.add(
-                            os.path.relpath(full_path, start=archive_root)
-                        )
-
-        return paths
+        return self.glob_archive(archive, self.sssd_conf_patterns)
 
     def _sssd_value_to_name(self, value):
         """Reduce one sssd configuration value to the DNS name it holds.
@@ -226,19 +208,8 @@ class HostnamePrepper(SoSPrepper):
         krb5_files = ['etc/krb5.conf']
 
         # Collect supplementary drop-in files
-        archive_root = None
-        if getattr(archive, 'is_extracted', False):
-            archive_root = archive.extracted_path
-        elif os.path.isdir(getattr(archive, 'archive_path', '')):
-            archive_root = archive.archive_path
-
-        if archive_root:
-            drop_in_dir = os.path.join(archive_root, 'etc', 'krb5.conf.d')
-            if os.path.isdir(drop_in_dir):
-                for fname in sorted(os.listdir(drop_in_dir)):
-                    krb5_files.append(
-                        os.path.join('etc', 'krb5.conf.d', fname)
-                    )
+        krb5_files.extend(sorted(
+            self.glob_archive(archive, ['etc/krb5.conf.d/*'])))
 
         kdc_keys = {'kdc', 'admin_server', 'kpasswd_server'}
         realm_keys = {'default_realm'}

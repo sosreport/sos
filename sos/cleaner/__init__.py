@@ -30,9 +30,11 @@ import sos.cleaner.preppers
 from sos import __version__
 from sos.component import SoSComponent
 from sos.cleaner.mapfile import MapFile, merge_section
+from sos.cleaner.archives.members import MemberLedger
 from sos.cleaner.engine.scan import Proposal, ScanResult, allocation_order
 from sos.cleaner.exceptions import (CleanerFatalError, EXIT_FAILED,
                                     EXIT_INCOMPLETE)
+from sos.cleaner.engine.pipeline import NodePipeline
 from sos.cleaner.engine.workers import WorkerPool
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser
@@ -40,6 +42,7 @@ from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
 from sos.cleaner.parsers.keyword_parser import SoSKeywordParser
 from sos.cleaner.parsers.username_parser import SoSUsernameParser
 from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser
+from sos.cleaner.preppers.usernames import UsernamePrepper
 from sos.cleaner.archives.sos import (SoSReportArchive, SoSReportDirectory,
                                       SoSCollectorArchive,
                                       SoSCollectorDirectory)
@@ -85,6 +88,18 @@ def _skipped_by_all(parsers, path):
     """
     return all(any(_skip.match(path) for _skip in _p.skip_patterns)
                for _p in parsers)
+
+
+def _free_path(dirpath, name):
+    """``name`` in ``dirpath``, or where something has that name already,
+    the first of ``name``-1, ``name``-2 and so on that nothing has.
+    """
+    path = os.path.join(dirpath, name)
+    taken = 0
+    while os.path.lexists(path):
+        taken += 1
+        path = os.path.join(dirpath, f"{name}-{taken}")
+    return path
 
 
 def _added_keys(mapping, count):
@@ -146,12 +161,14 @@ def _arc_worker(pool):
     each. 'scan' runs pass one over the file and sends back one
     ``ScanResult``. 'obfuscate' is pass two: it cleans the file with the
     maps frozen, as the allocation round left them, and sends back the
-    archive's counts, the misses, ``{map key: {item: path}}``, and the
-    names of the files it removed because they could not be cleaned.
+    archive's counts, the misses, ``{map key: {item: path}}``, the
+    names of the files it removed because they could not be cleaned, and
+    the renames it made, see ``note_rename()``.
     """
     arc = pool.archive
     result = ScanResult() if pool.task == 'scan' else None
     if pool.task == 'obfuscate':
+        arc.renames = []
         for parser in arc.parsers:
             parser.mapping.freeze()
     try:
@@ -163,7 +180,7 @@ def _arc_worker(pool):
                               arc.total_sub_count, arc.removed_file_count,
                               {p.map_file_key: p.mapping.misses
                                for p in arc.parsers if p.mapping.misses},
-                              arc.failed_files)
+                              arc.failed_files, arc.renames)
                 try:
                     pool.send(result)
                 except OSError as e:
@@ -253,6 +270,15 @@ class SoSCleaner(SoSComponent):
     gets one value. A run that cannot take the lock within five minutes fails
     and names the process holding it.
 
+    The nodes of an archive from 'sos collect' are cleaned two at a time:
+    the next node is extracted and read while the current one is rewritten
+    and packed, the --jobs worker processes shared between the two, and no
+    more than two nodes are extracted at once. Each node still gets its
+    values in its own round, in the order of the nodes' names, so what is
+    written is what cleaning them one after another writes, which
+    --no-overlap does where the temporary directory has room for one
+    extracted node only.
+
     With --dry-run, 'sos clean' finds the items and gives them values as a
     real run would, writes that mapping beside where the archive would go as
     <name>-proposed_map, and stops. Nothing in the target is changed, no
@@ -293,6 +319,7 @@ class SoSCleaner(SoSComponent):
         'keywords': [],
         'keyword_file': None,
         'map_file': '/etc/sos/cleaner/default_mapping',
+        'no_overlap': False,
         'no_update': False,
         'keep_binary_files': False,
         'target': '',
@@ -338,18 +365,25 @@ class SoSCleaner(SoSComponent):
         # (see locked_round()); _round is the open one
         self._rounds = False
         self._round = None
-        # worker processes of the archive being obfuscated
+        # the child processes at work on the archives being obfuscated
         self._workers = []
         # the private map as execute() wrote it, (path, sections)
         self.private_map = None
         # how many items pass two found, in any archive, that pass one had
         # not: report and collect read this for their exit status
         self.missed = 0
+        # how many directories, in any archive, could not be renamed and
+        # keep a name that was to be obfuscated
+        self.unrenamed = 0
         # the archives a dry run could not scan
         self.unscanned = []
         # the reports of a nested target that could not be obfuscated and
         # were left out of what was written
         self.left_out = []
+        # files named as a nested archive's reports are that cannot be read
+        self.unreadable_nodes = []
+        # the target, see set_target_path()
+        self.main_archive = None
         # why each report that could not be obfuscated could not be
         self.report_errors = []
         # names the preppers know that are too short to be obfuscated
@@ -437,6 +471,16 @@ class SoSCleaner(SoSComponent):
         the option; report's own ``--dry-run`` is not the cleaner's.
         """
         return not self.in_place and bool(self.opts.dry_run)
+
+    @property
+    def overlap(self):
+        """Whether the nodes of a sos collect archive are cleaned two at a
+        time, see ``NodePipeline``: unless --no-overlap says otherwise,
+        which report does not define, and never in a dry run, which keeps
+        to one node extracted at a time.
+        """
+        return not self.dry_run and \
+            not getattr(self.opts, 'no_overlap', False)
 
     def _fmt_log_msg(self, msg, caller=None):
         return f"[cleaner{f':{caller}' if caller else ''}] {msg}"
@@ -599,6 +643,11 @@ third party.
                                default='/etc/sos/cleaner/default_mapping',
                                help=('Provide a previously generated mapping '
                                      'file for obfuscation'))
+        clean_grp.add_argument('--no-overlap', dest='no_overlap',
+                               default=False, action='store_true',
+                               help='Clean the reports of a sos collect '
+                                    'archive one at a time, with one '
+                                    'extracted at once instead of two')
         clean_grp.add_argument('--no-update', dest='no_update', default=False,
                                action='store_true',
                                help='Do not update the --map-file with new '
@@ -665,6 +714,7 @@ third party.
         self.report_paths.append(_arc)
         if _arc.is_nested:
             self.report_paths.extend(_arc.get_nested_archives())
+            self.unreadable_nodes = _arc.get_unreadable_nodes()
             # We need to preserve the top level archive until all
             # nested archives are processed
             self.report_paths.remove(_arc)
@@ -706,8 +756,9 @@ third party.
         data in place. For an archive will we unpack the archive, iterate
         over the contents, and then repack the archive. In the case of an
         archive of archives, such as one from SoSCollector, each archive will
-        be unpacked, cleaned, and repacked and the final top-level archive will
-        then be repacked as well.
+        be unpacked, cleaned, and repacked, two of them at a time unless
+        --no-overlap is given, and the final top-level archive will then be
+        cleaned and repacked as well.
 
         If obfuscation can no longer be trusted, because a worker failed
         or the mapping file's lock could not be taken, nothing more is
@@ -793,6 +844,7 @@ third party.
         self.write_stats_to_manifest()
 
         if self.in_place:
+            self.restore_tree(self.main_archive)
             arc_paths = [a.final_archive_path for a in self.completed_reports]
             return map_path, arc_paths
 
@@ -820,6 +872,9 @@ third party.
         # archive names included
         self.finalize()
         shutil.move(arc_path, final_path)
+        if os.path.isdir(final_path):
+            # a directory target, written where it was moved
+            self.restore_tree(self.completed_reports[0], final_path)
         arcstat = os.stat(final_path)
 
         # while these messages won't be included in the log file in the archive
@@ -854,20 +909,23 @@ third party.
     @property
     def incomplete(self):
         """Whether what was written falls short of the target obfuscated in
-        full: pass two left items as written, or a report of a nested
-        target was left out. The command then exits with
+        full: pass two left items as written, a directory kept a name that
+        was to be obfuscated, or a report of a nested target was left out.
+        The command then exits with
         ``EXIT_INCOMPLETE``. A file removed because it could not be
         obfuscated is warned of and does not count: the cleaner removes
         what it cannot obfuscate as a matter of course.
         """
-        return bool(self.missed or self.left_out)
+        return bool(self.missed or self.unrenamed or self.left_out)
 
     def incomplete_msg(self):
         """What to say on exit about what ``incomplete`` found."""
         said = []
         if self.left_out:
             said.append(
-                f"{len(self.left_out)} of {len(self.report_paths)} reports "
+                f"{len(self.left_out)} of "
+                f"{len(self.report_paths) + len(self.unreadable_nodes)} "
+                f"reports "
                 f"could not be obfuscated and were left out of what was "
                 f"written: {', '.join(self.left_out)}.")
         if self.missed:
@@ -876,6 +934,12 @@ third party.
                 f"and left as written in what was obfuscated. They are "
                 f"counted per map in the warnings above and listed in the "
                 f"log at debug level (-v).")
+        if self.unrenamed:
+            said.append(
+                f"{self.unrenamed} directories or symlinks could not be "
+                f"renamed and keep names that were to be obfuscated. They "
+                f"are listed "
+                f"in the log at debug level (-v).")
         return '\n'.join(said)
 
     def rebuild_nested_archive(self):
@@ -885,6 +949,9 @@ third party.
         # we have an archive of archives, so repack the obfuscated tarball
         arc_name = self.arc_name + '-obfuscated'
         self.setup_archive(name=arc_name)
+        # what another host collected: no file of this one is its source
+        self.archive.ledger = self.dress_ledger(self.nested_archive.ledger)
+        self.archive.stat_host = False
         for archive in self.completed_reports:
             arc_dest = archive.final_archive_path.split('/')[-1]
             checksum = self.get_new_checksum(archive.final_archive_path)
@@ -900,6 +967,7 @@ third party.
                 # remove it now so we don't balloon our fs space needs
                 os.remove(fname)
         self.write_cleaner_log(archive=True)
+        self.archive.xz_threads = max(self.opts.jobs, 1)
         return self.archive.finalize(self.opts.compression_type)
 
     def compile_mapping_dict(self):
@@ -1175,14 +1243,19 @@ third party.
         """Perform the obfuscation for each archive or sos directory discovered
         during setup.
 
-        Archives are handled one at a time, the files of each by
-        self.opts.jobs worker processes.
+        The files of an archive are handled by self.opts.jobs worker
+        processes. Archives are handled one at a time, unless they are
+        the nodes of a sos collect archive and ``overlap`` is set: those
+        go two at a time through a ``NodePipeline``, the workers shared
+        between them.
         """
         try:
+            piped = self.overlap and len(self.report_paths) > 1
+            within = 'two\narchives' if piped else 'one\narchive'
             msg = (
                 f"Found {len(self.report_paths)} total reports to obfuscate, "
-                f"processing up to {self.opts.jobs} concurrently within one\n"
-                "archive.\n"
+                f"processing up to {self.opts.jobs} concurrently within "
+                f"{within}.\n"
             )
             self.ui_log.info(msg)
             if self.opts.keep_binary_files and not self.dry_run:
@@ -1225,9 +1298,12 @@ third party.
             if self.dry_run:
                 clean = self.propose_report
                 verb = 'Scanning'
-            for report_path in self.report_paths:
-                self.ui_log.info(f"{verb} {report_path.archive_path}")
-                clean(report_path)
+            if piped:
+                NodePipeline(self, self.report_paths, _arc_worker).run()
+            else:
+                for report_path in self.report_paths:
+                    self.ui_log.info(f"{verb} {report_path.archive_path}")
+                    clean(report_path)
             # finally, obfuscate the nested archive if one exists
             if self.nested_archive:
                 if not self.dry_run:
@@ -1259,22 +1335,25 @@ third party.
         extracted from a tarball sos clean was given is removed.
         """
         kept_dir = None
-        for archive in self.report_paths:
-            if archive in self.completed_reports:
-                continue
+        # else the nested archive would remove one that cannot be read as
+        # a file it cannot obfuscate, and say nothing of it
+        paths = self.unreadable_nodes + [
+            archive.archive_path for archive in self.report_paths
+            if archive not in self.completed_reports]
+        for path in sorted(paths, key=os.path.basename):
             # by the name it was given under, which the user can find
-            name = os.path.basename(archive.archive_path)
+            name = os.path.basename(path)
             self.left_out.append(name)
             msg = (f"{name} could not be obfuscated and is left out of "
                    f"what is written")
-            if os.path.exists(archive.archive_path):
+            if os.path.exists(path):
                 if self.nested_archive.is_extracted:
-                    os.remove(archive.archive_path)
+                    os.remove(path)
                 else:
                     if kept_dir is None:
                         kept_dir = tempfile.mkdtemp(prefix='sos-left-out-',
                                                     dir=self.sys_tmp)
-                    shutil.move(archive.archive_path, kept_dir)
+                    shutil.move(path, kept_dir)
                     msg += (f"; it was moved, as collected, to "
                             f"{os.path.join(kept_dir, name)}")
             self.ui_log.warning(f"WARNING: {msg}")
@@ -1294,6 +1373,10 @@ third party.
             shutil.move(archive.final_archive_path, dest)
             archive.final_archive_path = dest_name
             self.nested_archive.cleaned_archives.add(tarball)
+            # the cleaned node is written as the node's tarball was
+            self.nested_archive.note_rename(
+                os.path.dirname(os.path.relpath(archive.archive_path, dest)),
+                tarball, os.path.basename(archive.archive_path))
 
     def generate_parser_item_regexes(self):
         """For the parsers that use prebuilt lists of items, generate those
@@ -1548,24 +1631,12 @@ third party.
                 self.allocate_round(result)
             archive.report_msg("Beginning obfuscation...")
 
-            files_obfuscated_count = total_sub_count = removed_file_count = 0
-            misses = {}
-            failed = []
             archive.file_actions = result.files
             try:
-                for foc, tsc, rfc, found, dropped in self._run_pool(
-                        archive, 'obfuscate'):
-                    files_obfuscated_count += foc
-                    total_sub_count += tsc
-                    removed_file_count += rfc
-                    _add_misses(misses, found)
-                    failed.extend(dropped)
+                parts = self._run_pool(archive, 'obfuscate')
             finally:
                 archive.file_actions = None
-
-            top_name = self.rename_nodes(archive, misses)
-            self.report_misses(archive, arc_md, misses)
-            self.report_failed_files(archive, arc_md, failed)
+            counts, top_name = self._end_pass_two(archive, arc_md, parts)
 
             # if the archive was already a tarball, repack it
             if not archive.is_nested:
@@ -1574,30 +1645,15 @@ third party.
                     archive.report_msg("Re-compressing...")
                     try:
                         archive.rename_top_dir(top_name)
-                        archive.compress(method)
+                        archive.compress(method, self.opts.jobs)
                     except CleanerFatalError:
                         raise
                     except Exception as err:
-                        self.log_debug(f"Archive {archive.archive_name} failed"
-                                       f" to compress: {err}")
-                        archive.report_msg(
-                            f"Failed to re-compress archive: {err}")
-                        self.report_errors.append(
-                            f"{archive.archive_name}: failed to "
-                            f"re-compress: {err}")
+                        self._repack_failed(archive, err)
                         return
                 self.completed_reports.append(archive)
 
-            end_time = datetime.now()
-            arc_md.add_field('end_time', end_time)
-            arc_md.add_field('run_time', end_time - start_time)
-            arc_md.add_field('files_obfuscated', files_obfuscated_count)
-            arc_md.add_field('total_substitutions', total_sub_count)
-            rmsg = ''
-            if removed_file_count:
-                rmsg = " [removed %s unprocessable files]"
-                rmsg = rmsg % removed_file_count
-            archive.report_msg(f"Obfuscation completed{rmsg}")
+            self._end_report(archive, arc_md, start_time, counts)
 
         except CleanerFatalError:
             archive.report_msg("Obfuscation failed")
@@ -1615,6 +1671,71 @@ third party.
                              f"{archive.archive_name}: {err}")
             self.report_errors.append(
                 f"{archive.archive_name}: {err.__class__.__name__}: {err}")
+
+    def _end_pass_two(self, archive, arc_md, parts):
+        """What follows the workers of pass two: add up what they sent,
+        do the parent's renames, and report the misses, the directories
+        that could not be renamed and the files removed.
+
+        :param parts:   What each worker sent, see ``_arc_worker()``
+        :type parts:    ``list``
+
+        :returns:   The numbers of files obfuscated, substitutions and
+                    files removed, and the archive's obfuscated name
+        :rtype:     ``tuple``
+        """
+        files_obfuscated_count = total_sub_count = removed_file_count = 0
+        misses = {}
+        failed = []
+        for foc, tsc, rfc, found, dropped, renamed in parts:
+            files_obfuscated_count += foc
+            total_sub_count += tsc
+            removed_file_count += rfc
+            _add_misses(misses, found)
+            failed.extend(dropped)
+            # before the parent's own renames, which these parents predate
+            for parent, new_name, old_name, current in renamed:
+                archive.ledger.note_rename(parent, new_name, old_name,
+                                           current=current)
+        unrenamed = []
+        top_name = self.rename_nodes(archive, misses, unrenamed)
+        self.dress_ledger(archive.ledger)
+        # under the names the renames gave them, and with the owner names
+        # the maps write
+        archive.repack_dirs()
+        self.report_misses(archive, arc_md, misses)
+        self.report_unrenamed(archive, arc_md, unrenamed)
+        self.report_failed_files(archive, arc_md, failed)
+        return ((files_obfuscated_count, total_sub_count,
+                 removed_file_count), top_name)
+
+    def _repack_failed(self, archive, err):
+        """Say that ``archive`` was cleaned but could not be repacked,
+        which leaves it out of what is written.
+        """
+        self.log_debug(f"Archive {archive.archive_name} failed"
+                       f" to compress: {err}")
+        archive.report_msg(f"Failed to re-compress archive: {err}")
+        self.report_errors.append(
+            f"{archive.archive_name}: failed to re-compress: {err}")
+
+    def _end_report(self, archive, arc_md, start_time, counts):
+        """Close the manifest section of an archive that was cleaned, and
+        say so.
+
+        :param counts:  As ``_end_pass_two()`` returns them
+        :type counts:   ``tuple``
+        """
+        files_obfuscated_count, total_sub_count, removed_file_count = counts
+        end_time = datetime.now()
+        arc_md.add_field('end_time', end_time)
+        arc_md.add_field('run_time', end_time - start_time)
+        arc_md.add_field('files_obfuscated', files_obfuscated_count)
+        arc_md.add_field('total_substitutions', total_sub_count)
+        rmsg = ''
+        if removed_file_count:
+            rmsg = f" [removed {removed_file_count} unprocessable files]"
+        archive.report_msg(f"Obfuscation completed{rmsg}")
 
     def propose_report(self, archive):
         """A dry run's pass over one archive: pass one and the allocation
@@ -1712,7 +1833,7 @@ third party.
             self._exit(1)
         return path
 
-    def rename_nodes(self, archive, misses):
+    def rename_nodes(self, archive, misses, unrenamed):
         """The renames pass two leaves to the parent: directory names and
         symlinks, and the name the archive is repacked under. They run with
         the maps frozen, as the workers' renames did, so a name pass one
@@ -1724,28 +1845,20 @@ third party.
         :param misses:      The workers' misses, ``{key: {item: path}}``
         :type misses:       ``dict``
 
+        :param unrenamed:   Where the directories and symlinks that could
+                            not be renamed go, by their paths in the archive
+        :type unrenamed:    ``list``
+
         :returns:   The archive's obfuscated name
         :rtype:     ``str``
+
+        :raises CleanerFatalError: if the archive's name cannot be cleaned
         """
         for parser in self.parsers:
             parser.mapping.freeze()
         try:
-            try:
-                self.obfuscate_directory_names(archive)
-            except CleanerFatalError:
-                raise
-            except Exception as err:
-                self.log_info(f"Failed to obfuscate directories: {err}",
-                              caller=archive.archive_name)
-
-            try:
-                self.obfuscate_symlinks(archive)
-            except CleanerFatalError:
-                raise
-            except Exception as err:
-                self.log_info(f"Failed to obfuscate symlinks: {err}",
-                              caller=archive.archive_name)
-
+            unrenamed.extend(self.obfuscate_directory_names(archive))
+            unrenamed.extend(self.obfuscate_symlinks(archive))
             archive.set_miss_context('')
             return self.obfuscate_string(archive.archive_name)
         finally:
@@ -1774,6 +1887,23 @@ third party.
             for item, path in sorted(found.items()):
                 self.log_debug(f"missed {key} item '{item}' in '{path}'",
                                caller=archive.archive_name)
+
+    def report_unrenamed(self, archive, arc_md, unrenamed):
+        """Report the directories and symlinks of ``archive`` that could
+        not be renamed and keep names that were to be obfuscated: their
+        number as a warning on the console, in the log and in the archive's
+        manifest section. ``obfuscate_directory_names()`` and
+        ``obfuscate_symlinks()`` log each at debug. They are added to
+        ``unrenamed``.
+        """
+        arc_md.add_field('paths_not_renamed', len(unrenamed))
+        if not unrenamed:
+            return
+        self.unrenamed += len(unrenamed)
+        msg = (f"{len(unrenamed)} directories or symlinks could not be "
+               f"renamed and keep names that were to be obfuscated")
+        self.ui_log.warning(f"WARNING: {archive.ui_name}: {msg}")
+        self.log_info(msg, caller=archive.archive_name)
 
     def report_failed_files(self, archive, arc_md=None, failed=None):
         """Report the files that could not be obfuscated and were removed
@@ -1894,8 +2024,20 @@ third party.
         if not archive.is_extracted:
             archive.extract()
         archive.report_msg("Scanning...")
+        return self._end_pass_one(archive, self._run_pool(archive, 'scan'))
+
+    def _end_pass_one(self, archive, parts):
+        """What follows the workers of pass one: add up what they found and
+        scan the names the parent renames.
+
+        :param parts:   What each worker sent
+        :type parts:    iterable of ``ScanResult``
+
+        :returns:   Every file's classification and every item found
+        :rtype:     ``ScanResult``
+        """
         result = ScanResult()
-        for part in self._run_pool(archive, 'scan'):
+        for part in parts:
             result.merge(part)
         self.scan_names(archive, result)
         return result
@@ -1978,12 +2120,17 @@ third party.
 
         :param archive:     The archive being obfuscated
         :type archive:      ``SoSObfuscationArchive``
+
+        :returns:   The symlinks that could not be renamed, by their paths
+                    in the archive
+        :rtype:     ``list``
         """
         self.log_info("Obfuscating symlink names", caller=archive.archive_name)
+        unrenamed = []
         for symlink in archive.get_symlinks():
+            # relative name of the symlink in the archive
+            _sym = _link_name(archive, symlink)
             try:
-                # relative name of the symlink in the archive
-                _sym = _link_name(archive, symlink)
                 # don't obfuscate symlinks for files that we skipped the first
                 # obfuscation of, as that would create broken links
                 if _skipped_by_all(self.parsers, _sym):
@@ -2001,12 +2148,12 @@ third party.
                 # path as it exists on disk
                 _ob_sym_name = os.path.join(
                     archive.extracted_path,
-                    archive.fit_path_name_max(self.obfuscate_string(_sym),
+                    archive.fit_path_name_max(self._obfuscate_name(_sym),
                                               _sym)
                 )
                 # get the potentially renamed relative target filename
                 _ob_target = archive.fit_path_name_max(
-                    self.obfuscate_string(_target), _target
+                    self._obfuscate_name(_target), _target
                 )
 
                 # if either the symlink name or the target name has changed,
@@ -2014,48 +2161,151 @@ third party.
                 if (_ob_sym_name != symlink) or (_ob_target != _target):
                     os.remove(symlink)
                     os.symlink(_ob_target, _ob_sym_name)
+                    # where the directory renames have left it
+                    archive.note_rename(os.path.dirname(_sym),
+                                        os.path.basename(_ob_sym_name),
+                                        os.path.basename(_sym), current=True)
             except CleanerFatalError:
                 raise
             except Exception as err:
-                self.log_info(f"Error obfuscating symlink '{symlink}': {err}")
+                unrenamed.append(_sym)
+                self.log_debug(f"could not rename symlink '{_sym}': {err}",
+                               caller=archive.archive_name)
+        return unrenamed
 
     def obfuscate_directory_names(self, archive):
         """For all directories that exist within the archive, obfuscate the
-        directory name if it contains sensitive strings found during execution
+        directory name if it contains sensitive strings found during
+        execution. A directory whose obfuscated name something beside it
+        has already, as when two names obfuscate to one, is given the first
+        free one of that name with -1, -2 and so on appended. A directory
+        that still cannot be renamed keeps its name, and the others are
+        still renamed.
+
+        :returns:   The directories that could not be renamed, by their
+                    paths in the archive
+        :rtype:     ``list``
         """
         self.log_info("Obfuscating directory names in archive "
                       f"{archive.archive_name}")
+        unrenamed = []
         for dirpath in sorted(archive.get_directory_list(), reverse=True):
-            for _name in os.listdir(dirpath):
+            # in name order, so that of two names that obfuscate to one
+            # the same one is given it on every run
+            for _name in sorted(os.listdir(dirpath)):
                 _dirname = os.path.join(dirpath, _name)
-                _arc_dir = _dirname.split(archive.extracted_path)[-1]
                 if os.path.isdir(_dirname):
-                    archive.set_miss_context(
-                        os.path.relpath(_dirname, archive.extracted_path))
-                    _ob_dirname = archive.fit_name_max(
-                        self.obfuscate_string(_name)
-                    )
-                    if _ob_dirname != _name:
-                        _ob_arc_dir = _arc_dir.rstrip(_name)
-                        _ob_arc_dir = os.path.join(
-                            archive.extracted_path,
-                            _ob_arc_dir.lstrip('/'),
-                            _ob_dirname
+                    rel_dir = os.path.relpath(_dirname,
+                                              archive.extracted_path)
+                    archive.set_miss_context(rel_dir)
+                    try:
+                        _ob_dirname = archive.fit_name_max(
+                            self._obfuscate_name(_name)
                         )
-                        os.rename(_dirname, _ob_arc_dir)
+                    except CleanerFatalError:
+                        raise
+                    except Exception as err:
+                        unrenamed.append(rel_dir)
+                        self.log_debug(f"could not obfuscate the name of "
+                                       f"directory '{rel_dir}': {err}",
+                                       caller=archive.archive_name)
+                        continue
+                    if _ob_dirname != _name:
+                        _ob_path = _free_path(dirpath, _ob_dirname)
+                        try:
+                            os.rename(_dirname, _ob_path)
+                            archive.note_rename(os.path.dirname(rel_dir),
+                                                os.path.basename(_ob_path),
+                                                _name)
+                        except OSError as err:
+                            unrenamed.append(rel_dir)
+                            self.log_debug(f"could not rename directory "
+                                           f"'{rel_dir}': {err}",
+                                           caller=archive.archive_name)
+        return unrenamed
 
     # TODO: this is a duplicate method from SoSObfuscationArchive but we can't
     # easily remove either of them..?
     def obfuscate_string(self, string_data):
+        """The obfuscated form of a name: an archive's, a map's, or one
+        report and collect write their output under.
+
+        :raises CleanerFatalError: if a parser fails on it, as it would
+                                   otherwise be written as it is
+        """
+        try:
+            return self._obfuscate_name(string_data)
+        except CleanerFatalError:
+            raise
+        except Exception as err:
+            raise CleanerFatalError(
+                f"a name could not be obfuscated: {err!r}") from err
+
+    def _obfuscate_name(self, name):
         with self.late_round():
             for parser in self.parsers:
-                try:
-                    string_data = parser.parse_string_for_keys(string_data)
-                except CleanerFatalError:
-                    raise
-                except Exception as err:
-                    self.log_info(f"Error obfuscating string data: {err}")
-        return string_data
+                name = parser.parse_string_for_keys(name)
+        return name
+
+    def owner_name(self, name):
+        """An owner or group name of an archive member as the maps write it
+        where it stands in a file: a user name or keyword is replaced, and
+        nothing gets a value it did not have.
+        """
+        parsers = [p for p in self.parsers
+                   if p.map_file_key in ('username_map', 'keyword_map')]
+        for parser in parsers:
+            parser.mapping.freeze()
+        try:
+            for parser in parsers:
+                name = parser.parse_line(name)[0]
+        finally:
+            # after pass two, whose misses are already counted
+            for parser in parsers:
+                parser.mapping.thaw()
+        return name
+
+    def dress_ledger(self, ledger):
+        """Have ``ledger`` write owner and group names as the maps do, see
+        ``MemberLedger.written_name()``, and work them out now, while the
+        maps are complete.
+
+        :returns:   ``ledger``
+        """
+        ledger.obfuscate = self.owner_name
+        ledger.kept_names = set(UsernamePrepper.skip_list)
+        ledger.prepare_names()
+        return ledger
+
+    def output_ledger(self):
+        """The ledger for sos report or sos collect to write the archive
+        they package with: report finds each member's file on the host by
+        the path it was collected from, under the name cleaning gave it,
+        and both write owner names as the maps do.
+
+        :rtype: ``MemberLedger``
+        """
+        arc = self.main_archive
+        if arc is not None and not arc.is_nested and arc.ledger is not None:
+            return self.dress_ledger(arc.ledger)
+        return self.dress_ledger(MemberLedger())
+
+    def restore_tree(self, archive, path=None):
+        """Give the directory tree written for ``archive``, at ``path`` or
+        where it was cleaned, the modes, times and, as root, owners its
+        members came with, which the cleaner may have changed to do its
+        work, see ``MemberLedger.restore()``.
+        """
+        # a tarball is written from the ledger, see build_tar_file()
+        if archive is None or archive.ledger is None or archive.read_only \
+                or archive.is_tarfile:
+            return
+        path = path or archive.extracted_path
+        failed = archive.ledger.restore(path)
+        if failed:
+            self.ui_log.warning(
+                f"WARNING: {failed} paths in {path} could not be given back "
+                f"the mode, owner or times they came with")
 
     def write_stats_to_manifest(self):
         """Write some cleaner-level, non-report-specific stats to the manifest

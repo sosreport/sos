@@ -557,8 +557,10 @@ class FileCacheArchive(Archive):
 
     def rename_archive_root(self, cleaner):
         """Rename the archive to an obfuscated version using an initialized
-        SoSCleaner instance
+        SoSCleaner instance, which also gives the ledger its members are
+        written by
         """
+        self.ledger = cleaner.output_ledger()
         self._name = cleaner.obfuscate_string(self._name)
         _new_root = os.path.join(self._tmp_dir, self._name)
         os.rename(self._archive_root, _new_root)
@@ -719,6 +721,14 @@ class TarFileArchive(FileCacheArchive):
 
     method = None
     _with_selinux_context = False
+    # for what sos clean obfuscated: the MemberLedger that traces each
+    # member back to what it was collected as, and writes owner names as
+    # the cleaner does
+    ledger = None
+    # whether a member takes its mode, owner and times from the file of
+    # this host it was collected from; not so for an archive of what
+    # another host collected, whose members take what the ledger has
+    stat_host = True
 
     def __init__(self, name, tmpdir, policy, threads, enc_opts, sysroot,
                  manifest=None):
@@ -748,21 +758,40 @@ class TarFileArchive(FileCacheArchive):
     # tarfile.add() interface to add directory trees.
     def copy_permissions_filter(self, tarinfo):
         orig_path = tarinfo.name[len(os.path.split(self._archive_root)[-1]):]
-        if not orig_path:
-            orig_path = self._archive_root
         skips = ['/version.txt$', '/sos_logs(/.*)?', '/sos_reports(/.*)?']
         if any(re.match(skip, orig_path) for skip in skips):
             return None
+        if self.ledger is not None:
+            rel = orig_path.lstrip('/')
+            if not self.stat_host:
+                return self.ledger.dress(tarinfo, rel)
+            if rel:
+                # the path it was collected from, before it was renamed
+                orig_path = f"/{self.ledger.original(rel)}"
+        if not orig_path:
+            orig_path = self._archive_root
         try:
             fstat = os.stat(orig_path)
         except OSError:
-            return tarinfo
+            return self._own_member(tarinfo)
         if self._with_selinux_context:
             context = self.get_selinux_context(orig_path)
             if context:
                 tarinfo.pax_headers['RHT.security.selinux'] = context
         self.set_tarinfo_from_stat(tarinfo, fstat)
-        return tarinfo
+        return self._own_member(tarinfo)
+
+    def _own_member(self, tarinfo):
+        """A filter for a member that is not given what a file of this host
+        has: with a ledger, as the ledger has it, see ``stat_host``, or
+        with its owner names as the cleaner writes them.
+        """
+        if self.ledger is None:
+            return tarinfo
+        if not self.stat_host:
+            rel = tarinfo.name[len(self._name) + 1:]
+            return self.ledger.dress(tarinfo, rel)
+        return self.ledger.name_only(tarinfo)
 
     def get_selinux_context(self, path):
         try:
@@ -813,7 +842,8 @@ class TarFileArchive(FileCacheArchive):
             if os.path.exists(os.path.join(self._archive_root, _content)):
                 tar.add(
                     os.path.join(self._archive_root, _content),
-                    arcname=f"{self._name}/{_content}"
+                    arcname=f"{self._name}/{_content}",
+                    filter=self._own_member
                 )
         # we need to pass the absolute path to the archive root but we
         # want the names used in the archive to be relative.

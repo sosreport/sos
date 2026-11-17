@@ -112,6 +112,7 @@ class SoSCollector(SoSComponent):
         'no_local': False,
         'nopasswd_sudo': False,
         'no_pkg_check': False,
+        'no_overlap': False,
         'no_update': False,
         'only_plugins': [],
         'password': False,
@@ -524,6 +525,11 @@ class SoSCollector(SoSComponent):
         cleaner_grp.add_argument('--keyword-file', default=None,
                                  dest='keyword_file',
                                  help='Provide a file a keywords to obfuscate')
+        cleaner_grp.add_argument('--no-overlap', action='store_true',
+                                 default=False, dest='no_overlap',
+                                 help=('Clean the collected reports one at '
+                                       'a time, with one extracted at once '
+                                       'instead of two'))
         cleaner_grp.add_argument('--no-update', action='store_true',
                                  default=False, dest='no_update',
                                  help='Do not update the default cleaner map')
@@ -1466,6 +1472,7 @@ this utility or remote systems that it connects to.
                 cleaner.set_target_path(self.tmpdir)
                 map_file, arc_paths = cleaner.execute()
                 do_clean = True
+                self.archive.ledger = cleaner.output_ledger()
             except CleanerFatalError as err:
                 self.exit(f"Unable to obfuscate the reports: {err}\n"
                           f"No archive was created. {self.kept_msg()}",

@@ -103,6 +103,20 @@ class SoSPrepper():
             return getattr(self, _check)(archive)
         return []
 
+    @staticmethod
+    def glob_archive(archive, patterns):
+        """The files of ``archive`` that any of the glob ``patterns`` match,
+        relative to its root, whether or not it is extracted: a node of a
+        sos collect archive is prepped from its tarball. An archive that
+        cannot list its files has none.
+
+        :rtype: ``set`` of ``str``
+        """
+        lister = getattr(archive, 'glob_files', None)
+        if lister is None:
+            return set()
+        return {path for pattern in patterns for path in lister(pattern)}
+
     def get_audit_items(self, line):
         """The items one line of the audit log gives this prepper's map:
         every match of ``audit_logs_re`` that ``skip_list`` does not name.
