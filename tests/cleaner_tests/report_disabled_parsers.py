@@ -22,7 +22,7 @@ class ReportDisabledParsersTest(StageOneReportTest):
     sos_cmd = '--clean -o host,kernel,networking --disable-parsers=ip'
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     def test_local_ip_not_obfuscated(self):
         self.assertFileHasContent(
@@ -67,7 +67,7 @@ class NativeCleanDisabledParsersTest(StageTwoReportTest):
     sos_component = 'clean'
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     def test_localhost_not_obfuscated(self):
         self.assertFileNotHasContent(

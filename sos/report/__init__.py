@@ -38,7 +38,9 @@ from sos.report.reporting import (Report, Section, Command, CopiedFile,
                                   CreatedFile, Alert, Note, PlainTextReport,
                                   JSONReport, HTMLReport)
 from sos.cleaner import SoSCleaner
-from sos.upload import SoSUpload
+from sos.cleaner.exceptions import (CleanerFatalError, EXIT_FAILED,
+                                    EXIT_INCOMPLETE)
+from sos.upload import SoSUpload, incomplete_upload_msg
 
 # file system errors that should terminate a run
 fatal_fs_errors = (errno.ENOSPC, errno.EROFS)
@@ -1585,8 +1587,8 @@ class SoSReport(SoSComponent):
 
         self.generate_manifest_tag_summary()
 
-        # use this instead of self.opts.clean beyond the initial check if
-        # cleaning was requested in case SoSCleaner fails for some reason
+        # whether the report was obfuscated; a cleaner that fails stops the
+        # run before anything is packaged
         do_clean = False
         if self.opts.clean:
             try:
@@ -1602,8 +1604,14 @@ class SoSReport(SoSComponent):
                 # ignore the returned paths here
                 map_file, _paths = cleaner.execute()
                 do_clean = True
+            except CleanerFatalError:
+                # never package a report that is partly obfuscated
+                raise
             except Exception as err:
-                print(_(f"ERROR: Unable to obfuscate report: {err}"))
+                # nor one that is as it was collected, when it was asked
+                # for obfuscated: whatever went wrong, stop here
+                raise CleanerFatalError(
+                    f"{err.__class__.__name__}: {err}") from err
 
         # pack any directories the user asked into a single tarball within the
         # report. Done after cleaning so obfuscation still applies to the
@@ -1681,6 +1689,8 @@ class SoSReport(SoSComponent):
                 print("")
                 if e.errno in fatal_fs_errors:
                     self._exit(1)
+            except CleanerFatalError:
+                raise
             except Exception:
                 if self.opts.debug:
                     raise
@@ -1697,6 +1707,9 @@ class SoSReport(SoSComponent):
             dir_name = os.path.basename(directory)
             if do_clean:
                 dir_name = cleaner.obfuscate_string(dir_name)
+                # commits what was obfuscated after execute(), this name
+                # included
+                cleaner.finalize()
             try:
                 final_dir = os.path.join(self.sys_tmp, dir_name)
                 os.rename(directory, final_dir)
@@ -1733,6 +1746,9 @@ class SoSReport(SoSComponent):
                     base_archive = cleaner.obfuscate_string(
                             base_archive.replace('.tar', '-obfuscated.tar')
                     )
+                    # commits what was obfuscated after execute(), this
+                    # name included
+                    cleaner.finalize()
                 final_name = os.path.join(self.sys_tmp, base_archive)
                 # Get stat on the archive
                 archivestat = os.stat(archive)
@@ -1773,7 +1789,15 @@ class SoSReport(SoSComponent):
 
         if (self.opts.upload or self.opts.upload_url
                 or self.opts.upload_s3_endpoint):
-            if not self.opts.build:
+            if self.opts.build:
+                msg = ("Unable to upload archive when using --build as no "
+                       "archive is created.")
+                self.ui_log.error(msg)
+            elif do_clean and cleaner.incomplete:
+                # the third party would be handed items as collected
+                self.ui_log.warning(
+                    f"WARNING: {incomplete_upload_msg(archive)}")
+            else:
                 try:
                     hook_commons = {
                         'policy': self.policy,
@@ -1792,10 +1816,11 @@ class SoSReport(SoSComponent):
                     self.ui_log.info(_("Uploaded archive successfully"))
                 except Exception as err:
                     self.ui_log.error(f"Upload attempt failed: {err}")
-            else:
-                msg = ("Unable to upload archive when using --build as no "
-                       "archive is created.")
-                self.ui_log.error(msg)
+
+        if do_clean and cleaner.incomplete:
+            # the report is written, with items left in it as collected;
+            # execute() cleans up on the way out
+            self._exit(EXIT_INCOMPLETE, cleaner.incomplete_msg())
 
         # clean up
         logging.shutdown()
@@ -1939,6 +1964,17 @@ class SoSReport(SoSComponent):
             self.ui_log.error("\nExiting on user cancel")
             self.cleanup()
             self._exit(130)
+        except CleanerFatalError as err:
+            # what was collected is kept, as on a cancel of sos clean, so
+            # that it can be cleaned once the cause is fixed
+            kept = (self.archive.get_archive_path() if self.archive
+                    else self.tmpdir)
+            self.ui_log.error(f"\nUnable to obfuscate the report: {err}\n"
+                              "The report was not packaged. What was "
+                              f"collected is kept in {kept}, perhaps not "
+                              "obfuscated; once the cause is fixed, run sos "
+                              "clean on it.")
+            self._exit(EXIT_FAILED)
         except SystemExit as e:
             if not os.getenv('SOS_TEST_LOGS', None) == 'keep':
                 self.cleanup()

@@ -28,7 +28,7 @@ class LongObfuscatedFilenameTest(StageTwoReportTest):
     sos_cmd = f"--clean -o long_filename_test --keywords {KEYWORD}"
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     def _get_collected_names(self):
         return os.listdir(self.get_name_in_archive(LONG_DIR))

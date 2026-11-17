@@ -18,6 +18,7 @@ class SoSIPv6Parser(SoSCleanerParser):
 
     name = 'IPv6 Parser'
     map_file_key = 'ipv6_map'
+    map_class = SoSIPv6Map
     # Cheap pre-filter: "::" (compressed) or "hex:hex:" (full form).
     # Every valid IPv6 address contains at least one of these substrings.
     _quick_check = re.compile(
@@ -48,10 +49,3 @@ class SoSIPv6Parser(SoSCleanerParser):
         if not self._quick_check.search(line):
             return line, 0
         return super()._parse_line(line)
-
-    def __init__(self, config, workdir, skip_cleaning_files=[],
-                 strict_tokenisation=False, no_update=False):
-        self.mapping = SoSIPv6Map(
-            workdir, self.regex_pattern, strict_tokenisation,
-            no_update=no_update, config=config.get(self.map_file_key))
-        super().__init__(skip_cleaning_files, strict_tokenisation)

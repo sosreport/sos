@@ -8,6 +8,7 @@
 
 import os
 import shutil
+import tarfile
 import tempfile
 import unittest
 from os.path import join
@@ -158,6 +159,10 @@ class _LongKeywordParser:
 
     skip_patterns = []
 
+    def __init__(self):
+        # the archive names the path it cleans on each parser's map
+        self.mapping = mock.Mock(miss_context=None)
+
     def parse_string_for_keys(self, string_data):
         return string_data.replace('gibson', 'obfuscatedword0' * 20)
 
@@ -240,7 +245,6 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
 
     def _write_tar(self, members):
         import io
-        import tarfile
         with tempfile.NamedTemporaryFile(
                 suffix='.tar', delete=False) as handle:
             tar_path = handle.name
@@ -289,7 +293,6 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
 
     def test_absolute_symlink_when_extractall_ignores_filter(self):
         """Debian 12 / Python 3.11.2 ignores TarFile.extraction_filter."""
-        import tarfile
         from sos.cleaner.archives import extract_archive
 
         orig_extractall = tarfile.TarFile.extractall

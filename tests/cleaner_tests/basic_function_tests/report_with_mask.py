@@ -31,7 +31,7 @@ class ReportWithMask(StageOneReportTest):
             self.warning(f"Unable to process /etc/hosts: {e}")
         if self.hosts_obfuscated:
             self.sos_cmd += f' --keywords={self.hosts_obfuscated}'
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     def test_mask_was_run(self):
         self.assertOutputContains('Beginning obfuscation')
@@ -97,7 +97,7 @@ class ReportWithUserCustomisations(StageOneReportTest):
                'proc/cmdline,sos_commands/*/sysctl* --no-update')
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     # Will the 'tmp' be properly treated in path to working dir without
     # raising an error?
@@ -139,7 +139,7 @@ class DefaultRemoveBinaryFilesTest(StageTwoReportTest):
     sos_cmd = '--clean -o binary_test,kernel,host'
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     def test_binary_removed(self):
         self.assertFileNotCollected('var/log/binary_test.tar.xz')
@@ -159,7 +159,7 @@ class KeepBinaryFilesTest(StageTwoReportTest):
     sos_cmd = '--clean --keep-binary-files -o binary_test,kernel,host'
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     def test_warning_message_shown(self):
         self.assertOutputContains(

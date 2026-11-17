@@ -98,6 +98,13 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
         except ValueError:
             return value.lower()
 
+    def validate_item(self, item):
+        try:
+            ipaddress.IPv6Interface(item)
+        except ValueError:
+            return False
+        return True
+
     def ignore_item(self, item):
         if super().ignore_item(item):
             return True

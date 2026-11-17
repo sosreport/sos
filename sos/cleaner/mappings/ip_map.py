@@ -106,6 +106,13 @@ class SoSIPMap(OccupiedRanges, SoSMap):
         # holds a longer address that merely contains this one
         return rf'(?<!\d)(?<!\d\.){re.escape(key)}(?!\d)(?!\.\d)'
 
+    def validate_item(self, item):
+        try:
+            ipaddress.IPv4Interface(item)
+        except ValueError:
+            return False
+        return True
+
     def ip_in_dataset(self, ipaddr):
         """There are multiple ways in which an ip address could be handed to us
         in a way where we're matching against a previously obfuscated address.
@@ -115,18 +122,18 @@ class SoSIPMap(OccupiedRanges, SoSMap):
         """
         return self.value_known(str(ipaddr))
 
+    _filt_chars = '/=])'
+
     def get(self, item):
         """Ensure that when requesting an obfuscated address, we return a str
         object instead of an IPv(4|6)Address object
         """
-        filt_start = ('/', '=', ']', ')')
-        if item.startswith(filt_start):
-            item = item.lstrip(''.join(filt_start))
+        item = item.lstrip(self._filt_chars)
 
         if item in self.dataset:
             return self.dataset[item]
 
-        if self.ignore_item(item) or self.ip_in_dataset(item):
+        if self.ignore_item(item):
             return item
 
         # a host stored with its netmask answers for its bare address too
@@ -135,6 +142,14 @@ class SoSIPMap(OccupiedRanges, SoSMap):
 
         # fallback to the default map behavior of adding it fresh
         return self.add(item)
+
+    def candidate(self, item):
+        item = item.lstrip(self._filt_chars)
+        if item in self.dataset:
+            return None
+        if '/' not in item and item in self._bare_to_cidr:
+            return None
+        return super().candidate(item)
 
     def _enclosing_network(self, addr):
         """Find the smallest known real network that contains ``addr``, with
@@ -405,11 +420,10 @@ class SoSIPMap(OccupiedRanges, SoSMap):
         highest_net = {}      # prefixlen -> highest fake network end int
         bare_fakes = []
         for item, value in entries.items():
-            try:
-                real = ipaddress.ip_interface(item)
-                fake = ipaddress.ip_interface(value)
-            except ValueError:
-                continue
+            # an entry that is not a pair of addresses raises, and the
+            # section is discarded
+            real = ipaddress.IPv4Interface(item)
+            fake = ipaddress.IPv4Interface(value)
             if '/' not in item:
                 bare_fakes.append(fake.ip)
                 continue

@@ -6,14 +6,9 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
-import os
-import tempfile
 import unittest
 from ipaddress import ip_address, ip_interface, ip_network
-from os.path import join
-from unittest import mock
 
-import sos.policies
 from sos.cleaner.mapfile import FORMAT
 from sos.cleaner.parsers.mac_parser import SoSMacParser
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
@@ -30,16 +25,14 @@ from sos.cleaner.mappings.username_map import SoSUsernameMap
 class CleanerMapTests(unittest.TestCase):
 
     def setUp(self):
-        workdir = join(sos.policies.load().get_tmp_dir(None),
-                       'sos_avocado_testing')
-        self.mac_map = SoSMacMap(workdir)
-        self.ip_map = SoSIPMap(workdir)
-        self.host_map = SoSHostnameMap(workdir)
-        self.host_map.sanitize_item('redhat.com')
-        self.kw_map = SoSKeywordMap(workdir)
-        self.ipv6_map = SoSIPv6Map(workdir)
+        self.mac_map = SoSMacMap()
+        self.ip_map = SoSIPMap()
+        self.host_map = SoSHostnameMap()
+        self.host_map.add('redhat.com')
+        self.kw_map = SoSKeywordMap()
+        self.ipv6_map = SoSIPv6Map()
         # required for test_hostname_concurrently* tests
-        self.host_parser = SoSHostnameParser(config={}, workdir=workdir)
+        self.host_parser = SoSHostnameParser(config={})
         self.host_parser.mapping.add('foobar.com')
 
     def test_mac_map_obfuscate_valid_v4(self):
@@ -66,33 +59,34 @@ class CleanerMapTests(unittest.TestCase):
     def test_map_value_set_tracks_inserts(self):
         # private workdir: the items added here must not reach the cache the
         # other tests in this class share
-        with tempfile.TemporaryDirectory() as workdir:
-            mac_map = SoSMacMap(workdir)
-            ip_map = SoSIPMap(workdir)
-            host_map = SoSHostnameMap(workdir)
-            kw_map = SoSKeywordMap(workdir)
-            ipv6_map = SoSIPv6Map(workdir)
-            for _map in (mac_map, ip_map, host_map, kw_map, ipv6_map):
-                _map.insert_to_dataset('plague', 'razor')
-                self.assertTrue(_map.value_known('razor'))
-            for _map in (mac_map, ip_map, host_map, kw_map):
-                _map.load_config({'blade': 'phreak'})
-                self.assertTrue(_map.value_known('phreak'))
-            ipv6_map.load_config({'fd73:2::/64': {
-                'obfuscated': '534f:7302::/64',
-                'hosts': {'fd73:2::5': '534f:7302::5'}
-            }})
-            self.assertTrue(ipv6_map.value_known('534f:7302::/64'))
-            self.assertTrue(ipv6_map.value_known('534f:7302::5'))
-            for _map, item in ((mac_map, 'de:ad:be:ef:ca:fe'),
-                               (ip_map, '10.73.1.1'),
-                               (host_map, 'acidburn.gibson.example.com'),
-                               (kw_map, 'cerealkiller'),
-                               (ipv6_map, 'fd73::1')):
-                _ob = _map.add(item)
-                self.assertNotEqual(_ob, item)
-                self.assertTrue(_map.value_known(_ob))
-                self.assertTrue(_map.ignore_item(_ob))
+        mac_map = SoSMacMap()
+        ip_map = SoSIPMap()
+        host_map = SoSHostnameMap()
+        kw_map = SoSKeywordMap()
+        ipv6_map = SoSIPv6Map()
+        for _map in (mac_map, ip_map, host_map, kw_map, ipv6_map):
+            _map.insert_to_dataset('plague', 'razor')
+            self.assertTrue(_map.value_known('razor'))
+        for _map in (mac_map, host_map, kw_map):
+            _map.load_config({'blade': 'phreak'})
+            self.assertTrue(_map.value_known('phreak'))
+        ip_map.load_config({'10.73.1.9': '98.0.0.9'})
+        self.assertTrue(ip_map.value_known('98.0.0.9'))
+        ipv6_map.load_config({'fd73:2::/64': {
+            'obfuscated': '534f:7302::/64',
+            'hosts': {'fd73:2::5': '534f:7302::5'}
+        }})
+        self.assertTrue(ipv6_map.value_known('534f:7302::/64'))
+        self.assertTrue(ipv6_map.value_known('534f:7302::5'))
+        for _map, item in ((mac_map, 'de:ad:be:ef:ca:fe'),
+                           (ip_map, '10.73.1.1'),
+                           (host_map, 'acidburn.gibson.example.com'),
+                           (kw_map, 'cerealkiller'),
+                           (ipv6_map, 'fd73::1')):
+            _ob = _map.add(item)
+            self.assertNotEqual(_ob, item)
+            self.assertTrue(_map.value_known(_ob))
+            self.assertTrue(_map.ignore_item(_ob))
 
     def test_ip_value_known_with_or_without_prefix(self):
         self.ip_map.insert_to_dataset('10.73.2.0/24', '100.73.2.0/24')
@@ -153,35 +147,17 @@ class CleanerMapTests(unittest.TestCase):
         _test = self.host_map.get('redhat.com')
         self.assertNotEqual(_test, 'redhat.com')
 
-    def test_hostname_concurrently_obfuscate_non_loaded_domain(self):
-        # the domain was added through another map instance in setUp;
-        # a map learns of it the way a concurrent worker does, by
-        # reloading the shared cache directory
-        self.host_map.load_entries()
-        _test = self.host_map.get('foobar.com')
-        self.assertNotEqual(_test, 'foobar.com')
-
-    def test_hostname_concurrently_obfuscate_non_loaded_fqdn(self):
-        # the domain was added through another map instance in setUp;
-        # a map learns of it the way a concurrent worker does, by
-        # reloading the shared cache directory
-        self.host_map.load_entries()
-        _test = self.host_map.get('example.foobar.com')
-        self.assertNotEqual(_test, 'example.foobar.com')
-
     def test_hostname_map_state_is_per_instance(self):
         # domains and hosts learned by one map must not leak into another
         # map in the same process through shared class attributes
-        with tempfile.TemporaryDirectory() as first_dir, \
-                tempfile.TemporaryDirectory() as second_dir:
-            first = SoSHostnameMap(first_dir)
-            first.sanitize_item('plague.ellingson.net')
-            second = SoSHostnameMap(second_dir)
-            self.assertIn('ellingson', first._domains)
-            self.assertNotIn('ellingson', second._domains)
-            self.assertNotIn('plague', second.hosts)
-            self.assertFalse(
-                second.domain_name_in_loaded_domains('razor.ellingson.net'))
+        first = SoSHostnameMap()
+        first.sanitize_item('plague.ellingson.net')
+        second = SoSHostnameMap()
+        self.assertIn('ellingson', first._domains)
+        self.assertNotIn('ellingson', second._domains)
+        self.assertNotIn('plague', second.hosts)
+        self.assertFalse(
+            second.domain_name_in_loaded_domains('razor.ellingson.net'))
 
     def test_hostname_domain_match_on_label_boundary(self):
         self.host_map.sanitize_item('gibson.net')
@@ -219,6 +195,50 @@ class CleanerMapTests(unittest.TestCase):
                             'plague.gibson.org')
         self.assertEqual(self.host_map.get('plague.gibson.io'),
                          'plague.gibson.io')
+
+    def test_hostname_with_file_extension_is_obfuscated(self):
+        # a name followed by an extension get() keeps as written, as in
+        # 'certs/myhost.example.com.crt', is found although the extension
+        # is not a top-level domain the loaded domain was seen with
+        _map = SoSHostnameMap()
+        _map.add('ellingson.com')
+        known = _map.get('gibson.ellingson.com')
+        for num, ext in enumerate(_map.strip_exts):
+            with self.subTest(ext=ext):
+                self.assertEqual(_map.get(f'gibson.ellingson.com{ext}'),
+                                 known + ext)
+                new = _map.get(f'phreak{num}.ellingson.com{ext}')
+                self.assertRegex(
+                    new, rf'^host\d+\.obfuscateddomain0\.com\.{ext[1:]}$')
+                self.assertEqual(_map.get(f'phreak{num}.ellingson.com'),
+                                 new[:-len(ext)])
+        # the edges a pattern match carries stay outside the extension,
+        # and only the last extension is split off
+        self.assertEqual(_map.get('_gibson.ellingson.com.conf_'),
+                         f'_{known}.conf_')
+        self.assertEqual(_map.get('cereal.log.ellingson.com.log'),
+                         _map.get('cereal.log.ellingson.com') + '.log')
+        # without the extension, the name must still be a loaded one
+        for name in ('ellingson.conf', 'gibson.ellingson.org.log',
+                     'org.ellingson.Anaconda.conf'):
+            self.assertEqual(_map.get(name), name)
+
+    def test_hostname_keeps_host_value_under_a_longer_name(self):
+        # 'cereal.gibson.ellingson.com' makes 'gibson.ellingson' a domain;
+        # the host 'gibson.ellingson.com' keeps its value, and a file
+        # holding both gives the same domain back
+        _map = SoSHostnameMap()
+        _map.add('ellingson.com')
+        gibson = _map.get('gibson.ellingson.com')
+        cereal = _map.get('cereal.gibson.ellingson.com')
+        self.assertRegex(gibson, r'^host\d+\.')
+        self.assertEqual(_map.get('gibson.ellingson.com'), gibson)
+        loaded = SoSHostnameMap(config=_map.export_section())
+        self.assertEqual(loaded._domains, _map._domains)
+        self.assertEqual(loaded.domain_count, _map.domain_count)
+        self.assertEqual(loaded.get('cereal.gibson.ellingson.com'), cereal)
+        self.assertEqual(loaded.get('nikon.gibson.ellingson.com'),
+                         _map.get('nikon.gibson.ellingson.com'))
 
     def test_hostname_dotted_regex_item_escaping(self):
         reg = self.host_map.get_regex_result('192.168.7.100')
@@ -318,50 +338,64 @@ class MapSectionTests(unittest.TestCase):
     }
 
     def test_map_section_loads_entries(self):
-        with tempfile.TemporaryDirectory() as workdir:
-            mac_map = SoSMacMap(workdir, config=self.mac_section)
-            self.assertFalse(mac_map.section_discarded)
-            self.assertEqual(mac_map.dataset, self.mac_section['entries'])
-            self.assertTrue(mac_map.value_known('53:4f:53:00:00:bb'))
-            self.assertEqual(mac_map.export_section(), self.mac_section)
-
-    def test_map_section_loads_before_cache_replay(self):
-        # an item in both the file and the cache keeps the file's value
-        with tempfile.TemporaryDirectory() as workdir:
-            first = SoSMacMap(workdir)
-            cached = first.get('de:ad:be:ef:ca:fe')
-            self.assertNotEqual(cached, '53:4f:53:00:00:aa')
-            second = SoSMacMap(workdir, config=self.mac_section)
-            self.assertEqual(second.dataset['de:ad:be:ef:ca:fe'],
-                             '53:4f:53:00:00:aa')
+        mac_map = SoSMacMap(config=self.mac_section)
+        self.assertFalse(mac_map.section_discarded)
+        self.assertEqual(mac_map.dataset, self.mac_section['entries'])
+        self.assertTrue(mac_map.value_known('53:4f:53:00:00:bb'))
+        self.assertEqual(mac_map.export_section(), self.mac_section)
 
     def test_map_section_version_mismatch_discards(self):
-        with tempfile.TemporaryDirectory() as workdir:
-            cache = join(workdir, 'cleaner_cache', 'sosmacmap')
-            os.makedirs(cache)
-            with open(join(cache, '1'), 'w', encoding='utf-8') as cf:
-                cf.write('de:ad:be:ef:ca:fe')
-            section = dict(self.mac_section, version=99)
-            mac_map = SoSMacMap(workdir, config=section)
-            self.assertTrue(mac_map.section_discarded)
-            self.assertIn('99', mac_map.section_error)
-            self.assertEqual(mac_map.dataset, {})
-            self.assertFalse(mac_map.value_known('53:4f:53:00:00:aa'))
-            # the discarded values' cache went aside, not into the map
-            self.assertTrue(mac_map.cache_backup_path.endswith(
-                '.mismatch.bak'))
-            self.assertTrue(os.path.exists(join(mac_map.cache_backup_path,
-                                                '1')))
-            self.assertEqual(os.listdir(cache), [])
+        section = dict(self.mac_section, version=99)
+        mac_map = SoSMacMap(config=section)
+        self.assertTrue(mac_map.section_discarded)
+        self.assertIn('99', mac_map.section_error)
+        self.assertEqual(mac_map.dataset, {})
+        self.assertFalse(mac_map.value_known('53:4f:53:00:00:aa'))
 
     def test_map_section_malformed_discards(self):
-        with tempfile.TemporaryDirectory() as workdir:
-            for bad in ({'version': 1}, ['de:ad:be:ef:ca:fe'], 'x',
-                        {'version': 1, 'entries': 'de:ad:be:ef:ca:fe'}):
-                mac_map = SoSMacMap(workdir, config=bad)
-                self.assertTrue(mac_map.section_discarded, bad)
-                self.assertEqual(mac_map.section_error, 'malformed section')
-                self.assertEqual(mac_map.dataset, {})
+        for bad in ({'version': 1}, ['de:ad:be:ef:ca:fe'], 'x',
+                    {'version': 1, 'entries': 'de:ad:be:ef:ca:fe'}):
+            mac_map = SoSMacMap(config=bad)
+            self.assertTrue(mac_map.section_discarded, bad)
+            self.assertEqual(mac_map.section_error, 'malformed section')
+            self.assertEqual(mac_map.dataset, {})
+
+    def test_map_section_with_unreadable_entry_discards(self):
+        good_v6 = {'obfuscated': '534f:7302::/64',
+                   'hosts': {'fd73:2::5': '534f:7302::5'}}
+        cases = (
+            (SoSMacMap, {'de:ad:be:ef:ca:fe': None}),
+            (SoSHostnameMap, {'gibson.example.com': None}),
+            (SoSKeywordMap, {'ellingson': 1995}),
+            (SoSUsernameMap, {'joey': ['obfuscateduser0']}),
+            (SoSIPMap, {'10.73.1.0/24': '100.0.0.0/24',
+                        '10.73.1.9/24': None}),
+            (SoSIPMap, {'10.73.1.9/24': 'garbage'}),
+            (SoSIPMap, {'davinci': '98.0.0.1'}),
+            # a network as the older flat pair, without its hosts, and
+            # with host bits set
+            (SoSIPv6Map, {'fd73:2::/64': good_v6,
+                          'fd73:3::/64': '534f:7303::/64'}),
+            (SoSIPv6Map, {'fd73:2::/64': {'obfuscated': '534f:7302::/64'}}),
+            (SoSIPv6Map, {'fd73:2::1/64': good_v6}),
+        )
+        for map_cls, entries in cases:
+            with self.subTest(map=map_cls.__name__, entries=entries):
+                loaded = map_cls(config={'version': map_cls.version,
+                                         'entries': entries})
+                self.assertTrue(loaded.section_discarded)
+                self.assertIn('unreadable entry', loaded.section_error)
+                # nothing read before the bad entry is kept, and the map
+                # allocates as a new one does
+                fresh = map_cls()
+                self.assertEqual(loaded.dataset, {})
+                self.assertEqual(loaded.values, set())
+                self.assertEqual(loaded.export_section(),
+                                 fresh.export_section())
+                for item in ('10.73.1.0/24', '10.73.1.5', 'fd73:2::9',
+                             'zerocool.example.com', 'de:ad:be:ef:ca:fe',
+                             'cereal'):
+                    self.assertEqual(loaded.add(item), fresh.add(item))
 
     def test_map_section_upgrade_hook_migrates(self):
         class UpgradingKeywordMap(SoSKeywordMap):
@@ -376,20 +410,19 @@ class MapSectionTests(unittest.TestCase):
                                 for k, v in section['entries'].items()},
                 }
 
-        with tempfile.TemporaryDirectory() as workdir:
-            kw_map = UpgradingKeywordMap(workdir, config={
-                'version': 1,
-                'entries': {'cerealkiller': 'obfuscatedword0',
-                            'phantomphreak': 'obfuscatedword1'},
-            })
-            self.assertFalse(kw_map.section_discarded)
-            self.assertEqual(kw_map.dataset['cerealkiller'],
-                             'OBFUSCATEDWORD0')
-            self.assertTrue(kw_map.value_known('OBFUSCATEDWORD1'))
-            self.assertEqual(kw_map.export_section()['version'], 2)
-            stale = UpgradingKeywordMap(workdir, config={'version': 0,
-                                                         'entries': {}})
-            self.assertTrue(stale.section_discarded)
+        kw_map = UpgradingKeywordMap(config={
+            'version': 1,
+            'entries': {'cerealkiller': 'obfuscatedword0',
+                        'phantomphreak': 'obfuscatedword1'},
+        })
+        self.assertFalse(kw_map.section_discarded)
+        self.assertEqual(kw_map.dataset['cerealkiller'],
+                         'OBFUSCATEDWORD0')
+        self.assertTrue(kw_map.value_known('OBFUSCATEDWORD1'))
+        self.assertEqual(kw_map.export_section()['version'], 2)
+        stale = UpgradingKeywordMap(config={'version': 0,
+                                            'entries': {}})
+        self.assertTrue(stale.section_discarded)
 
     def test_parser_loads_only_its_section(self):
         config = {
@@ -398,17 +431,16 @@ class MapSectionTests(unittest.TestCase):
             'hostname_map': {'version': 99,
                              'entries': {'razor.gibson.net': 'host0'}},
         }
-        with tempfile.TemporaryDirectory() as workdir:
-            mac_parser = SoSMacParser(config=config, workdir=workdir)
-            host_parser = SoSHostnameParser(config=config, workdir=workdir)
-            kw_parser = SoSKeywordParser(config=config, workdir=workdir)
-            self.assertFalse(mac_parser.mapping.section_discarded)
-            self.assertEqual(mac_parser.get_map_contents(), self.mac_section)
-            self.assertTrue(host_parser.mapping.section_discarded)
-            self.assertEqual(host_parser.mapping.dataset, {})
-            self.assertFalse(kw_parser.mapping.section_discarded)
-            self.assertEqual(kw_parser.get_map_contents(),
-                             {'version': 1, 'entries': {}})
+        mac_parser = SoSMacParser(config=config)
+        host_parser = SoSHostnameParser(config=config)
+        kw_parser = SoSKeywordParser(config=config)
+        self.assertFalse(mac_parser.mapping.section_discarded)
+        self.assertEqual(mac_parser.get_map_contents(), self.mac_section)
+        self.assertTrue(host_parser.mapping.section_discarded)
+        self.assertEqual(host_parser.mapping.dataset, {})
+        self.assertFalse(kw_parser.mapping.section_discarded)
+        self.assertEqual(kw_parser.get_map_contents(),
+                         {'version': 1, 'entries': {}})
 
     def test_ipv6_section_round_trips(self):
         entries = {
@@ -422,69 +454,62 @@ class MapSectionTests(unittest.TestCase):
                 'hosts': {},
             },
         }
-        with tempfile.TemporaryDirectory() as workdir:
-            ipv6_map = SoSIPv6Map(workdir, config={'version': 1,
-                                                   'entries': entries})
-            self.assertTrue(ipv6_map.value_known('534f:7302::6'))
-            self.assertTrue(ipv6_map.value_known('534f:1:2:3::/64'))
-            self.assertEqual(ipv6_map.export_entries(), entries)
-            self.assertEqual(ipv6_map.get('fd73:2::5'), '534f:7302::5')
-            parser = SoSIPv6Parser(
-                config={'ipv6_map': {'version': 1, 'entries': entries}},
-                workdir=workdir)
-            self.assertEqual(parser.get_map_contents()['entries'], entries)
+        ipv6_map = SoSIPv6Map(config={'version': 1,
+                                      'entries': entries})
+        self.assertTrue(ipv6_map.value_known('534f:7302::6'))
+        self.assertTrue(ipv6_map.value_known('534f:1:2:3::/64'))
+        self.assertEqual(ipv6_map.export_entries(), entries)
+        self.assertEqual(ipv6_map.get('fd73:2::5'), '534f:7302::5')
+        parser = SoSIPv6Parser(
+            config={'ipv6_map': {'version': 1, 'entries': entries}})
+        self.assertEqual(parser.get_map_contents()['entries'], entries)
 
 
 class MapInstanceStateTests(unittest.TestCase):
     """Every map keeps its state per instance, so two maps in one process
     share nothing and the same input gives the same output in each"""
 
-    def _pair(self, cls, workdirs):
-        return cls(workdirs[0]), cls(workdirs[1])
+    @staticmethod
+    def _pair(map_cls):
+        return map_cls(), map_cls()
 
     def test_ip_map_state_is_per_instance(self):
-        with tempfile.TemporaryDirectory() as one, \
-                tempfile.TemporaryDirectory() as two:
-            first, second = self._pair(SoSIPMap, (one, two))
-            net = first.get('10.13.37.0/24')
-            single = first.get('192.0.2.7')
-            self.assertEqual(second._networks, {})
-            # an independent map walks the same sequence from the start
-            self.assertEqual(second.get('172.31.0.0/16').split('/')[0],
-                             net.split('/')[0])
-            self.assertEqual(second.get('198.51.100.9'), single)
+        first, second = self._pair(SoSIPMap)
+        net = first.get('10.13.37.0/24')
+        single = first.get('192.0.2.7')
+        self.assertEqual(second._networks, {})
+        # an independent map walks the same sequence from the start
+        self.assertEqual(second.get('172.31.0.0/16').split('/')[0],
+                         net.split('/')[0])
+        self.assertEqual(second.get('198.51.100.9'), single)
 
     def test_ip_map_bad_item_is_ignored_per_instance(self):
-        with tempfile.TemporaryDirectory() as one, \
-                tempfile.TemporaryDirectory() as two:
-            first, second = self._pair(SoSIPMap, (one, two))
-            skips = list(SoSIPMap.ignore_matches)
-            with self.assertRaises(ValueError):
-                first.sanitize_item('plague.thegibson')
-            self.assertEqual(first.add('plague.thegibson'),
-                             'plague.thegibson')
-            self.assertTrue(first.ignore_item('plague.thegibson'))
-            self.assertEqual(first.get('plague.thegibson'),
-                             'plague.thegibson')
-            self.assertNotIn('plague.thegibson', first.dataset)
-            # the failure is remembered by this map, not by the class
-            self.assertEqual(SoSIPMap.ignore_matches, skips)
-            self.assertFalse(second.ignore_item('plague.thegibson'))
+        first, second = self._pair(SoSIPMap)
+        skips = list(SoSIPMap.ignore_matches)
+        with self.assertRaises(ValueError):
+            first.sanitize_item('plague.thegibson')
+        self.assertEqual(first.add('plague.thegibson'),
+                         'plague.thegibson')
+        self.assertTrue(first.ignore_item('plague.thegibson'))
+        self.assertEqual(first.get('plague.thegibson'),
+                         'plague.thegibson')
+        self.assertNotIn('plague.thegibson', first.dataset)
+        # the failure is remembered by this map, not by the class
+        self.assertEqual(SoSIPMap.ignore_matches, skips)
+        self.assertFalse(second.ignore_item('plague.thegibson'))
 
     def test_ipv6_map_state_is_per_instance(self):
-        with tempfile.TemporaryDirectory() as one, \
-                tempfile.TemporaryDirectory() as two:
-            first, second = self._pair(SoSIPv6Map, (one, two))
-            # both networks are global unicast; 2001:db8::/32 would be
-            # classed as private by ipaddress and take the fd53 prefix
-            net = first.get('2a02:6b8:1337::/64')
-            host = first.get('2a02:6b8:1337::c0de')
-            self.assertEqual(second.networks, {})
-            self.assertEqual(second._net_cursor, {})
-            self.assertEqual(len(second._occupied), 2)
-            self.assertEqual(second.get('2a02:6b8:f00d::/64'), net)
-            self.assertEqual(second.get('2a02:6b8:f00d::c0de'), host)
-            self.assertEqual(len(first.networks), 1)
+        first, second = self._pair(SoSIPv6Map)
+        # both networks are global unicast; 2001:db8::/32 would be
+        # classed as private by ipaddress and take the fd53 prefix
+        net = first.get('2a02:6b8:1337::/64')
+        host = first.get('2a02:6b8:1337::c0de')
+        self.assertEqual(second.networks, {})
+        self.assertEqual(second._net_cursor, {})
+        self.assertEqual(len(second._occupied), 2)
+        self.assertEqual(second.get('2a02:6b8:f00d::/64'), net)
+        self.assertEqual(second.get('2a02:6b8:f00d::c0de'), host)
+        self.assertEqual(len(first.networks), 1)
 
     def test_counter_maps_state_is_per_instance(self):
         cases = (
@@ -494,15 +519,13 @@ class MapInstanceStateTests(unittest.TestCase):
             (SoSHostnameMap, 'plague.ellingson.net', 'host_count'),
         )
         for cls, item, counter in cases:
-            with tempfile.TemporaryDirectory() as one, \
-                    tempfile.TemporaryDirectory() as two:
-                first, second = self._pair(cls, (one, two))
-                value = first.sanitize_item(item)
-                self.assertNotEqual(value, item)
-                self.assertNotEqual(getattr(first, counter), 0, cls.__name__)
-                self.assertEqual(getattr(second, counter), 0, cls.__name__)
-                self.assertEqual(second.sanitize_item(item), value,
-                                 cls.__name__)
+            first, second = self._pair(cls)
+            value = first.sanitize_item(item)
+            self.assertNotEqual(value, item)
+            self.assertNotEqual(getattr(first, counter), 0, cls.__name__)
+            self.assertEqual(getattr(second, counter), 0, cls.__name__)
+            self.assertEqual(second.sanitize_item(item), value,
+                             cls.__name__)
 
 
 class MapLoadConfigTests(unittest.TestCase):
@@ -527,31 +550,29 @@ class MapLoadConfigTests(unittest.TestCase):
         return {'version': 1, 'entries': entries}
 
     def test_hostname_load_config_rebuilds_state(self):
-        with tempfile.TemporaryDirectory() as workdir:
-            host_map = SoSHostnameMap(workdir,
-                                      config=self._hostname_section())
-            self.assertEqual(host_map.host_count, 12)
-            self.assertEqual(host_map.domain_count, 3)
-            self.assertEqual(host_map.hosts['plague'], 'host8')
-            self.assertNotIn('xx', host_map.hosts)
-            self.assertEqual(host_map._domains['gibson.example'],
-                             'obfuscateddomain0')
-            self.assertEqual(host_map._domain_tlds['ellingson'],
-                             {'net', 'org'})
-            # a new name under a loaded domain is found without the cache
-            self.assertTrue(host_map.domain_name_in_loaded_domains(
-                'crashoverride.gibson.example.com'))
-            self.assertTrue(host_map.domain_name_in_loaded_domains(
-                'razor.ellingson.org'))
-            self.assertFalse(host_map.domain_name_in_loaded_domains(
-                'razor.ellingson.io'))
-            self.assertEqual(host_map.get('crashoverride.gibson.example.com'),
-                             'host12.obfuscateddomain0.com')
-            self.assertEqual(host_map.sanitize_item('newdomain.net'),
-                             'obfuscateddomain3.net')
-            # loaded pairs are returned as loaded
-            self.assertEqual(host_map.get('zerocool.gibson.example.com'),
-                             'host0.obfuscateddomain0.com')
+        host_map = SoSHostnameMap(config=self._hostname_section())
+        self.assertEqual(host_map.host_count, 12)
+        self.assertEqual(host_map.domain_count, 3)
+        self.assertEqual(host_map.hosts['plague'], 'host8')
+        self.assertNotIn('xx', host_map.hosts)
+        self.assertEqual(host_map._domains['gibson.example'],
+                         'obfuscateddomain0')
+        self.assertEqual(host_map._domain_tlds['ellingson'],
+                         {'net', 'org'})
+        # a new name under a loaded domain is found without the cache
+        self.assertTrue(host_map.domain_name_in_loaded_domains(
+            'crashoverride.gibson.example.com'))
+        self.assertTrue(host_map.domain_name_in_loaded_domains(
+            'razor.ellingson.org'))
+        self.assertFalse(host_map.domain_name_in_loaded_domains(
+            'razor.ellingson.io'))
+        self.assertEqual(host_map.get('crashoverride.gibson.example.com'),
+                         'host12.obfuscateddomain0.com')
+        self.assertEqual(host_map.sanitize_item('newdomain.net'),
+                         'obfuscateddomain3.net')
+        # loaded pairs are returned as loaded
+        self.assertEqual(host_map.get('zerocool.gibson.example.com'),
+                         'host0.obfuscateddomain0.com')
 
     def test_mac_load_config_continues_counter(self):
         entries = {
@@ -559,13 +580,12 @@ class MapLoadConfigTests(unittest.TestCase):
             '52:54:00:00:00:02': '53:4f:53:ff:fe:00:01:2c',
             '5254:00ff:fe00:0003': '534f:53ff:fe00:0105',
         }
-        with tempfile.TemporaryDirectory() as workdir:
-            mac_map = SoSMacMap(workdir, config={'version': 1,
-                                                 'entries': entries})
-            self.assertEqual(mac_map.ob_hextets_cnt, 0x12c)
-            new = mac_map.get('de:ad:be:ef:ca:fe')
-            self.assertEqual(new, '53:4f:53:00:01:2d')
-            self.assertNotIn(new, entries.values())
+        mac_map = SoSMacMap(config={'version': 1,
+                                    'entries': entries})
+        self.assertEqual(mac_map.ob_hextets_cnt, 0x12c)
+        new = mac_map.get('de:ad:be:ef:ca:fe')
+        self.assertEqual(new, '53:4f:53:00:01:2d')
+        self.assertNotIn(new, entries.values())
 
     def test_username_and_keyword_load_config_continue_counters(self):
         cases = (
@@ -575,12 +595,11 @@ class MapLoadConfigTests(unittest.TestCase):
         for cls, prefix, counter in cases:
             entries = {'zerocool': f'{prefix}0', 'acidburn': f'{prefix}7',
                        'joey': f'{prefix}3'}
-            with tempfile.TemporaryDirectory() as workdir:
-                _map = cls(workdir, config={'version': 1,
-                                            'entries': entries})
-                self.assertEqual(getattr(_map, counter), 8, cls.__name__)
-                self.assertEqual(_map.get('cerealkiller'), f'{prefix}8')
-                self.assertEqual(_map.get('acidburn'), f'{prefix}7')
+            _map = cls(config={'version': 1,
+                               'entries': entries})
+            self.assertEqual(getattr(_map, counter), 8, cls.__name__)
+            self.assertEqual(_map.get('cerealkiller'), f'{prefix}8')
+            self.assertEqual(_map.get('acidburn'), f'{prefix}7')
 
 
 class MapBadItemTests(unittest.TestCase):
@@ -588,42 +607,50 @@ class MapBadItemTests(unittest.TestCase):
     is not retried, and never written as its own obfuscation"""
 
     def test_bad_item_is_not_stored_or_exported(self):
-        with tempfile.TemporaryDirectory() as workdir:
-            ip_map = SoSIPMap(workdir)
-            ipv6_map = SoSIPv6Map(workdir)
-            for _map, item in ((ip_map, '2.16.840.1'),
-                               (ipv6_map, 'dade:murphy::zer0:c00l')):
-                with self.assertLogs('sos', level='DEBUG') as logs:
-                    self.assertEqual(_map.get(item), item)
-                self.assertIn(item, logs.output[0])
-                self.assertIn(item, _map._bad_items)
-                self.assertTrue(_map.ignore_item(item))
-                self.assertNotIn(item, _map.dataset)
-                self.assertNotIn(item, _map.export_section()['entries'])
-                # a second lookup is answered from the bad set, without a
-                # new attempt
-                with mock.patch.object(_map, 'sanitize_item') as sanitize:
-                    self.assertEqual(_map.get(item), item)
-                sanitize.assert_not_called()
+        ip_map = SoSIPMap()
+        ipv6_map = SoSIPv6Map()
+        for _map, item in ((ip_map, '2.16.840.1'),
+                           (ipv6_map, 'dade:murphy::zer0:c00l')):
+            with self.assertLogs('sos', level='DEBUG') as logs:
+                self.assertEqual(_map.get(item), item)
+            self.assertIn(item, logs.output[0])
+            self.assertTrue(_map.ignore_item(item))
+            self.assertNotIn(item, _map.dataset)
+            self.assertNotIn(item, _map.export_section()['entries'])
 
     def test_identity_entry_is_never_written(self):
-        with tempfile.TemporaryDirectory() as workdir:
-            kw_map = SoSKeywordMap(workdir)
-            kw_map.insert_to_dataset('crashoverride', 'crashoverride')
-            kw_map.add('acidburn')
-            with self.assertLogs('sos', level='WARNING') as logs:
-                entries = kw_map.export_section()['entries']
-            self.assertIn('crashoverride', logs.output[0])
-            self.assertNotIn('crashoverride', entries)
-            self.assertEqual(entries, {'acidburn': 'obfuscatedword0'})
+        kw_map = SoSKeywordMap()
+        kw_map.insert_to_dataset('crashoverride', 'crashoverride')
+        kw_map.add('acidburn')
+        with self.assertLogs('sos', level='WARNING') as logs:
+            entries = kw_map.export_section()['entries']
+        self.assertIn('crashoverride', logs.output[0])
+        self.assertNotIn('crashoverride', entries)
+        self.assertEqual(entries, {'acidburn': 'obfuscatedword0'})
 
-    def test_bad_item_from_cache_replay_is_not_stored(self):
-        with tempfile.TemporaryDirectory() as workdir:
-            first = SoSIPMap(workdir)
-            first.add('2.16.840.1')
-            first.add('10.73.1.1')
-            # the cache file was written; a second map replays it
-            second = SoSIPMap(workdir)
-            self.assertIn('10.73.1.1', second.dataset)
-            self.assertNotIn('2.16.840.1', second.dataset)
-            self.assertTrue(second.ignore_item('2.16.840.1'))
+
+class MapAllocationTests(unittest.TestCase):
+    """A map gives a new item its value itself, after telling the cleaner,
+    and takes in what another run committed without losing what it holds"""
+
+    _domain_section = {
+        'version': 1,
+        'entries': {'gibson.example.com': 'obfuscateddomain0.com'},
+    }
+
+    def test_fqdn_brings_its_domain_and_short_name(self):
+        parser = SoSHostnameParser(
+            config={'hostname_map': self._domain_section})
+        line, _ = parser.parse_line('zerocool.gibson.example.com logged in\n')
+        self.assertEqual(line, 'host0.obfuscateddomain0.com logged in\n')
+        _map = parser.mapping
+        self.assertEqual(_map.dataset['zerocool'], 'host0')
+        self.assertEqual(_map.hosts, {'zerocool': 'host0'})
+        # no static-regex match: only the short name's regex changes it
+        self.assertEqual(parser.parse_line('login from zerocool\n')[0],
+                         'login from host0\n')
+        # a name under a new domain brings that domain as well
+        _map.get('acidburn.lab.gibson.example.com')
+        self.assertLessEqual({'acidburn', 'lab.gibson.example.com',
+                              'acidburn.lab.gibson.example.com'},
+                             set(_map.dataset))

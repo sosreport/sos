@@ -1,0 +1,360 @@
+# This file is part of the sos project: https://github.com/sosreport/sos
+#
+# This copyrighted material is made available to anyone wishing to use,
+# modify, copy, or redistribute it subject to the terms and conditions of
+# version 2 of the GNU General Public License.
+#
+# See the LICENSE file in the source distribution for further information.
+
+import os
+import shutil
+import tarfile
+import tempfile
+import unittest
+from os.path import join
+from unittest import mock
+
+from sos.cleaner import SoSCleaner
+from sos.cleaner.exceptions import (CleanerFatalError, EXIT_FAILED,
+                                    EXIT_INCOMPLETE)
+from sos.collector import SoSCollector
+from sos.report import SoSReport
+from sos.cleaner.parsers.ip_parser import SoSIPParser
+from tests.unittests.cleaner_tests.cleaner_utils import _in_place_cleaner
+
+
+class CleanerHookFatalTests(unittest.TestCase):
+    """Report and collect never package what a failed cleaner touched, and
+    exit non-zero"""
+
+    def test_report_exits_non_zero_on_fatal_error(self):
+        report = mock.Mock()
+        report.opts = mock.Mock(list_plugins=False, list_profiles=False,
+                                list_presets=False, add_preset='',
+                                del_preset='', no_env_vars=True,
+                                no_report=True, no_postproc=True)
+        report.final_work.side_effect = CleanerFatalError('gone')
+        report._exit.side_effect = SystemExit
+        report.archive.get_archive_path.return_value = \
+            '/var/tmp/sos.davinci/sosreport-zerocool'
+        with self.assertRaises(SystemExit):
+            SoSReport.execute(report)
+        # what was collected is kept, and named, to be cleaned later
+        report.cleanup.assert_not_called()
+        said = report.ui_log.error.call_args[0][0]
+        self.assertIn('/var/tmp/sos.davinci/sosreport-zerocool', said)
+        self.assertIn('sos clean', said)
+        report._exit.assert_called_once_with(EXIT_FAILED)
+
+    def test_report_does_not_package_after_any_cleaner_error(self):
+        # not only after a fatal one: the report was asked for obfuscated
+        for stage, virus in (('execute', CleanerFatalError('davinci')),
+                             ('start', ValueError('davinci')),
+                             ('execute', KeyError('davinci')),
+                             ('execute', OSError(28, 'No space left'))):
+            report = mock.Mock()
+            report.opts.clean = True
+            with self.subTest(stage=stage, virus=virus), \
+                    mock.patch('sos.report.SoSCleaner') as cleaner:
+                if stage == 'start':
+                    cleaner.side_effect = virus
+                else:
+                    cleaner.return_value.execute.side_effect = virus
+                with self.assertRaises(CleanerFatalError) as err:
+                    SoSReport.final_work(report)
+                if not isinstance(virus, CleanerFatalError):
+                    self.assertIs(err.exception.__cause__, virus)
+                    self.assertIn(type(virus).__name__, str(err.exception))
+                report.archive.finalize.assert_not_called()
+                report.archive.add_final_manifest_data.assert_not_called()
+                report.policy.display_results.assert_not_called()
+
+    def test_collector_does_not_package_after_any_cleaner_error(self):
+        for stage, virus in (('execute', CleanerFatalError('davinci')),
+                             ('start', ValueError('davinci')),
+                             ('execute', KeyError('davinci')),
+                             ('execute', OSError(28, 'No space left'))):
+            collector = mock.Mock()
+            collector.client_list = [
+                mock.Mock(file_list=['sosreport-joey.tar.xz'])]
+            collector.opts.clean = True
+            collector.tmpdir = '/var/tmp/sos-collector-phreak'
+            collector.kept_msg = lambda c=collector: \
+                SoSCollector.kept_msg(c)
+            collector.exit.side_effect = SystemExit
+            with self.subTest(stage=stage, virus=virus), \
+                    mock.patch('sos.collector.SoSCleaner') as cleaner:
+                if stage == 'start':
+                    cleaner.side_effect = virus
+                else:
+                    cleaner.return_value.execute.side_effect = virus
+                with self.assertRaises(SystemExit):
+                    SoSCollector.create_cluster_archive(collector)
+                collector.exit.assert_called_once()
+                said, status = collector.exit.call_args[0]
+                self.assertEqual(status, EXIT_FAILED)
+                if not isinstance(virus, CleanerFatalError):
+                    self.assertIn(type(virus).__name__, said)
+                self.assertIn('No archive was created', said)
+                # the reports collected are kept, and named
+                self.assertTrue(collector.exit.call_args[1]['keep'])
+                self.assertIn('/var/tmp/sos-collector-phreak', said)
+                collector.archive.add_file.assert_not_called()
+                collector.archive.finalize.assert_not_called()
+
+    def test_collector_exit_keeps_what_was_collected_when_asked(self):
+        for keep, error, cleaned in ((True, EXIT_FAILED, False),
+                                     (False, EXIT_FAILED, True),
+                                     (False, 130, False)):
+            collector = mock.Mock(cluster=None)
+            with self.subTest(keep=keep, error=error), \
+                    self.assertRaises(SystemExit) as stop:
+                SoSCollector.exit(collector, 'gone', error, keep=keep)
+            self.assertEqual(stop.exception.code, error)
+            self.assertEqual(collector.cleanup.called, cleaned)
+
+    def test_in_place_cleaner_raises_when_no_report_is_obfuscated(self):
+        # report and collect have nothing to package then, and are told
+        # so with the reason, instead of being handed nothing to unpack
+        with tempfile.TemporaryDirectory() as workdir:
+            target = join(workdir, 'sosreport-zerocool')
+            os.makedirs(join(target, 'sos_logs'))
+            with open(join(target, 'hosts'), 'w', encoding='utf-8') as f:
+                f.write('10.20.30.40 gibson\n')
+            cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                           jobs=1, quiet=True)
+            cleaner.set_target_path(target)
+            with mock.patch.object(SoSCleaner, 'rename_nodes',
+                                   side_effect=RuntimeError('garbage file')):
+                with self.assertRaises(CleanerFatalError) as err:
+                    cleaner.execute()
+            self.assertIn('no report could be obfuscated',
+                          str(err.exception))
+            self.assertIn('RuntimeError: garbage file', str(err.exception))
+
+    def test_exit_statuses_tell_incomplete_from_failed(self):
+        self.assertEqual((EXIT_INCOMPLETE, EXIT_FAILED), (3, 4))
+        cleaner = mock.Mock(missed=0, left_out=[], failed_files=['garbage'])
+        incomplete = SoSCleaner.incomplete.fget
+        # a file removed because it could not be obfuscated is not one
+        self.assertFalse(incomplete(cleaner))
+        cleaner.left_out = ['sosreport-joey.tar.xz']
+        self.assertTrue(incomplete(cleaner))
+        cleaner.left_out, cleaner.missed = [], 2
+        self.assertTrue(incomplete(cleaner))
+
+    def test_clean_exits_failed_when_no_report_is_obfuscated(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            target = join(workdir, 'sosreport-zerocool')
+            os.makedirs(join(target, 'sos_logs'))
+            cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                           jobs=1, quiet=True)
+            # as sos clean runs it
+            cleaner.in_place = False
+            cleaner.from_cmdline = False
+            cleaner.opts.target = target
+            with mock.patch.object(SoSCleaner, 'rename_nodes',
+                                   side_effect=RuntimeError('garbage')), \
+                    mock.patch.object(SoSCleaner, 'cleanup'), \
+                    self.assertRaises(SystemExit) as err:
+                cleaner.execute()
+            self.assertEqual(err.exception.code, EXIT_FAILED)
+
+    def test_clean_exits_non_zero_after_writing_an_archive_with_misses(self):
+        # pass one of the second run does not find the address
+        for virus, status in ((False, None), (True, EXIT_INCOMPLETE)):
+            with self.subTest(virus=virus), \
+                    tempfile.TemporaryDirectory() as workdir:
+                root = join(workdir, 'sosreport-zerocool')
+                os.makedirs(join(root, 'sos_logs'))
+                with open(join(root, 'ifcfg-eth0'), 'w',
+                          encoding='utf-8') as f:
+                    f.write('IPADDR=10.20.30.40\n')
+                tarball = join(workdir, 'sosreport-zerocool.tar')
+                with tarfile.open(tarball, 'w') as tar:
+                    tar.add(root, arcname='sosreport-zerocool')
+                shutil.rmtree(root)
+                cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                               jobs=1, quiet=True)
+                # as sos clean runs it
+                cleaner.in_place = False
+                cleaner.from_cmdline = False
+                cleaner.opts.target = tarball
+                scan = SoSIPParser.scan_line
+                with mock.patch.object(SoSIPParser, 'scan_line',
+                                       (lambda *args: []) if virus
+                                       else scan), \
+                        mock.patch.object(SoSCleaner, 'cleanup'), \
+                        mock.patch.object(SoSCleaner, 'write_cleaner_log'), \
+                        self.assertLogs('sos_ui', level='INFO') as logs:
+                    if status:
+                        with self.assertRaises(SystemExit) as err:
+                            cleaner.execute()
+                        self.assertEqual(err.exception.code, status)
+                    else:
+                        self.assertIsNone(cleaner.execute())
+                # the archive is written either way
+                self.assertEqual(len([name for name in os.listdir(workdir)
+                                      if '-obfuscated.tar' in name]), 2)
+                output = '\n'.join(logs.output)
+                for said in ("WARNING: sosreport-zerocool: 1 items found "
+                             "only by the second pass",
+                             "1 items were found only by the second pass"):
+                    self.assertEqual(said in output, virus, output)
+
+    def test_clean_says_why_it_failed_under_quiet(self):
+        for quiet in (False, True):
+            with self.subTest(quiet=quiet), \
+                    tempfile.TemporaryDirectory() as workdir:
+                cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                               quiet=quiet)
+                # as sos clean runs it
+                cleaner.in_place = False
+                cleaner.opts.target = 'sosreport-gibson.tar'
+                cleaner.soslog = mock.Mock()
+                with mock.patch.object(SoSCleaner, '_execute',
+                                       side_effect=CleanerFatalError(
+                                           'hack the planet')), \
+                        mock.patch.object(SoSCleaner, 'cleanup'), \
+                        self.assertLogs('sos_ui', level='ERROR') as logs:
+                    with self.assertRaises(SystemExit) as err:
+                        cleaner.execute()
+                self.assertEqual(err.exception.code, EXIT_FAILED)
+                self.assertIn('hack the planet', logs.output[0])
+                # --quiet takes the console off the UI log; errors of the
+                # sos log still reach stderr
+                self.assertEqual(cleaner.soslog.error.called, quiet)
+                if quiet:
+                    self.assertIn('hack the planet',
+                                  cleaner.soslog.error.call_args[0][0])
+
+    def test_report_exits_non_zero_after_packaging_with_misses(self):
+        for missed in (0, 3):
+            report = mock.Mock(tmpdir='/gibson/tmp', sys_tmp='/gibson')
+            report.opts = mock.Mock(
+                clean=True, build=True, pack_dir=[], quiet=False,
+                estimate_only=False, encrypt_pass=None, encrypt_key=None,
+                upload=False, upload_url=None, upload_s3_endpoint=None)
+            report.archive.get_archive_path.return_value = '/gibson/tmp/x'
+            report.archive._name = 'x'
+            report._exit.side_effect = SystemExit
+            with mock.patch('sos.report.SoSCleaner') as cleaner, \
+                    mock.patch('sos.report.os.rename'), \
+                    mock.patch('sos.report.logging'):
+                cleaner.return_value.execute.return_value = ('map', [])
+                cleaner.return_value.incomplete = bool(missed)
+                cleaner.return_value.obfuscate_string.side_effect = str
+                with self.subTest(missed=missed):
+                    if missed:
+                        with self.assertRaises(SystemExit):
+                            SoSReport.final_work(report)
+                        self.assertEqual(report._exit.call_args[0][0],
+                                         EXIT_INCOMPLETE)
+                    else:
+                        self.assertTrue(SoSReport.final_work(report))
+                        report._exit.assert_not_called()
+                    # the report was put in place and shown first
+                    report.policy.display_results.assert_called_once()
+
+    @staticmethod
+    def _collector(missed, nodes):
+        """A collector after collect(), with the real incomplete, and
+        what it would say of it."""
+        collector = mock.Mock(
+            clean_incomplete=bool(missed), client_list=nodes,
+            clean_incomplete_msg=f"{missed} items were found only by the "
+                                 f"second pass")
+        collector.incomplete_nodes.side_effect = \
+            lambda: SoSCollector.incomplete_nodes(collector)
+        # pylint: disable-next=assignment-from-no-return
+        collector.incomplete = SoSCollector.incomplete.fget(collector)
+        collector.incomplete_msg.side_effect = \
+            lambda: SoSCollector.incomplete_msg(collector)
+        return collector
+
+    def test_collector_exits_non_zero_after_packaging_with_misses(self):
+        node = mock.Mock(incomplete=False, retrieved=True, address='joey')
+        # a node whose own sos report exited 3, collected or not
+        partial = mock.Mock(incomplete=True, retrieved=True,
+                            address='plague')
+        lost = mock.Mock(incomplete=True, retrieved=False, address='nikon')
+        for missed, nodes, status in ((0, [node, lost], None),
+                                      (3, [node], EXIT_INCOMPLETE),
+                                      (0, [node, partial], EXIT_INCOMPLETE)):
+            collector = self._collector(missed, nodes)
+            collector.opts = mock.Mock(list_options=False, batch=False)
+            collector.exit.side_effect = SystemExit
+            with self.subTest(missed=missed, nodes=len(nodes)):
+                with self.assertRaises(SystemExit):
+                    SoSCollector.execute(collector)
+                collector.collect.assert_called_once()
+                self.assertEqual(collector.exit.call_args[1].get('error'),
+                                 status)
+                if not status:
+                    continue
+                # it says why, as report and sos clean do
+                said = collector.exit.call_args[0][0]
+                self.assertEqual('second pass' in said, bool(missed))
+                self.assertEqual('plague' in said, partial in nodes)
+                self.assertNotIn('joey', said)
+                self.assertNotIn('nikon', said)
+
+    def test_collector_does_not_upload_an_incomplete_archive(self):
+        node = mock.Mock(incomplete=False, retrieved=True, address='joey')
+        partial = mock.Mock(incomplete=True, retrieved=True,
+                            address='plague')
+        for missed, nodes, withheld in ((0, [node], False),
+                                        (3, [node], True),
+                                        (0, [node, partial], True)):
+            collector = self._collector(missed, nodes)
+            collector.arc_name = '/gibson/sos-collector-gibson.tar.xz'
+            with self.subTest(missed=missed, nodes=len(nodes)), \
+                    mock.patch('sos.collector.SoSUpload') as upload:
+                SoSCollector.upload_archive(collector)
+                self.assertEqual(upload.called, not withheld)
+                if not withheld:
+                    upload.return_value.execute.assert_called_once()
+                    continue
+                said = collector.ui_log.warning.call_args[0][0]
+                self.assertIn('not uploaded', said)
+                self.assertIn("'sos upload "
+                              "/gibson/sos-collector-gibson.tar.xz'", said)
+
+    def test_report_does_not_upload_an_incomplete_archive(self):
+        for missed in (0, 3):
+            report = mock.Mock(tmpdir='/gibson/tmp', sys_tmp='/gibson')
+            report.opts = mock.Mock(
+                clean=True, build=False, pack_dir=[], quiet=True,
+                estimate_only=False, encrypt_pass=None, encrypt_key=None,
+                upload=True, upload_url=None, upload_s3_endpoint=None,
+                debug=False)
+            report.archive._name = 'sosreport-x'
+            report.archive.finalize.return_value = \
+                '/gibson/tmp/sosreport-x.tar.xz'
+            report.policy.get_preferred_hash_name.return_value = 'sha256'
+            report._exit.side_effect = SystemExit
+            with mock.patch('sos.report.SoSCleaner') as cleaner, \
+                    mock.patch('sos.report.SoSUpload') as upload, \
+                    mock.patch('sos.report.os.rename'), \
+                    mock.patch('sos.report.os.stat',
+                               return_value=os.stat(__file__)), \
+                    mock.patch('sos.report.os.umask'), \
+                    mock.patch('sos.report.logging'):
+                cleaner.return_value.execute.return_value = ('map', [])
+                cleaner.return_value.incomplete = bool(missed)
+                cleaner.return_value.obfuscate_string.side_effect = str
+                with self.subTest(missed=missed):
+                    if not missed:
+                        self.assertTrue(SoSReport.final_work(report))
+                        upload.return_value.execute.assert_called_once()
+                        continue
+                    with self.assertRaises(SystemExit):
+                        SoSReport.final_work(report)
+                    upload.assert_not_called()
+                    self.assertEqual(report._exit.call_args[0][0],
+                                     EXIT_INCOMPLETE)
+                    said = report.ui_log.warning.call_args[0][0]
+                    self.assertIn('not uploaded', said)
+                    self.assertIn("'sos upload "
+                                  "/gibson/sosreport-x-obfuscated.tar.xz'",
+                                  said)

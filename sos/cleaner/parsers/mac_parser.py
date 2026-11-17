@@ -60,14 +60,8 @@ class SoSMacParser(SoSCleanerParser):
         'sos_commands/.*/modinfo.*'
     ]
     map_file_key = 'mac_map'
+    map_class = SoSMacMap
     compile_regexes = False
-
-    def __init__(self, config, workdir, skip_cleaning_files=[],
-                 strict_tokenisation=False, no_update=False):
-        self.mapping = SoSMacMap(
-            workdir, self.regex_pattern, strict_tokenisation,
-            no_update=no_update, config=config.get(self.map_file_key))
-        super().__init__(skip_cleaning_files, strict_tokenisation)
 
     def reduce_mac_match(self, match):
         """Strips away leading and trailing non-alphanum characters from any
@@ -79,6 +73,19 @@ class SoSMacParser(SoSCleanerParser):
             match = match[0:-1]
         # just to be safe, call strip() to remove any padding
         return match.strip()
+
+    def scan_line(self, line):
+        if not self._quick_check.search(line):
+            return []
+        found = []
+        for match in self.regex_pattern.finditer(line):
+            stripped_match = self.reduce_mac_match(match.group(1))
+            if stripped_match.startswith(self.obfuscated_patterns):
+                continue
+            item = self.mapping.candidate(stripped_match)
+            if item is not None:
+                found.append((item, match.start(1)))
+        return found
 
     def _parse_line(self, line):
         count = 0

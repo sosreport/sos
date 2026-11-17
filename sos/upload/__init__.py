@@ -19,6 +19,17 @@ from sos import _sos as _
 from sos import __version__
 
 
+def incomplete_upload_msg(archive):
+    """Why report or collect did not upload ``archive``: its obfuscation
+    is incomplete, as the message they exit with says. How to upload it
+    by hand, once reviewed, if it may be shared as it is.
+    """
+    return (f"The archive was not uploaded, as its obfuscation is "
+            f"incomplete (see below). Review {archive}, and if it may be "
+            f"shared as it is, upload it with 'sos upload {archive}' and "
+            f"the --upload options of this run.")
+
+
 class SoSUpload(SoSComponent):
     """
     This class is designed to upload files to a distribution

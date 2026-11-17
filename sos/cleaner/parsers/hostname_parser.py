@@ -17,19 +17,12 @@ class SoSHostnameParser(SoSCleanerParser):
 
     name = 'Hostname Parser'
     map_file_key = 'hostname_map'
+    map_class = SoSHostnameMap
     regex_pattern = re.compile(
         r'(((\b|_)[a-zA-Z0-9-\.]{1,200}\.[a-zA-Z]{1,63}(\b|_)))'
     )
 
-    def __init__(self, config, workdir, skip_cleaning_files=[],
-                 strict_tokenisation=False, no_update=False):
-        self.mapping = SoSHostnameMap(workdir, self.regex_pattern,
-                                      strict_tokenisation,
-                                      no_update=no_update,
-                                      config=config.get(self.map_file_key))
-        super().__init__(skip_cleaning_files, strict_tokenisation)
-
-    def parse_line(self, line):
+    def parse_line(self, line, tokens=None):
         """This will be called for every line in every file we process, so that
         every parser has a chance to scrub everything.
 
@@ -40,6 +33,13 @@ class SoSHostnameParser(SoSCleanerParser):
         line, _count = self._parse_line(line)
         count += _count
         if self.compile_regexes:
-            line, _rcount = self._parse_line_with_compiled_regexes(line)
+            line, _rcount = self._parse_line_with_compiled_regexes(line,
+                                                                   tokens)
             count += _rcount
         return line, count
+
+    def _parse_name(self, name):
+        return self._replace_matches(name, self.mapping.get_in_name)
+
+    def scan_name(self, name):
+        return self._scan_matches(name, self.mapping.candidate_in_name)

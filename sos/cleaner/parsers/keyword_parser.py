@@ -19,13 +19,7 @@ class SoSKeywordParser(SoSCleanerParser):
 
     name = 'Keyword Parser'
     map_file_key = 'keyword_map'
-
-    def __init__(self, config, workdir, skip_cleaning_files=[],
-                 strict_tokenisation=False, no_update=False):
-        self.mapping = SoSKeywordMap(
-            workdir, strict_tokenisation=strict_tokenisation,
-            no_update=no_update, config=config.get(self.map_file_key))
-        super().__init__(skip_cleaning_files, strict_tokenisation)
+    map_class = SoSKeywordMap
 
     def _parse_line(self, line):
         return line, 0

@@ -50,6 +50,12 @@ class SoSMacMap(SoSMap):
     mac6_quad_template = '534f:53ff:fe%s:%s%s'
     compile_regexes = False
 
+    # the forms sanitize_item() handles, in the order it tries them: 64-bit
+    # MM:MM:MM:FF:FE:SS:SS:SS, 64-bit MMMM:MMFF:FESS:SSSS, then 48-bit
+    _mac6_re = re.compile('(([0-9a-fA-F]{2}:){7}[0-9a-fA-F]{2})')
+    _mac6_quad_re = re.compile('(([0-9a-fA-F]{4}:){3}([0-9a-fA-F]){4})')
+    _mac_re = re.compile('([0-9a-fA-F][:_]?){12}')
+
     def __init__(self, *args, **kwargs):
         self.ob_hextets_cnt = 0
         super().__init__(*args, **kwargs)
@@ -67,6 +73,10 @@ class SoSMacMap(SoSMap):
             except ValueError:
                 continue
 
+    def validate_item(self, item):
+        return any(r.match(item) for r in
+                   (self._mac6_re, self._mac6_quad_re, self._mac_re))
+
     def add(self, item):
         item = item.replace('-', ':').lower().strip('=.,').strip()
         return super().add(item)
@@ -74,6 +84,10 @@ class SoSMacMap(SoSMap):
     def get(self, item):
         item = item.replace('-', ':').lower().strip('=.,').strip()
         return super().get(item)
+
+    def candidate(self, item):
+        item = item.replace('-', ':').lower().strip('=.,').strip()
+        return super().candidate(item)
 
     def sanitize_item(self, item):
         """Obfuscate the device hextets, and append those to our 'vendor'
@@ -91,12 +105,12 @@ class SoSMacMap(SoSMap):
                         for i in hextets)
 
         # match 64-bit IPv6 MAC addresses matching MM:MM:MM:FF:FE:SS:SS:SS
-        if re.match('(([0-9a-fA-F]{2}:){7}[0-9a-fA-F]{2})', item):
+        if self._mac6_re.match(item):
             return self.mac6_template % hextets
         # match 64-bit IPv6 MAC addresses matching MMMM:MMFF:FESS:SSSS
-        if re.match('(([0-9a-fA-F]{4}:){3}([0-9a-fA-F]){4})', item):
+        if self._mac6_quad_re.match(item):
             return self.mac6_quad_template % hextets
         # match 48-bit IPv4 MAC addresses
-        if re.match('([0-9a-fA-F][:_]?){12}', item):
+        if self._mac_re.match(item):
             return self.mac_template % hextets
         return None

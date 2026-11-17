@@ -13,13 +13,34 @@ import logging
 import math
 import re
 
-from datetime import datetime
-import os
-import tempfile
-from pathlib import Path
-
 
 soslog = logging.getLogger('sos')
+
+
+class LineTokens():
+    """The tokens of one line as it was read, split once per splitter and
+    shared by every token-lookup map that cleans the line. Earlier parsers
+    only ever replace keys in the line, so these tokens hold every token
+    the line still has when a later map looks, apart from tokens of the
+    fake values just written, which no map should find.
+
+    :param line:    The line as read
+    :type line:     ``str``
+    """
+
+    def __init__(self, line):
+        self.lower = line.lower()
+        self._sets = {}
+
+    def get(self, splitter):
+        """The line's tokens under ``splitter``."""
+        try:
+            return self._sets[splitter]
+        except KeyError:
+            tokens = set(splitter.split(self.lower))
+            tokens.discard('')
+            self._sets[splitter] = tokens
+            return tokens
 
 
 class OccupiedRanges():
@@ -88,11 +109,13 @@ class SoSMap():
     # version of this map's section in the mapping file
     version = 1
 
-    def __init__(self, workdir, _static_regex=re.compile(r'(?!)'),
-                 strict_tokenisation=False, no_update=False, config=None):
+    def __init__(self, _static_regex=re.compile(r'(?!)'),
+                 strict_tokenisation=False, config=None):
         # Set strict_tokenisation as instance attribute BEFORE any logic that
         # uses it (e.g., token splitter selection below)
         self.strict_tokenisation = strict_tokenisation
+        # the keys inserted by the add() in progress, see _allocate()
+        self._added = None
         self.initializing = True
         self.dataset = {}
         # normalised obfuscated values, see value_key()
@@ -100,11 +123,22 @@ class SoSMap():
         # items the parser matched that sanitize_item() refused, kept so a
         # repeat is ignored without storing an identity entry
         self._bad_items = set()
+        # set by freeze(): add() records what it would allocate in misses,
+        # under miss_context, the path being cleaned, instead
+        self._frozen = False
+        self.misses = {}
+        self.miss_context = ''
         self._regexes_made = set()
+        # the item each compiled regex, keyed in lower case, was made from
+        self._regex_source = {}
         self.compiled_regexes = []
         self.compiled_search = re.compile('(?!)')  # no match
         self._simple_tokens = set()
         self._complex_items = []
+        # complex items by their first token, and those that start with a
+        # delimiter; see _index_complex_item()
+        self._complex_index = {}
+        self._complex_always = []
         self._regex_dict = {}
         self._string_key_regexes = {}
         self._static_regex = _static_regex
@@ -125,43 +159,30 @@ class SoSMap():
                 if self.strict_tokenisation
                 else self._token_split_re
             )
+        # every match of a whole-word item regex starts right after a
+        # non-alphanumeric, where the basic splitter starts a token, so
+        # the token there is the item's first token. Strict boundaries
+        # also allow a match after %XX or an ANSI ending, inside a basic
+        # or strict token, so strict maps keep scanning every line
+        self._index_complex = (self.use_token_lookup
+                               and self.match_full_words_only
+                               and not self.strict_tokenisation)
         self.cname = self.__class__.__name__.lower()
-        # workdir's default value '/tmp' is used just by avocado tests,
-        # otherwise we override it to /etc/sos/cleaner (or map_file dir)
-        self.workdir = workdir
-        self.cache_dir = os.path.join(self.workdir, 'cleaner_cache',
-                                      self.cname)
-
-        self.cache_counter = 0  # number of persistent items in cache_dir
-        # When no_update is True (i.e. cleaner called with --no-update),
-        # new items are written as PID-prefixed ephemeral cache files
-        # (e.g. "12345_1"), leaving plain-numbered persistent files untouched.
-        # This ensures the ephemeral files are never carried over into
-        # default_mapping by a subsequent non-no-update run.
-        self.no_update = no_update
-        self.pid = os.getpid() if no_update else None
-        # Tracks the highest PID-prefixed ephemeral file suffix seen so far
-        # (no_update only). Kept separate from cache_counter, which always
-        # tracks only plain-numbered (persistent) files in both modes.
-        self.pid_counter = 0
 
         # set when the mapping file section for this map could not be used
         self.section_discarded = False
         self.section_error = None
-        self.cache_backup_path = None
         if config is not None:
             self.load_section(config)
-        # the cache replays after the file, so it only adds what the file
-        # does not already hold
-        self.load_entries()
         self.initializing = False
         self.generate_compiled_regexes()
 
     def load_section(self, section):
         """Load this map's section of the mapping file. A section whose
         ``version`` differs from this map's is offered to ``upgrade()``; if
-        that returns None the section is discarded, as is a malformed one,
-        and ``section_discarded`` and ``section_error`` tell the cleaner to
+        that returns None the section is discarded, as is a malformed one
+        or one with an entry ``load_config()`` cannot read, and
+        ``section_discarded`` and ``section_error`` tell the cleaner to
         back the file up and say so.
 
         :param section:     ``{'version': N, 'entries': {...}}`` plus any
@@ -180,17 +201,20 @@ class SoSMap():
                     f"match map version {self.version}")
                 return
             section = upgraded
-        self.load_config(section['entries'], section)
+        try:
+            self.load_config(section['entries'], section)
+        except Exception as err:  # pylint: disable=broad-except
+            # an entry this map cannot read, as in a file edited by hand.
+            # Start again empty: what was loaded before it may be half of
+            # something, such as a network without its hosts
+            type(self).__init__(self, self._static_regex,
+                                strict_tokenisation=self.strict_tokenisation)
+            self._discard_section(
+                f"unreadable entry: {type(err).__name__}: {err}")
 
     def _discard_section(self, reason):
         self.section_discarded = True
         self.section_error = reason
-        # the cache beside the file holds the discarded values and would
-        # replay them, so it goes aside with the file's backup
-        if os.path.isdir(self.cache_dir):
-            stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
-            self.cache_backup_path = f"{self.cache_dir}.{stamp}.mismatch.bak"
-            os.rename(self.cache_dir, self.cache_backup_path)
 
     def upgrade(self, section):  # pylint: disable=unused-argument
         """Return ``section`` rewritten to this map's ``version``, or None to
@@ -231,47 +255,6 @@ class SoSMap():
         """This map's section of the mapping file."""
         return {'version': self.version, 'entries': self.export_entries()}
 
-    def load_entries(self):
-        """ Load cached entries from the disk. This method must be called when
-        we initialize a Map instance and whenever we want to retrieve
-        self.dataset (e.g. to store default_mapping file). The later is
-        essential since a concurrent Map can add more objects to the cache,
-        so we need to update self.dataset up to date.
-
-        Keep in mind that size of self.dataset is usually bigger than number
-        of files in the corresponding cleaner's directory: directory contains
-        just whole items (e.g. IP addresses) while dataset contains more
-        derived objects (e.g. subnets).
-        """
-
-        Path(self.cache_dir).mkdir(parents=True, exist_ok=True)
-        if self.no_update:
-            # Pre-load items from plain-numbered persistent cache files so
-            # that this run benefits from prior non-no-update mappings.
-            # cache_counter is kept at 0 here: it tracks only our own
-            # PID-prefixed ephemeral files, which don't exist yet.
-            self._load_persistent_entries()
-        self.load_new_entries_from_dir()
-
-    def _load_persistent_entries(self):
-        """Load all plain-numbered cache files written by previous
-        non-no-update runs into the dataset. These files are not written
-        during the current --no-update run and are left untouched.
-        """
-        with os.scandir(self.cache_dir) as it:
-            plain_files = sorted(
-                [e.name for e in it if e.name.isdigit()],
-                key=int
-            )
-        for fname in plain_files:
-            with open(os.path.join(self.cache_dir, fname),
-                      'r', encoding='utf-8') as f:
-                item = f.read()
-            if not self.dataset.get(item, False):
-                self.add_sanitised_item_to_dataset(item)
-        if plain_files:
-            self.cache_counter = int(plain_files[-1])
-
     def ignore_item(self, item):
         """Some items need to be completely ignored, for example link-local or
         loopback addresses should not be obfuscated
@@ -289,6 +272,47 @@ class SoSMap():
     def insert_to_dataset(self, item, value):
         self.dataset[item] = value
         self.values.add(self.value_key(value))
+        if self._added is not None:
+            self._added.append(item)
+
+    def freeze(self):
+        """Stop allocating, for the second pass and the renames after it,
+        which only substitute what the allocation round gave out. ``add()``
+        then records an item it would allocate as a miss, with
+        ``miss_context``, and returns the item unchanged.
+        """
+        self._frozen = True
+
+    def thaw(self):
+        """Allocate again.
+
+        :returns:   The misses recorded while frozen, ``{item: context}``
+        :rtype:     ``dict``
+        """
+        self._frozen = False
+        misses, self.misses = self.misses, {}
+        return misses
+
+    def _miss(self, item):
+        """``add()`` on a frozen map: an item pass one did not find. One
+        the map could not obfuscate anyway is ignored as a live run ignores
+        it, not counted.
+        """
+        if item in self.dataset:
+            return self.dataset[item]
+        if self.validate_item(item):
+            self.misses.setdefault(item, self.miss_context)
+        else:
+            self._bad_items.add(item)
+        return item
+
+    def validate_item(self, item):  # pylint: disable=unused-argument
+        """Whether ``item`` parses as this map's kind of item, by the same
+        test ``sanitize_item`` applies, so that no allocation round is
+        opened for an item it would refuse. Maps that parse their items
+        override this.
+        """
+        return True
 
     def value_key(self, value):
         """Normalised form of an obfuscated value for membership checks. Maps
@@ -325,54 +349,6 @@ class SoSMap():
             self._bad_items.add(item)
             soslog.debug(f"[cleaner] {self.cname} could not obfuscate "
                          f"'{item}': {err}")
-            return
-        if self.compile_regexes:
-            self.add_regex_item(item)
-
-    def load_new_entries_from_dir(self):
-        # Load all new items from the cache_dir. "New" = any numbered file not
-        # lower than self.cache_counter.
-        # The ">=" is essential for calls from self.add(item) / FileExistsError
-        # Update self.cache_counter at the end. Exception: in no_update mode,
-        # plain_numbers uses ">" because cache_counter is set post-read and
-        # no_update never writes plain-numbered files, so no pre-increment /
-        # FileExistsError occurs.
-        #
-        # In no_update mode, items are stored as PID-prefixed files
-        # (e.g. "12345_3") so that a subsequent non-no-update run ignores
-        # them entirely and they never reach default_mapping.
-        pid_prefix = f"{self.pid}_" if self.no_update else ""
-        pid_numbers = []
-        plain_numbers = []
-        with os.scandir(self.cache_dir) as it:
-            for f in it:
-                if pid_prefix and f.name.startswith(pid_prefix):
-                    suffix = f.name[len(pid_prefix):]
-                    if suffix.isdigit() and int(suffix) >= self.pid_counter:
-                        pid_numbers.append(suffix)
-                elif f.name.isdigit():
-                    n = int(f.name)
-                    if (n > self.cache_counter if self.no_update
-                            else n >= self.cache_counter):
-                        plain_numbers.append(f.name)
-        pid_numbers.sort(key=int)
-        for file_num in pid_numbers:
-            fname = os.path.join(self.cache_dir, f"{self.pid}_{file_num}")
-            with open(fname, 'r', encoding='utf-8') as f:
-                item = f.read()
-            if not self.dataset.get(item, False):
-                self.add_sanitised_item_to_dataset(item)
-        if pid_numbers:
-            self.pid_counter = int(pid_numbers[-1])
-        plain_numbers.sort(key=int)
-        for file_num in plain_numbers:
-            with open(os.path.join(self.cache_dir, file_num),
-                      'r', encoding='utf-8') as f:
-                item = f.read()
-            if not self.dataset.get(item, False):
-                self.add_sanitised_item_to_dataset(item)
-        if plain_numbers:
-            self.cache_counter = int(plain_numbers[-1])
 
     def add(self, item):
         """Add a particular item to the map, generating an obfuscated pair
@@ -384,30 +360,30 @@ class SoSMap():
         """
         if self.ignore_item(item):
             return item
-
-        tmpfile = None
-        # an item sanitize_item() refuses lands in _bad_items instead of the
-        # dataset, which ends the loop as well
-        while item not in self.dataset and item not in self._bad_items:
-            if not tmpfile:
-                # pylint: disable=consider-using-with
-                tmpfile = tempfile.NamedTemporaryFile(dir=self.cache_dir)
-                with open(tmpfile.name, 'w', encoding='utf-8') as f:
-                    f.write(item)
-            try:
-                if self.no_update:
-                    self.pid_counter += 1
-                    link_name = f"{self.pid}_{self.pid_counter}"
-                else:
-                    self.cache_counter += 1
-                    link_name = f"{self.cache_counter}"
-                os.link(tmpfile.name,
-                        os.path.join(self.cache_dir, link_name))
-                self.add_sanitised_item_to_dataset(item)
-            except FileExistsError:
-                self.load_new_entries_from_dir()
-
+        if self._frozen:
+            return self._miss(item)
+        if item not in self.dataset:
+            if not self.validate_item(item):
+                self._bad_items.add(item)
+                soslog.debug(f"[cleaner] {self.cname} could not obfuscate "
+                             f"'{item}': not a valid item")
+                return item
+            self._allocate(item)
         return self.dataset.get(item, item)
+
+    def _allocate(self, item):
+        """Give ``item`` a value, and make a regex of every key that
+        takes: of a host name, also its short name and its domain. An item
+        ``sanitize_item()`` refuses lands in ``_bad_items`` instead.
+        """
+        self._added = []
+        try:
+            self.add_sanitised_item_to_dataset(item)
+        finally:
+            added, self._added = self._added, None
+        if self.compile_regexes:
+            for key in dict.fromkeys(added):
+                self.add_regex_item(key)
 
     def add_regex_item(self, item):
         """Add an item to the regexes dict and then re-sort the list that the
@@ -423,6 +399,7 @@ class SoSMap():
         if (item not in self._regexes_made and
                 not self._static_regex.fullmatch(item)):
             # we do re.I everywhere, so unify the item
+            self._regex_source.setdefault(item.lower(), item)
             item = item.lower()
             # save the item in a set to avoid clobbering existing regexes,
             # as searching this set is significantly faster than searching
@@ -446,6 +423,7 @@ class SoSMap():
                     self._simple_tokens.add(item)
                 else:
                     self._complex_items.append(item)
+                    self._index_complex_item(item)
             else:
                 self.compiled_regexes.append((item, _reg))
                 self.compiled_regexes.sort(
@@ -465,6 +443,10 @@ class SoSMap():
             self._complex_items = [
                 item for item in self._regexes_made if not item.isalnum()
             ]
+            self._complex_index = {}
+            self._complex_always = []
+            for item in self._complex_items:
+                self._index_complex_item(item)
         else:
             if not only_search:
                 self.compiled_regexes = [
@@ -476,7 +458,17 @@ class SoSMap():
                 flags=re.I
             )
 
-    def get_matched_items(self, line):
+    def _index_complex_item(self, item):
+        """File a complex item under its first token, so a line is only
+        searched for it when the line holds that token.
+        """
+        first = self._token_splitter.split(item, maxsplit=1)[0]
+        if first:
+            self._complex_index.setdefault(first, []).append(item)
+        else:
+            self._complex_always.append(item)
+
+    def get_matched_items(self, line, tokens=None):
         """Return (item, regex) pairs for items that match in the line.
 
         For token-lookup maps, returns only the specific items found via
@@ -485,16 +477,29 @@ class SoSMap():
 
         For regex-based maps, falls back to returning all compiled_regexes
         when compiled_search matches (original behavior).
+
+        :param tokens:  The tokens of the line as read, shared with the
+                        other maps; split from ``line`` when not given
+        :type tokens:   ``LineTokens``
         """
         if self.use_token_lookup:
             line_lower = line.lower()
-            tokens = set(self._token_splitter.split(line_lower))
-            tokens.discard('')
+            if tokens is None:
+                tokens = LineTokens(line)
+            found = tokens.get(self._token_splitter)
 
             result = []
-            for item in tokens & self._simple_tokens:
+            for item in found & self._simple_tokens:
                 result.append((item, self._regex_dict[item]))
-            for item in self._complex_items:
+            if self._index_complex:
+                complex_items = [
+                    item for token in found.intersection(self._complex_index)
+                    for item in self._complex_index[token]
+                ]
+                complex_items.extend(self._complex_always)
+            else:
+                complex_items = self._complex_items
+            for item in complex_items:
                 if item in line_lower:
                     result.append((item, self._regex_dict[item]))
 
@@ -504,6 +509,24 @@ class SoSMap():
         if self.compiled_search.search(line):
             return self.compiled_regexes
         return []
+
+    def get_known(self, key):
+        """The value of a known item found by its compiled regex, whose
+        ``key`` is the item in lower case: the value of the key itself when
+        it is an item, as in a mapping file that has both, else of the item
+        the regex was made from. Every case of an item then gets the value
+        it is stored with, and none gets a second value of its own.
+
+        :param key:     The key of a compiled regex that matched
+        :type key:      ``str``
+
+        :returns:       The obfuscated value, or the item it was made from
+                        when that has none
+        :rtype:         ``str``
+        """
+        if key not in self.dataset:
+            key = self._regex_source.get(key, key)
+        return self.get(key)
 
     def get_regex_escape(self, item):
         return rf'{re.escape(item)}'
@@ -607,21 +630,21 @@ class SoSMap():
             return self.add(item)
         return self.dataset[item]
 
-    def cleanup_no_update_cache(self):
-        """Remove the PID-prefixed ephemeral cache files written during a
-        --no-update run so they are never visible to a subsequent run and
-        never reach default_mapping. Must only be called when no_update=True
-        and only after all cleaning is done.
+    def candidate(self, item):
+        """The item ``get(item)`` would allocate a value for, in the form
+        it would be stored, or None if ``get(item)`` would not allocate.
+        Maps whose ``get()`` normalizes or answers more than the dataset
+        override this with the same checks, so a pass that only collects
+        candidates finds every item a cleaning pass could allocate.
 
-        Safe to run while other sos clean --no-update processes are active:
-        each such process owns a unique PID prefix and only deletes its own
-        files, so concurrent invocations never interfere with one another.
+        :param item:    A match of the parser's pattern
+        :type item:     ``str``
+
+        :returns:       The item to allocate, or None
+        :rtype:         ``str``
         """
-        pid_prefix = f"{self.pid}_"
-        try:
-            with os.scandir(self.cache_dir) as it:
-                for f in it:
-                    if f.name.startswith(pid_prefix):
-                        os.unlink(f.path)
-        except OSError:
-            pass  # best-effort; stale files are harmless to subsequent runs
+        if self.ignore_item(item) or item in self.dataset:
+            return None
+        if not self.validate_item(item):
+            return None
+        return item

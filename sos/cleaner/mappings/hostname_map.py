@@ -35,9 +35,28 @@ class SoSHostnameMap(SoSMap):
         r'^com\..*'
     ]
 
+    # Service prefixes. As a short name, or as the first label of a name
+    # such as 'ldap.example.com', one of these names a service rather than
+    # a host, so it is kept as written and only the rest of the name is
+    # obfuscated: as the value the rest already has, so that
+    # 'www.myhost.example.com' reads as the web name of 'myhost', or else
+    # with the rest as a domain. Obfuscating the word itself would also
+    # replace it wherever it appears. A host whose own short name is one of
+    # these keeps that short name.
     skip_keys = [
         'www',
-        'api'
+        'api',
+        'ldap',
+        'ldaps',
+    ]
+
+    # Words a file is named by before the host it holds, as in the
+    # 'messages-myhost.example.com' of a remote syslog. In a file or
+    # directory name, one of these at the start of a name, as a whole word
+    # followed by '-', '_' or '.', is kept as written and the rest is
+    # obfuscated as a name of its own. File content is not affected.
+    filename_prefixes = [
+        'messages',
     ]
 
     strip_exts = ('.yaml', '.yml', '.crt', '.key', '.pem', '.log', '.repo',
@@ -105,9 +124,14 @@ class SoSHostnameMap(SoSMap):
     _domain_re = re.compile(r'^obfuscateddomain(\d+)')
     # a domain entry's value: obfuscateddomainN.tld
     _domain_value_re = re.compile(r'^(obfuscateddomain\d+)\.([^.]+)$')
-    # an FQDN entry's value: hostN (or 'unknown') then the domain's value
+    # an FQDN entry's value: hostN, 'unknown' or a short name kept as
+    # written, then the domain's value
     _fqdn_value_re = re.compile(
-        r'^(host\d+|unknown)\.(obfuscateddomain\d+)\.([^.]+)$')
+        rf'^(host\d+|unknown|{"|".join(map(re.escape, skip_keys))})'
+        r'\.(obfuscateddomain\d+)\.([^.]+)$')
+    _filename_prefix_re = re.compile(
+        rf'^(?:{"|".join(map(re.escape, filename_prefixes))})[-_.]'
+        r'(?=[a-z0-9])', re.I)
 
     def load_config(self, entries, section=None):
         """Rebuild the hosts, domains, top-level domains and counters from the
@@ -132,7 +156,7 @@ class SoSHostnameMap(SoSMap):
             return
         match = self._fqdn_value_re.match(value)
         if match:
-            if match.group(1) != 'unknown':
+            if self._host_re.match(match.group(1)):
                 self.hosts[labels[0]] = match.group(1)
             self._learn_domain('.'.join(labels[1:-1]), labels[-1],
                                match.group(2))
@@ -189,66 +213,96 @@ class SoSHostnameMap(SoSMap):
 
         return False
 
+    @staticmethod
+    def _strip_edges(item):
+        """Split the '.' and '_' a pattern match may carry at either end,
+        from word boundary matching, off ``item``.
+
+        :returns:   ``(prefix, item, suffix)``
+        :rtype:     ``tuple``
+        """
+        start = len(item) - len(item.lstrip('._'))
+        end = len(item.rstrip('._'))
+        if end <= start:
+            return item, '', ''
+        return item[:start], item[start:end], item[end:]
+
+    def _split_ext(self, item):
+        """Split the file extension ``get()`` keeps as written, one of
+        ``strip_exts``, off ``item``. A name such as
+        'myhost.example.com.crt' fails the loaded domain check, since
+        'crt' is not a top-level domain, so the name is checked again
+        without it.
+
+        :returns:   ``(name, extension)``, or None when ``item`` is not a
+                    name in a loaded domain with or without the extension
+        :rtype:     ``tuple``
+        """
+        ext = ''
+        if item.endswith(self.strip_exts):
+            ext = item[item.rindex('.'):]
+        name = item[:len(item) - len(ext)]
+        if self.domain_name_in_loaded_domains(item.lower()):
+            return name, ext
+        if ext and '.' in name and \
+                self.domain_name_in_loaded_domains(name.lower()):
+            return name, ext
+        return None
+
+    def candidate(self, item):
+        _, item, _ = self._strip_edges(item)
+        if item in self.dataset:
+            return None
+        split = self._split_ext(item)
+        if split is None or split[0] in self.dataset:
+            return None
+        return split[0]
+
+    def _split_name_prefix(self, item):
+        """Split a word of ``filename_prefixes`` and its separator off the
+        start of ``item``, a match in a file or directory name.
+
+        :returns:   ``(word and separator, rest)``, the first '' when
+                    ``item`` does not start with such a word
+        :rtype:     ``tuple``
+        """
+        match = self._filename_prefix_re.match(item)
+        if match is None:
+            return '', item
+        return item[:match.end()], item[match.end():]
+
+    def get_in_name(self, item):
+        """``get()`` for a match in a file or directory name: a word of
+        ``filename_prefixes`` before the name is kept as written.
+        """
+        prefix, item, suffix = self._strip_edges(item)
+        word, item = self._split_name_prefix(item)
+        return prefix + word + self.get(item) + suffix
+
+    def candidate_in_name(self, item):
+        """``candidate()`` for a match in a file or directory name."""
+        _, item, _ = self._strip_edges(item)
+        return self.candidate(self._split_name_prefix(item)[1])
+
     def get(self, item):
-        # pylint: disable=too-many-branches
-        prefix = ''
-        suffix = ''
-        final = None
         # The regex pattern match may include a leading and/or trailing '_'
         # character due to the need to use word boundary matching, so we need
         # to strip these from the string during processing, but still keep them
         # in the returned string to not mangle the string replacement in the
         # context of the file or filename
-        while item.startswith(('.', '_')):
-            prefix += item[0]
-            item = item[1:]
-        while item.endswith(('.', '_')):
-            suffix += item[-1]
-            item = item[0:-1]
+        prefix, item, suffix = self._strip_edges(item)
         if item in self.dataset:
-            return self.dataset[item]
-        if not self.domain_name_in_loaded_domains(item.lower()):
+            return prefix + self.dataset[item] + suffix
+        split = self._split_ext(item)
+        if split is None:
             # no match => return the original string with optional
             # leading/trailing '.' or '_' characters
             return ''.join([prefix, item, suffix])
-        if item.endswith(self.strip_exts):
-            ext = '.' + item.split('.')[-1]
-            item = item.replace(ext, '')
-            suffix += ext
-        if item not in self.dataset:
-            # try to account for use of '-' in names that include hostnames
-            # and don't create new mappings for each of these
-            for _existing in sorted(self.dataset.keys(), reverse=True,
-                                    key=len):
-                _host_substr = False
-                _test = item.split(_existing)
-                _h = _existing.split('.')
-                # avoid considering a full FQDN match as a new match off of
-                # the hostname of an existing match
-                if _h[0] and _h[0] in self.hosts:
-                    _host_substr = True
-                if len(_test) == 1 or not _test[0]:
-                    # does not match existing obfuscation
-                    continue
-                if not _host_substr and (_test[0].endswith('.') or
-                                         item.endswith(_existing)):
-                    # new hostname in known domain
-                    final = super().get(item)
-                    break
-                if item.split(_test[0]):
-                    # string that includes existing FQDN obfuscation substring
-                    # so, only obfuscate the FQDN part
-                    try:
-                        itm = item.split(_test[0])[1]
-                        final = _test[0] + super().get(itm)
-                        break
-                    except Exception:
-                        # fallback to still obfuscating the entire item
-                        pass
-
-        if not final:
-            final = super().get(item)
-        return prefix + final + suffix
+        item, ext = split
+        # a name that contains a known name, such as 'db-myhost.example.com'
+        # or 'www.myhost.example.com', is a name of its own: deriving it from
+        # 'myhost.example.com' would leave the rest of it as written
+        return prefix + super().get(item) + ext + suffix
 
     def sanitize_item(self, item):
         host = item.split('.')
@@ -265,18 +319,25 @@ class SoSHostnameMap(SoSMap):
             # we have an FQDN, e.g. foo.example.com
             hostname = host[0]
             domain = host[1:]
-            # obfuscate the short name
-            if len(hostname) > 2:
-                ob_hostname = self.sanitize_short_name(hostname.lower())
+            rest = '.'.join(domain)
+            known = self.dataset.get(rest) or self.dataset.get(rest.lower())
+            if hostname.lower() in self.skip_keys and known:
+                # 'www.myhost.example.com' with 'myhost.example.com' known
+                # keeps the value of 'myhost.example.com'
+                _fqdn = f'{hostname.lower()}.{known}'
             else:
-                # by best practice it appears the host part of the fqdn was cut
-                # off due to some form of truncating, as such don't obfuscate
-                # short strings that are likely to throw off obfuscation of
-                # unrelated bits and paths
-                ob_hostname = 'unknown'
-            ob_domain = self.sanitize_domain(domain)
-            self.insert_to_dataset(item, ob_domain)
-            _fqdn = '.'.join([ob_hostname, ob_domain])
+                # obfuscate the short name
+                if len(hostname) > 2:
+                    ob_hostname = self.sanitize_short_name(hostname.lower())
+                else:
+                    # by best practice it appears the host part of the fqdn
+                    # was cut off due to some form of truncating, as such
+                    # don't obfuscate short strings that are likely to throw
+                    # off obfuscation of unrelated bits and paths
+                    ob_hostname = 'unknown'
+                ob_domain = self.sanitize_domain(domain)
+                self.insert_to_dataset(item, ob_domain)
+                _fqdn = '.'.join([ob_hostname, ob_domain])
             if all(h.isupper() for h in host):
                 _fqdn = _fqdn.upper()
             return _fqdn
@@ -309,7 +370,10 @@ class SoSHostnameMap(SoSMap):
         ob_domain = self._new_obfuscated_domain(dname)
         self._domain_tlds.setdefault(dname, set()).add(top_domain)
         ob_domain = '.'.join([ob_domain, top_domain])
-        self.insert_to_dataset('.'.join(domain), ob_domain)
+        if '.'.join(domain) not in self.dataset:
+            # 'myhost.example.com' allocated as a host before
+            # 'www.myhost.example.com' keeps its value
+            self.insert_to_dataset('.'.join(domain), ob_domain)
         return ob_domain
 
     def _new_obfuscated_domain(self, dname):

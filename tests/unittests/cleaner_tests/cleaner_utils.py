@@ -8,7 +8,15 @@
 """Shared fixtures and helpers of the cleaner test modules: what more than
 one of them uses.
 """
+import os
+import shutil
+import tempfile
+from os.path import join
+from unittest import mock
+
 from sos.cleaner import SoSCleaner
+from sos.cleaner.archives.generic import DataDirArchive
+from sos.options import SoSOptions
 
 
 class _FakeCleaner:
@@ -25,3 +33,115 @@ class _FakeCleaner:
         pass
 
     log_debug = log_info
+
+
+def _in_place_cleaner(test, workdir, start=True, **opts):
+    """A cleaner as report and collect run it, with its mapping file and
+    tmp dir under ``workdir``, and its parsers by map key.
+    """
+    options = SoSOptions(arg_defaults=SoSCleaner.arg_defaults)
+    options.map_file = join(workdir, 'cleaner', 'mapping')
+    os.makedirs(join(workdir, 'cleaner'))
+    os.makedirs(join(workdir, 'tmp'))
+    for key, value in opts.items():
+        setattr(options, key, value)
+    # the cleaner sets a private umask for the whole process
+    test.addCleanup(os.umask, os.umask(0o077))
+    policy = mock.Mock()
+    policy.get_preferred_hash_name.return_value = 'sha256'
+    cleaner = SoSCleaner(in_place=True, hook_commons={
+        'options': options,
+        'tmpdir': join(workdir, 'tmp'),
+        'sys_tmp': workdir,
+        'policy': policy,
+        'manifest': mock.MagicMock(),
+    })
+    cleaner.arc_name = 'sosreport-zerocool'
+    if start:
+        cleaner.start_allocation()
+    return cleaner, {p.map_file_key: p for p in cleaner.parsers}
+
+
+class _ArchiveFixture():
+    """A directory archive built from a dict of files, scanned by a cleaner
+    set up as report and collect run it."""
+
+    CERT = '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n'
+    # what openssl would make of CERT
+    CERT_TEXT = 'Subject: CN=zero-cool.example.com\n'
+    FILES = {
+        'etc/hosts': '10.0.0.1 crash-override.example.com crash-override\n'
+                     '192.168.1.0/24 lab\n',
+        'sos_commands/networking/ip_addr':
+            'inet 10.0.0.5/24 brd 10.0.0.255\n'
+            '\n'
+            'link/ether 52:54:00:12:34:56 brd ff:ff:ff:ff:ff:ff\n'
+            'inet 10.0.0.1 and crash-override.example.com again\n',
+        'installed-rpms': 'foo-1.2.3.4-1.el9.x86_64\n',
+        'var/log/app.log': 'at org.apache.catalina.Valve(Valve.java:12)\n'
+                           'version 2.4.1-3.el9 from build.example.org\n',
+        'var/log/remote/acid-burn.example.com': 'quiet\n',
+        'etc/pki/tls/certs/site.pem': CERT,
+        'boot/blob.bin': 'x',
+        'sos_commands/host/db-myhost.example.com/hostname': 'db-myhost\n',
+    }
+
+    def _fixture(self, files):
+        workdir = tempfile.mkdtemp()
+        # a mixin of the TestCase classes that use it
+        # pylint: disable-next=no-member
+        self.addCleanup(shutil.rmtree, workdir)
+        root = join(workdir, 'sosreport-fixture')
+        for name, content in files.items():
+            os.makedirs(os.path.dirname(join(root, name)), exist_ok=True)
+            with open(join(root, name), 'w', encoding='utf-8') as f:
+                f.write(content)
+        return workdir, root
+
+    @staticmethod
+    def _snapshot(root):
+        state = {}
+        for dirname, dirs, files in os.walk(root):
+            for name in dirs + files:
+                path = join(dirname, name)
+                if os.path.islink(path):
+                    state[path] = ('link', os.readlink(path))
+                elif os.path.isfile(path):
+                    with open(path, 'rb') as f:
+                        state[path] = ('file', f.read(), os.stat(path).st_mode)
+                else:
+                    state[path] = ('dir', os.stat(path).st_mode)
+        return state
+
+    def _scan(self, workdir, root, jobs=1, known=(), start=False):
+        cleaner = self._cleaner(join(workdir, f"j{jobs}"), jobs=jobs,
+                                known=known, start=start)
+        return cleaner, self._scan_with(cleaner, root)
+
+    def _cleaner(self, workdir, jobs=1, known=(), start=False):
+        """A cleaner whose hostname map has loaded example.com and whose
+        maps hold ``known``, giving out values in rounds if ``start``."""
+        cleaner, parsers = _in_place_cleaner(
+            self, workdir, start=False, jobs=jobs, quiet=True)
+        parsers['hostname_map'].mapping.add('example.com')
+        for key, item in known:
+            parsers[key].mapping.add(item)
+        if start:
+            cleaner.start_allocation()
+        return cleaner
+
+    @staticmethod
+    def _scan_with(cleaner, root):
+        archive = DataDirArchive(root, cleaner.tmpdir, False, 'obfuscate')
+        archive.set_parsers(cleaner.parsers)
+        with mock.patch.object(DataDirArchive, 'certificate_text',
+                               return_value=_ArchiveFixture.CERT_TEXT):
+            return cleaner.scan_report(archive)
+
+
+def _certificate_to_text(_archive, fname):
+    """What converting a certificate writes, without openssl."""
+    with open(f"{fname}.text", 'w', encoding='utf-8') as text:
+        text.write(_ArchiveFixture.CERT_TEXT)
+    os.remove(fname)
+    return f"{fname}.text"
