@@ -149,6 +149,9 @@ class PrepperTests(unittest.TestCase):
             def log_debug(self, msg, caller=None):
                 pass
 
+            def note_first_seen(self, *_args, **_kwargs):
+                pass
+
         class OrderedPrepper(SoSPrepper):
             name = 'ordered'
 
@@ -198,6 +201,9 @@ class PrepperTests(unittest.TestCase):
                 self.parsers = [parser]
 
             def log_debug(self, msg, caller=None):
+                pass
+
+            def note_first_seen(self, *_args, **_kwargs):
                 pass
 
         parser = SoSHostnameParser(config={})

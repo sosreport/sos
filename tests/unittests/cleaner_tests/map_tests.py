@@ -8,6 +8,7 @@
 
 import unittest
 from ipaddress import ip_address, ip_interface, ip_network
+from unittest import mock
 
 from sos.cleaner.mapfile import FORMAT
 from sos.cleaner.parsers.mac_parser import SoSMacParser
@@ -20,6 +21,7 @@ from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.mappings.username_map import SoSUsernameMap
+from tests.unittests.cleaner_tests.cleaner_utils import _fold_in
 
 
 class CleanerMapTests(unittest.TestCase):
@@ -146,6 +148,22 @@ class CleanerMapTests(unittest.TestCase):
     def test_hostname_obfuscate_just_domain(self):
         _test = self.host_map.get('redhat.com')
         self.assertNotEqual(_test, 'redhat.com')
+
+    def test_hostname_concurrently_obfuscate_non_loaded_domain(self):
+        # the domain was added through another map instance in setUp; a
+        # map learns of it the way it learns of what a concurrent run
+        # wrote to the mapping file, by folding that section in
+        _fold_in(self.host_map, self.host_parser.mapping)
+        _test = self.host_map.get('foobar.com')
+        self.assertNotEqual(_test, 'foobar.com')
+
+    def test_hostname_concurrently_obfuscate_non_loaded_fqdn(self):
+        # the domain was added through another map instance in setUp; a
+        # map learns of it the way it learns of what a concurrent run
+        # wrote to the mapping file, by folding that section in
+        _fold_in(self.host_map, self.host_parser.mapping)
+        _test = self.host_map.get('example.foobar.com')
+        self.assertNotEqual(_test, 'example.foobar.com')
 
     def test_hostname_map_state_is_per_instance(self):
         # domains and hosts learned by one map must not leak into another
@@ -397,6 +415,15 @@ class MapSectionTests(unittest.TestCase):
                              'cereal'):
                     self.assertEqual(loaded.add(item), fresh.add(item))
 
+    def test_rebuilt_refuses_a_section_it_cannot_load(self):
+        ip_map = SoSIPMap()
+        ip_map.get('10.73.1.0/24')
+        section = ip_map.export_section()
+        section['entries']['10.73.2.0/24'] = None
+        with self.assertRaises(ValueError) as err:
+            ip_map.rebuilt(section)
+        self.assertIn('unreadable entry', str(err.exception))
+
     def test_map_section_upgrade_hook_migrates(self):
         class UpgradingKeywordMap(SoSKeywordMap):
             version = 2
@@ -638,6 +665,25 @@ class MapAllocationTests(unittest.TestCase):
         'entries': {'gibson.example.com': 'obfuscateddomain0.com'},
     }
 
+    def test_only_a_new_valid_item_is_announced(self):
+        ip_map, mac_map = SoSIPMap(), SoSMacMap()
+        ip_map.before_allocate = mock.Mock()
+        mac_map.before_allocate = mock.Mock()
+        for item in ('127.0.0.1', '999.1.1.1', '2.16.840.1'):
+            self.assertEqual(ip_map.get(item), item)
+            self.assertNotIn(item, ip_map.dataset)
+        self.assertEqual(mac_map.get('ff:ff:ff:ff:ff:ff'),
+                         'ff:ff:ff:ff:ff:ff')
+        self.assertEqual(mac_map.add('zz:zz:zz:zz:zz:zz'),
+                         'zz:zz:zz:zz:zz:zz')
+        ip_map.before_allocate.assert_not_called()
+        mac_map.before_allocate.assert_not_called()
+        fake = ip_map.get('10.66.6.6')
+        # neither the item again nor its obfuscated value is
+        self.assertEqual(ip_map.get('10.66.6.6'), fake)
+        self.assertEqual(ip_map.get(fake), fake)
+        ip_map.before_allocate.assert_called_once_with()
+
     def test_fqdn_brings_its_domain_and_short_name(self):
         parser = SoSHostnameParser(
             config={'hostname_map': self._domain_section})
@@ -654,3 +700,65 @@ class MapAllocationTests(unittest.TestCase):
         self.assertLessEqual({'acidburn', 'lab.gibson.example.com',
                               'acidburn.lab.gibson.example.com'},
                              set(_map.dataset))
+
+    def test_entries_folded_in_during_an_allocation_are_seen_by_it(self):
+        theirs = SoSUsernameMap()
+        self.assertEqual(theirs.get('acidburn'), 'obfuscateduser0')
+        self.assertEqual(theirs.get('cereal'), 'obfuscateduser1')
+        ours = SoSUsernameMap()
+
+        def round_opens():
+            # as the cleaner's round does, once
+            ours.before_allocate = None
+            _fold_in(ours, theirs)
+
+        ours.before_allocate = round_opens
+        # the item is new to this run and to the other: it gets a value
+        # the other run gave to nothing
+        self.assertEqual(ours.get('zerocool'), 'obfuscateduser2')
+        self.assertEqual(ours.dataset['acidburn'], 'obfuscateduser0')
+        ours.before_allocate = round_opens
+        # the other run takes in what this one committed, and gives an
+        # item a value before this run meets it: that value is used
+        _fold_in(theirs, ours)
+        self.assertEqual(theirs.get('nikon'), 'obfuscateduser3')
+        self.assertEqual(ours.get('nikon'), 'obfuscateduser3')
+        self.assertEqual(ours.get('joey'), 'obfuscateduser4')
+        self.assertEqual(len(set(ours.dataset.values())), 5)
+
+    def test_fold_in_keeps_what_the_map_was_told_and_what_it_made(self):
+        parser = SoSHostnameParser(
+            config={'hostname_map': self._domain_section})
+        _map = parser.mapping
+        _map.before_allocate = hook = mock.Mock()
+        _map.miss_context = 'etc/hosts'
+        self.assertEqual(_map.get('zerocool.gibson.example.com'),
+                         'host0.obfuscateddomain0.com')
+        other = SoSHostnameMap(config=self._domain_section)
+        other.get('zerocool.gibson.example.com')
+        self.assertEqual(other.get('mail.gibson.example.com'),
+                         'host1.obfuscateddomain0.com')
+        self.assertEqual(_fold_in(_map, other), 2)
+        self.assertIs(parser.mapping, _map)
+        self.assertIs(_map.before_allocate, hook)
+        self.assertEqual(_map.miss_context, 'etc/hosts')
+        self.assertEqual(
+            parser.parse_line('zerocool and mail logged in\n')[0],
+            'host0 and host1 logged in\n')
+        # the next host gets a value neither run has given
+        self.assertEqual(_map.get('plague.gibson.example.com'),
+                         'host2.obfuscateddomain0.com')
+
+    def test_section_that_cannot_be_loaded_leaves_the_map_as_it_is(self):
+        _map = SoSIPMap()
+        fake = _map.get('10.20.30.40')
+        for bad in ('davinci', None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError) as err:
+                    _map.fold_in({'version': 1, 'entries': {
+                        '10.20.30.40': fake, '10.20.31.0/24': '100.0.1.0/24',
+                        '10.20.30.41': bad}})
+                self.assertIn('unreadable entry', str(err.exception))
+                # nothing of it is taken in
+                self.assertEqual(_map.dataset, {'10.20.30.40': fake})
+        self.assertNotEqual(_map.get('10.20.30.41'), 'davinci')

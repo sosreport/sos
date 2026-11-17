@@ -108,12 +108,25 @@ class SoSMap():
 
     # version of this map's section in the mapping file
     version = 1
+    # what fold_in() keeps of the map it rebuilds: what the cleaner set on
+    # it, what it noted while cleaning, and the regexes made of its items,
+    # which the items it gains are then added to
+    kept_in_fold = (
+        'before_allocate', 'miss_context', 'misses', '_frozen',
+        '_bad_items', '_regexes_made', '_regex_source', 'compiled_regexes',
+        'compiled_search', '_simple_tokens', '_complex_items',
+        '_complex_index', '_complex_always', '_regex_dict',
+        '_string_key_regexes',
+    )
 
     def __init__(self, _static_regex=re.compile(r'(?!)'),
                  strict_tokenisation=False, config=None):
         # Set strict_tokenisation as instance attribute BEFORE any logic that
         # uses it (e.g., token splitter selection below)
         self.strict_tokenisation = strict_tokenisation
+        # called before this map gives a new item a value, so the cleaner
+        # can open an allocation round first
+        self.before_allocate = None
         # the keys inserted by the add() in progress, see _allocate()
         self._added = None
         self.initializing = True
@@ -298,13 +311,61 @@ class SoSMap():
         the map could not obfuscate anyway is ignored as a live run ignores
         it, not counted.
         """
-        if item in self.dataset:
-            return self.dataset[item]
         if self.validate_item(item):
             self.misses.setdefault(item, self.miss_context)
         else:
             self._bad_items.add(item)
         return item
+
+    def rebuilt(self, section):
+        """A new map of this kind loaded from ``section``, for
+        ``fold_in()`` to make this map of when another run's entries are
+        taken in, so the allocators avoid every value in it. Keys this map
+        holds that the section does not spell out keep their values.
+
+        :param section:     This map's section, merged with another run's
+        :type section:      ``dict``
+
+        :returns:   The new map
+        :rtype:     ``SoSMap``
+
+        :raises ValueError: when ``section`` cannot be loaded
+        """
+        fresh = type(self)(self._static_regex,
+                           strict_tokenisation=self.strict_tokenisation,
+                           config=section)
+        if fresh.section_discarded:
+            raise ValueError(fresh.section_error)
+        for item, value in self.dataset.items():
+            if item not in fresh.dataset:
+                fresh.insert_to_dataset(item, value)
+        return fresh
+
+    def fold_in(self, section):
+        """Take in ``section``: this map's own section merged with what
+        another run committed to the mapping file since this run read it.
+        The map becomes the one ``rebuilt()`` loads from it, so that it
+        never gives out a value the other run gave out, and goes on
+        answering as before for everything it held. A section that cannot
+        be loaded leaves the map as it is.
+
+        :param section:     This map's section, merged with another run's
+        :type section:      ``dict``
+
+        :returns:   How many keys the map gained
+        :rtype:     ``int``
+
+        :raises ValueError: when ``section`` cannot be loaded
+        """
+        fresh = self.rebuilt(section)
+        gained = [item for item in fresh.dataset if item not in self.dataset]
+        kept = {name: getattr(self, name) for name in self.kept_in_fold}
+        self.__dict__.update(fresh.__dict__)
+        self.__dict__.update(kept)
+        if self.compile_regexes:
+            for item in gained:
+                self.add_regex_item(item)
+        return len(gained)
 
     def validate_item(self, item):  # pylint: disable=unused-argument
         """Whether ``item`` parses as this map's kind of item, by the same
@@ -352,7 +413,7 @@ class SoSMap():
 
     def add(self, item):
         """Add a particular item to the map, generating an obfuscated pair
-        for it.
+        for it. ``before_allocate``, if set, is called first.
 
         Positional arguments:
 
@@ -360,14 +421,22 @@ class SoSMap():
         """
         if self.ignore_item(item):
             return item
+        if item in self.dataset:
+            return self.dataset[item]
         if self._frozen:
             return self._miss(item)
-        if item not in self.dataset:
-            if not self.validate_item(item):
-                self._bad_items.add(item)
-                soslog.debug(f"[cleaner] {self.cname} could not obfuscate "
-                             f"'{item}': not a valid item")
+        if not self.validate_item(item):
+            self._bad_items.add(item)
+            soslog.debug(f"[cleaner] {self.cname} could not obfuscate "
+                         f"'{item}': not a valid item")
+            return item
+        if self.before_allocate is not None:
+            self.before_allocate()
+            # the round it opened may have taken in another run's
+            # entries: the item, or a value that is this very string
+            if self.ignore_item(item):
                 return item
+        if item not in self.dataset:
             self._allocate(item)
         return self.dataset.get(item, item)
 

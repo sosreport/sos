@@ -15,12 +15,54 @@ from os.path import join
 from unittest import mock
 
 from sos.cleaner import SoSCleaner
+from sos.component import SoSComponent
 from sos.cleaner.exceptions import (CleanerFatalError, EXIT_FAILED,
                                     EXIT_INCOMPLETE)
 from sos.collector import SoSCollector
 from sos.report import SoSReport
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from tests.unittests.cleaner_tests.cleaner_utils import _in_place_cleaner
+
+
+class CleanConfigSectionTests(unittest.TestCase):
+    """The [clean] section of sos.conf, as report and collect read it for
+    --clean"""
+
+    DEFAULTS = {'dry_run': False, 'keywords': [], 'clean': False,
+                'config_file': ''}
+
+    def _load(self, cmdline, conf):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = join(workdir, 'sos.conf')
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(conf)
+            component = mock.Mock(cmdline=cmdline,
+                                  _arg_defaults=dict(self.DEFAULTS))
+            component.parser._actions = []
+            component.args.config_file = path
+            component.args.component = cmdline[0]
+            component.apply_options_from_cmdline.side_effect = lambda o: o
+            with mock.patch('sos.component.os.getuid', return_value=0):
+                return SoSComponent.load_options(component)
+
+    def test_clean_dry_run_is_not_the_dry_run_of_report(self):
+        conf = '[clean]\ndry-run = true\nkeywords = gibson\n'
+        for flag in ('--clean', '--cleaner', '--mask'):
+            with self.subTest(flag=flag):
+                opts = self._load(['report', flag], conf)
+                self.assertEqual(opts.keywords, ['gibson'])
+                self.assertFalse(opts.dry_run)
+        # the section is not read without the flag
+        self.assertEqual(self._load(['report'], conf).keywords, [])
+
+    def test_report_keeps_its_own_dry_run(self):
+        opts = self._load(['report', '--clean'],
+                          '[report]\ndry-run = true\n[clean]\n')
+        self.assertTrue(opts.dry_run)
+
+    def test_clean_reads_its_own_dry_run(self):
+        opts = self._load(['clean'], '[clean]\ndry-run = true\n')
+        self.assertTrue(opts.dry_run)
 
 
 class CleanerHookFatalTests(unittest.TestCase):
