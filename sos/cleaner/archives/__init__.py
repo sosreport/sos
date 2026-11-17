@@ -66,6 +66,26 @@ def _member_path_ok(abs_dest, member):
     return True
 
 
+def _sound_data_filter():
+    """tarfile's data filter, or None where it has none or checks a
+    symbolic link's target from the destination rather than from the
+    link's own directory, as the first releases with the filters do, as
+    3.10.12 on Ubuntu 22.04: it refuses every link that a '..' leads from,
+    as ``etc/os-release -> ../usr/lib/os-release``.
+    """
+    data_filter = getattr(tarfile, 'data_filter', None)
+    if data_filter is None:
+        return None
+    link = tarfile.TarInfo('top/etc/os-release')
+    link.type = tarfile.SYMTYPE
+    link.linkname = '../usr/lib/os-release'
+    try:
+        data_filter(link, os.path.join(os.sep, 'sos-clean-dest'))
+    except tarfile.FilterError:
+        return None
+    return data_filter
+
+
 def _warn_skip_member(member, reason):
     logging.getLogger('sos').warning(
         "[cleaner] skipping tar member %r: %s", member.name, reason)
@@ -83,7 +103,7 @@ def _make_safer_extract_filter(dest_path):
     path followed by a regular file of the same relative name.
     """
     abs_dest = os.path.abspath(dest_path)
-    data_filter = getattr(tarfile, 'data_filter', None)
+    data_filter = _sound_data_filter()
 
     def _filter(member, dest_path):
         if data_filter is not None:
@@ -123,8 +143,9 @@ def extract_archive(archive_path, tmpdir):
                 continue
             # Directories collected from the host may lack u+w or u+x
             # permissions, preventing child members from being created during
-            # extract
-            if not_root and member.isdir():
+            # extract. The data filter already leaves a directory's mode
+            # unset (None), which creates it with default permissions.
+            if not_root and member.isdir() and member.mode is not None:
                 member.mode |= stat.S_IWUSR | stat.S_IXUSR
             # tarfile.makedev() -> os.mknod() needs CAP_MKNOD. Drop device
             # nodes for non-root rather than aborting the whole extract.

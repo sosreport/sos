@@ -255,11 +255,55 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
                     info.type = tarfile.CHRTYPE
                     info.devmajor, info.devminor = extra
                     tf.addfile(info)
+                elif kind == 'dir':
+                    info.type = tarfile.DIRTYPE
+                    info.mode = extra
+                    tf.addfile(info)
                 else:
                     payload = extra
                     info.size = len(payload)
                     tf.addfile(info, io.BytesIO(payload))
         return tar_path
+
+    def test_a_data_filter_that_reads_links_from_the_top_is_not_used(self):
+        import tarfile
+        from sos.cleaner.archives import extract_archive
+
+        real = getattr(tarfile, 'data_filter', None)
+        if real is None:
+            raise unittest.SkipTest('no extraction filters here')
+
+        def from_the_top(member, dest_path):
+            # a link's target read from the destination, as Python 3.10.12
+            # on Ubuntu 22.04 reads it
+            if member.issym() and not os.path.isabs(member.linkname):
+                dest = os.path.realpath(dest_path)
+                target = os.path.realpath(join(dest, member.linkname))
+                if os.path.commonpath([target, dest]) != dest:
+                    raise tarfile.LinkOutsideDestinationError(member,
+                                                              target)
+            return real(member, dest_path)
+
+        tar_path = self._write_tar([
+            ('sosreport-host/usr/lib', 'dir', 0o755),
+            ('sosreport-host/usr/lib/os-release', 'file', b'ID=gibson\n'),
+            ('sosreport-host/etc', 'dir', 0o755),
+            ('sosreport-host/etc/os-release', 'symlink',
+             '../usr/lib/os-release'),
+        ])
+        self.addCleanup(os.remove, tar_path)
+        dest = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, dest)
+        with mock.patch.object(tarfile, 'data_filter', from_the_top):
+            extract_archive(tar_path, dest)
+        links = [join(dirname, name)
+                 for dirname, _, names in os.walk(dest)
+                 for name in names if name == 'os-release'
+                 and dirname.endswith('/etc')]
+        self.assertEqual(len(links), 1, links)
+        self.assertEqual(os.readlink(links[0]), '../usr/lib/os-release')
+        with open(links[0], encoding='utf-8') as release:
+            self.assertEqual(release.read(), 'ID=gibson\n')
 
     def test_absolute_symlink_does_not_write_outside_dest(self):
         from sos.cleaner.archives import extract_archive
@@ -354,3 +398,19 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
         self.assertTrue(found_hosts)
         self.assertIsNone(found_null)
         os.remove(tar_path)
+
+    def test_non_root_extracts_files_under_read_only_directory(self):
+        from sos.cleaner.archives import extract_archive
+
+        tar_path = self._write_tar([
+            ('sosreport-host/etc', 'dir', 0o555),
+            ('sosreport-host/etc/hostname', 'file', b'testhost\n'),
+        ])
+        self.addCleanup(os.remove, tar_path)
+        dest = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, dest)
+        with mock.patch('sos.cleaner.archives.os.getuid', return_value=1000):
+            extract_archive(tar_path, dest)
+        hostname = join(dest, 'cleaner', 'sosreport-host', 'etc', 'hostname')
+        with open(hostname, 'rb') as f:
+            self.assertEqual(f.read(), b'testhost\n')
