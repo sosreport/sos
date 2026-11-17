@@ -293,7 +293,6 @@ class SoSObfuscationArchive():
     type_name = 'undetermined'
     description = 'undetermined'
     is_nested = False
-    prep_files = {}
 
     def __init__(self, archive_path, tmpdir, keep_binary_files,
                  treat_certificates):
@@ -984,10 +983,24 @@ class SoSObfuscationArchive():
         return ''
 
     def extract(self, quiet=False):
+        """Extract the tarball, or take a directory target where it is.
+
+        :raises CleanerFatalError: when the system fails the extraction,
+                                   as a full disk does, which no other
+                                   archive would get past
+        """
         if self.is_tarfile:
             if not quiet:
                 self.report_msg("Extracting...")
-            self.set_extracted(*self.extract_self())
+            try:
+                extracted = self.extract_self()
+            except Exception as err:
+                if system_failure(err):
+                    raise CleanerFatalError(
+                        f"could not extract {self.archive_name}: {err}"
+                    ) from err
+                raise
+            self.set_extracted(*extracted)
         else:
             self.set_extracted(None)
 

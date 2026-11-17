@@ -6,6 +6,7 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import errno
 import io
 import json
 import os
@@ -26,7 +27,8 @@ from sos.cleaner.archives.sos import SoSReportArchive
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _FakeCleaner,
                                                          _certificate_to_text,
-                                                         _in_place_cleaner)
+                                                         _in_place_cleaner,
+                                                         _write_tree)
 
 
 class PackedDirTarballTests(unittest.TestCase):
@@ -864,6 +866,56 @@ class MemberMetadataTests(unittest.TestCase):
         for path in ('etc/hosts', 'etc/gshadow', 'etc', ''):
             self.assertEqual(os.stat(join(moved, path)).st_mtime, self.WHEN,
                              path)
+
+    def test_a_directory_cleaned_again_is_moved_beside_the_first(self):
+        workdir = self._workdir()
+        target = join(workdir, 'sosreport-gibson')
+        _write_tree(target, {
+            'etc/hosts': '10.0.0.1 crash-override.example.com\n',
+            'sos_logs/sos.log': 'quiet\n'})
+        # what cleaning the same directory wrote before
+        first = join(workdir, 'run', 'sosreport-gibson')
+        _write_tree(first, {'etc/hosts': 'cleaned before\n'})
+        cleaner = self._cleaner(workdir, target)
+        self._clean(cleaner, as_sos_clean=True)
+        self.assertFalse(os.path.exists(target))
+        self.assertEqual(sorted(os.listdir(first)), ['etc'])
+        with open(join(workdir, 'run', 'sosreport-gibson-1', 'etc', 'hosts'),
+                  encoding='utf-8') as f:
+            self.assertNotIn('crash-override', f.read())
+
+    def test_a_full_disk_while_extracting_fails_the_run(self):
+        workdir = self._workdir()
+        report = join(workdir, 'sosreport-gibson.tar.xz')
+        _craft_tarball(report, 'sosreport-gibson', self.MEMBERS, self.WHEN)
+        with open(report, 'rb') as f:
+            packed = f.read()
+        collect = join(workdir, 'sos-collector-zerocool.tar.xz')
+        _craft_tarball(collect, 'sos-collector-zerocool', (
+            ('', self.D, 0o700, 0, 'root', None),
+            ('sos_logs', self.D, 0o750, 0, 'root', None),
+            ('sos_logs/sos.log', self.F, 0o600, 0, 'root', 'collected\n'),
+            ('sosreport-gibson.tar.xz', self.F, 0o640, 0, 'root', packed),
+        ), self.WHEN)
+
+        def no_space(archive):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+        for number, target in enumerate((report, collect)):
+            cleaner = self._cleaner(join(workdir, str(number)), target)
+            cleaner.in_place = False
+            cleaner.from_cmdline = False
+            with self.subTest(target=os.path.basename(target)), \
+                    mock.patch.object(SoSObfuscationArchive, 'extract_self',
+                                      no_space), \
+                    mock.patch.object(SoSCleaner, 'cleanup') as cleanup, \
+                    self.assertLogs('sos_ui', level='ERROR') as logs:
+                with self.assertRaises(SystemExit) as stop:
+                    cleaner.execute()
+                self.assertEqual(stop.exception.code, 4)
+                cleanup.assert_called_once_with()
+                self.assertIn('No space left on device', '\n'.join(
+                    logs.output))
 
     # a directory sos report --pack-dir packed into proc/fs.tar
     PACKED = (

@@ -18,6 +18,8 @@ import errno
 EXIT_INCOMPLETE = 3
 # obfuscation failed, and nothing was written or packaged:
 EXIT_FAILED = 4
+# sos clean was stopped by a SIGTERM, as by the shell's 128 + 15:
+EXIT_TERMINATED = 143
 
 
 # errors of the system rather than of a file: a full, failing or
@@ -38,6 +40,12 @@ def system_failure(err):
 class CleanerFatalError(Exception):
     """The cleaner can no longer guarantee that what it writes is
     obfuscated, so nothing it touched may be packaged or shipped.
+    """
+
+
+class CleanerTerminated(KeyboardInterrupt):
+    """A SIGTERM reached the cleaner's process while it ran, which stops
+    the run as a cancel does.
     """
 
 

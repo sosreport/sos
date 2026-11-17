@@ -6,6 +6,7 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import errno
 import fnmatch
 import json
 import logging
@@ -31,7 +32,8 @@ from sos.cleaner.archives.sos import (SoSReportArchive, SoSReportDirectory,
 from sos.cleaner.engine.pipeline import NodePipeline
 from sos.cleaner.engine.workers import Step, WorkerPool
 from tests.unittests.cleaner_tests.cleaner_utils import (_in_place_cleaner,
-                                                         _warn_then_return)
+                                                         _warn_then_return,
+                                                         _write_tree)
 
 
 class NestedArchiveTests(unittest.TestCase):
@@ -147,7 +149,7 @@ class NestedArchiveTests(unittest.TestCase):
 
         def crash(archive, method, threads=1):
             if any(node in archive.archive_path for node in failing):
-                raise OSError(28, 'No space left on device')
+                raise PermissionError(13, 'Permission denied')
             return compress(archive, method, threads)
 
         # one node: it is moved out of the tmp dir that collect removes,
@@ -582,6 +584,84 @@ class NodePipelineTests(unittest.TestCase):
                              len(self.NODES))
         self._no_children_left()
 
+    def test_a_file_that_cannot_be_copied_into_the_collect_is_fatal(self):
+        workdir = self._workdir()
+        cleaner = self._cleaner(workdir, compression_type='auto')
+        cleaner.completed_reports = []
+        collect = join(workdir, 'sos-collector-cleanertest')
+        _write_tree(collect, {
+            'sosreport-acidburn-obfuscated.tar.xz': 'x',
+            'sos_logs/sos.log': 'quiet\n'})
+        cleaner.nested_archive = mock.Mock(extracted_path=collect,
+                                           is_tarfile=False)
+        archive = mock.Mock()
+
+        # pylint: disable-next=unused-argument
+        def copy(path, dest, strict=False):
+            if dest.endswith('.tar.xz') and strict:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+        archive.add_file.side_effect = copy
+
+        # pylint: disable-next=unused-argument
+        def setup(name):
+            cleaner.archive = archive
+
+        with mock.patch.object(cleaner, 'setup_archive', setup), \
+                mock.patch.object(cleaner, 'write_cleaner_log'), \
+                self.assertRaises(CleanerFatalError) as err:
+            cleaner.rebuild_nested_archive()
+        self.assertEqual(
+            str(err.exception),
+            'could not copy sosreport-acidburn-obfuscated.tar.xz into the '
+            'obfuscated archive: No space left on device')
+        archive.finalize.assert_not_called()
+
+    def test_a_collect_archive_that_cannot_be_written_is_fatal(self):
+        for target_is_tarball in (False, True):
+            workdir = self._workdir()
+            cleaner = self._cleaner(workdir, compression_type='auto')
+            cleaner.completed_reports = []
+            collect = join(workdir, 'sos-collector-cleanertest')
+            _write_tree(collect, {
+                'sosreport-acidburn-obfuscated.tar.xz': 'x',
+                'sos_logs/sos.log': 'quiet\n'})
+            cleaner.nested_archive = mock.Mock(
+                extracted_path=collect, is_tarfile=target_is_tarball)
+            tarball = join(workdir, 'sos-collector-obfuscated.tar.xz')
+            archive = mock.Mock()
+            archive.name.return_value = tarball
+
+            # pylint: disable-next=unused-argument
+            def no_space(method, strict=False):
+                # pylint: disable=cell-var-from-loop
+                with open(tarball, 'w', encoding='utf-8') as part:
+                    part.write('part')
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+            archive.finalize.side_effect = no_space
+
+            # pylint: disable-next=unused-argument
+            def setup(name):
+                # pylint: disable=cell-var-from-loop
+                cleaner.archive = archive
+
+            with self.subTest(tarball=target_is_tarball), \
+                    mock.patch.object(cleaner, 'setup_archive', setup), \
+                    mock.patch.object(cleaner, 'write_cleaner_log'):
+                with self.assertRaises(CleanerFatalError) as err:
+                    cleaner.rebuild_nested_archive()
+                self.assertIn('No space left on device', str(err.exception))
+                self.assertFalse(os.path.exists(tarball))
+                # a directory target keeps its files; an extraction of
+                # ours gives each up as it is copied
+                left = sorted(os.listdir(collect))
+                self.assertEqual(left, ['sos_logs'] if target_is_tarball
+                                 else ['sos_logs',
+                                       'sosreport-acidburn-obfuscated.tar.xz'])
+                self.assertEqual(os.listdir(join(collect, 'sos_logs')),
+                                 [] if target_is_tarball else ['sos.log'])
+
     def test_node_that_cannot_be_extracted_or_packed_is_left_out(self):
         cleaner = self._cleaner(self._workdir())
         extract = sos.cleaner.engine.pipeline.extract_archive
@@ -626,6 +706,36 @@ class NodePipelineTests(unittest.TestCase):
         self.assertEqual([name for name in os.listdir(top)
                           if os.path.isdir(join(top, name))], [])
         self._no_children_left()
+
+    def test_a_full_disk_on_a_node_fails_the_run(self):
+        extract = sos.cleaner.engine.pipeline.extract_archive
+        compress = SoSReportArchive.compress
+
+        def full(where):
+            def failing(*args, **kwargs):
+                target = args[0]
+                path = getattr(target, 'archive_path', target)
+                if 'cereal' in path:
+                    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+                return where(*args, **kwargs)
+            return failing
+
+        for step, opts in (('extract', {}), ('pack', {}),
+                           ('pack', {'no_overlap': True})):
+            cleaner = self._cleaner(self._workdir(), **opts)
+            with self.subTest(step=step, **opts), \
+                    mock.patch('sos.cleaner.engine.pipeline.extract_archive',
+                               full(extract) if step == 'extract'
+                               else extract), \
+                    mock.patch.object(SoSReportArchive, 'compress',
+                                      full(compress) if step == 'pack'
+                                      else compress):
+                # no other node would fare better, and none is left out
+                with self.assertRaises(CleanerFatalError) as err:
+                    cleaner.execute()
+                self.assertIn('No space left on device', str(err.exception))
+                self.assertEqual(cleaner.left_out, [])
+            self._no_children_left()
 
     def test_what_an_extraction_logs_is_logged_by_the_parent(self):
         cleaner = self._cleaner(self._workdir())

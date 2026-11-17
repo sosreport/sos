@@ -58,8 +58,11 @@ directory, such as /var/tmp, and the warning names where it now is.
 This utility may also be used in-line with \fBsos report\fR and \fB sos collect\fR by specifying the
 \fB\-\-clean\fR or \fB\-\-mask\fR option.
 .LP
-When called directly via \fBsos clean\fR, the obfuscated archive is written as an additional file,
-meaning the original unprocessed report still remains on the filesystem. When called via \fBreport\fR or
+When called directly via \fBsos clean\fR on a tarball, the obfuscated archive is written as an additional
+file, meaning the original unprocessed report still remains on the filesystem. A directory given to
+\fBsos clean\fR is obfuscated where it is and then moved, under its obfuscated name, to the temporary
+directory, such as /var/tmp, so no unprocessed copy of it remains: copy it first to keep one. When called
+via \fBreport\fR or
 \fBcollect\fR, the changes are done in-line and thus only an obfuscated archive is written and available.
 In either case, a mapping file containing the relationships between unprocessed and obfuscated elements will
 be written in the same location as the resulting archive. This mapping file should be kept private
@@ -114,8 +117,9 @@ information.
 Provide a comma-delimited list of keywords to scrub in addition to the default parsers.
 
 Keywords provided by this option will be obfuscated as "obfuscatedwordX" where X is an
-integer based on the keyword's index in the parser. Note that keywords will be replaced as
-both standalone words and in substring matches.
+integer based on the keyword's index in the parser. Note that a keyword is replaced, in any case,
+only where it stands as a whole word, with no letter or digit next to it: "gibson" is replaced in
+"gibson.log" and "GIBSON_01", but not in "gibsons".
 .TP
 .B \-\-keyword-file FILE
 Provide a file that contains a list of keywords that should be obfuscated. Each word must
@@ -317,6 +321,11 @@ is fixed.
 .TP
 .B 130
 The run was canceled.
+.TP
+.B 143
+The run was stopped by a SIGTERM while it was obfuscating. As when it is canceled, its workers
+are stopped, nothing more is written to the mapping file, and the temporary directory is left in
+place and named; for \fBsos report\fR and \fBsos collect\fR, nothing is packaged.
 .LP
 Any other failure, such as a target that does not exist or a dry run that could not scan an
 archive, exits with status 1.

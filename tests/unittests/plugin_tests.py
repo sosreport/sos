@@ -47,7 +47,7 @@ class MockArchive(TarFileArchive):
     def name(self):
         return "mock.archive"
 
-    def add_file(self, src, dest=None, force=False):
+    def add_file(self, src, dest=None, force=False, strict=False):
         if not dest:
             dest = src
         self.m[src] = dest

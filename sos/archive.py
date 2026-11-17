@@ -80,7 +80,9 @@ class Archive:
     # this is our contract to clients of the Archive class hierarchy.
     # All sub-classes need to implement these methods (or inherit concrete
     # implementations from a parent class.
-    def add_file(self, src, dest=None, force=False):
+    def add_file(self, src, dest=None, force=False, strict=False):
+        """Copy the file ``src`` into the archive as ``dest``. With strict,
+        an error copying it is raised rather than logged."""
         raise NotImplementedError
 
     def add_string(self, content, dest, mode='w'):
@@ -123,11 +125,12 @@ class Archive:
         """Clean up any temporary resources used by an Archive class."""
         raise NotImplementedError
 
-    def finalize(self, method):
+    def finalize(self, method, strict=False):
         """Finalize an archive object via method. This may involve creating
         An archive that is subsequently compressed or simply closing an
         archive that supports in-line handling. If method is automatic then
-        the following methods are tried in order: xz, gzip"""
+        the following methods are tried in order: xz, gzip. With strict, an
+        error building the archive is raised rather than logged."""
         raise NotImplementedError
 
 
@@ -350,7 +353,7 @@ class FileCacheArchive(Archive):
         except Exception as e:
             self.log_debug(f"caught '{e}' setting attributes of '{dest}'")
 
-    def add_file(self, src, dest=None, force=False):
+    def add_file(self, src, dest=None, force=False, strict=False):
         with self._path_lock:
             if not dest:
                 dest = src
@@ -366,6 +369,8 @@ class FileCacheArchive(Archive):
                 try:
                     shutil.copy(src, dest)
                 except OSError as e:
+                    if strict:
+                        raise
                     # Filter out IO errors on virtual file systems.
                     if src.startswith("/sys/") or src.startswith("/proc/"):
                         pass
@@ -646,13 +651,15 @@ class FileCacheArchive(Archive):
                     os.unlink(tarpath)
         return packed
 
-    def finalize(self, method):
+    def finalize(self, method, strict=False):
         self.log_info(f"finalizing archive '{self._archive_root}' using method"
                       f" '{method}'")
         try:
             res = self._build_archive(method)
         except Exception as err:
             self.log_error(f"An error occurred compressing the archive: {err}")
+            if strict:
+                raise
             return self.name()
 
         self.cleanup()

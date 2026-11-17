@@ -119,14 +119,6 @@ class SoSHostnameMap(SoSMap):
             return
         super().add_regex_item(item)
 
-    def get_regex_result(self, item):
-        """Override the base get_regex_result() to provide a regex that, if
-        this is an FQDN or a straight domain, will include an underscore
-        formatted regex as well.
-        """
-        item = self._apply_word_boundaries(self.get_regex_escape(item))
-        return re.compile(item, re.I)
-
     def get_regex_fullword(self, item):
         """Override to use negative lookahead instead of positive lookahead,
         while respecting strict_tokenisation for the lookbehind."""
@@ -356,11 +348,8 @@ class SoSHostnameMap(SoSMap):
             return self.sanitize_short_name(host[0].lower())
         if len(host) == 2:
             # we have just a domain name, e.g. example.com
-            dname = self.sanitize_domain(host)
-            if all(h.isupper() for h in host):
-                dname = dname.upper()
-            return dname
-        if len(host) > 2:
+            ob_item = self.sanitize_domain(host)
+        else:
             # we have an FQDN, e.g. foo.example.com
             hostname = host[0]
             domain = host[1:]
@@ -369,7 +358,7 @@ class SoSHostnameMap(SoSMap):
             if hostname.lower() in self.skip_keys and known:
                 # 'www.myhost.example.com' with 'myhost.example.com' known
                 # keeps the value of 'myhost.example.com'
-                _fqdn = f'{hostname.lower()}.{known}'
+                ob_item = f'{hostname.lower()}.{known}'
             else:
                 # obfuscate the short name
                 if len(hostname) > 2:
@@ -382,11 +371,10 @@ class SoSHostnameMap(SoSMap):
                     ob_hostname = 'unknown'
                 ob_domain = self.sanitize_domain(domain)
                 self.insert_to_dataset(item, ob_domain)
-                _fqdn = '.'.join([ob_hostname, ob_domain])
-            if all(h.isupper() for h in host):
-                _fqdn = _fqdn.upper()
-            return _fqdn
-        return None
+                ob_item = '.'.join([ob_hostname, ob_domain])
+        if all(h.isupper() for h in host):
+            ob_item = ob_item.upper()
+        return ob_item
 
     def sanitize_short_name(self, hostname):
         """Obfuscate the short name of the host with an incremented counter

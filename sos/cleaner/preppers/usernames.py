@@ -22,11 +22,6 @@ class UsernamePrepper(SoSPrepper):
 
     name = 'username'
 
-    sssd_conf_patterns = [
-        'etc/sssd/sssd.conf*',
-        'etc/sssd/conf.d/*'
-    ]
-
     sssd_username_keys = {
         'users',
         # as sssd-session-recording(5) spells it
@@ -94,54 +89,27 @@ class UsernamePrepper(SoSPrepper):
                 items.append(name)
         return items
 
-    def _get_conf_files(self, archive):
-        return self.glob_archive(archive, self.sssd_conf_patterns)
-
     def _get_items_from_sssd_conf(self, archive):
         items = set()
-
-        paths = self._get_conf_files(archive)
-
-        for path in sorted(paths):
-            content = archive.get_file_content(path)
-            if not content:
-                continue
-            for line in content.splitlines():
-                line = line.lstrip()
-
-                # Commented lines may still contain sensitive login names, so
-                # strip any leading comment markers before parsing them.
-                while line.startswith('#') or line.startswith(';'):
-                    line = line[1:].lstrip()
-
-                # Inline comments following a directive are unlikely to hold
-                # sensitive data and may be unstructured, so drop them.
-                line = line.split('#', 1)[0].split(';', 1)[0].strip()
-
-                if not line or line.startswith('[') or '=' not in line:
+        for value in self._sssd_values(archive, self.sssd_username_keys):
+            for user in value.split(','):
+                user = user.strip().strip('"').strip("'").lower()
+                # pam_trusted_users may list numeric UIDs, which are not
+                # login names and must not be obfuscated as such.
+                if not user or user.isdigit():
                     continue
-                key, value = [x.strip() for x in line.split('=', 1)]
-                key = key.lower()
-                if key not in self.sssd_username_keys:
-                    continue
-                for user in value.split(','):
-                    user = user.strip().strip('"').strip("'").lower()
-                    # pam_trusted_users may list numeric UIDs, which are not
-                    # login names and must not be obfuscated as such.
-                    if not user or user.isdigit():
-                        continue
-                    if user not in self.skip_list:
-                        items.add(user)
-                    # handle fully-qualified names such as DOMAIN\user or
-                    # user@domain by also sourcing the bare login name
-                    if '\\' in user:
-                        bare = user.split('\\')[-1]
-                        if bare and bare not in self.skip_list:
-                            items.add(bare)
-                    if '@' in user:
-                        bare = user.split('@')[0]
-                        if bare and bare not in self.skip_list:
-                            items.add(bare)
+                if user not in self.skip_list:
+                    items.add(user)
+                # handle fully-qualified names such as DOMAIN\user or
+                # user@domain by also sourcing the bare login name
+                if '\\' in user:
+                    bare = user.split('\\')[-1]
+                    if bare and bare not in self.skip_list:
+                        items.add(bare)
+                if '@' in user:
+                    bare = user.split('@')[0]
+                    if bare and bare not in self.skip_list:
+                        items.add(bare)
         return items
 
     def _get_items_for_username(self, archive):

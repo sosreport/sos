@@ -44,6 +44,14 @@ class TarFileArchiveTest(unittest.TestCase):
 
         self.check_for_file('test/tests/unittests/ziptest')
 
+    def test_add_file_that_cannot_be_copied(self):
+        # logged and passed over, as a report's collections are; with
+        # strict, raised
+        missing = os.path.join(self.tmpdir, 'not-there')
+        self.tf.add_file(missing, dest='kept')
+        with self.assertRaises(FileNotFoundError):
+            self.tf.add_file(missing, dest='kept', strict=True)
+
     def test_add_node_dev_null(self):
         st = os.lstat('/dev/null')
         dev_maj = os.major(st.st_rdev)
