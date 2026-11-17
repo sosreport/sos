@@ -8,14 +8,25 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import contextlib
+import fcntl
 import json
 import os
 import shutil
+import stat
 import tempfile
+import time
 
 from datetime import datetime
 
+from sos.cleaner.exceptions import MappingLockError
+
 FORMAT = 2
+
+# a held flock belongs to a live process, since the kernel drops it when
+# its holder dies, so a long wait means a hung run rather than a crash
+LOCK_TIMEOUT = 300
+LOCK_RETRY = 0.2
 
 # the sections the maps own, in the order they are written
 SECTION_ORDER = ('hostname_map', 'ip_map', 'ipv6_map', 'mac_map',
@@ -41,10 +52,11 @@ class MapFile:
     The ``cleaner_cache`` directory beside it is moved aside with it. A
     file that is not JSON at all is backed up and treated as fresh the same
     way. A file with a higher format number comes from a newer release: it
-    is not loaded and never written.
+    is not loaded and never written, see ``round()``.
 
     A path that is a symbolic link is followed, so the file it names is the
-    one replaced.
+    one locked and replaced: with default_mapping linked to
+    /srv/gibson/mapping, the lock is /srv/gibson/mapping.lock.
 
     :param path:        The mapping file to read and write
     :type path:         ``str``
@@ -58,10 +70,15 @@ class MapFile:
                         section from info to warning
     :type explicit:     ``bool``
 
-    :param read_only:   True for a run that never writes this file, one
-                        with ``--no-update``: a file that cannot be loaded
-                        is left as it is rather than backed up
+    :param read_only:   True for a run that never writes this file, a dry
+                        run or one with ``--no-update``: a file that cannot
+                        be loaded is left as it is rather than backed up
     :type read_only:    ``bool``
+
+    Top-level keys other than ``format`` and ``maps``, such as the
+    ``dry_run`` summary a dry run writes beside its proposed sections, are
+    dropped on reading, so they are never carried into a file this one
+    writes.
     """
 
     def __init__(self, path, log=None, explicit=False, read_only=False):
@@ -76,6 +93,12 @@ class MapFile:
         self.newer_format = None
         # why a backup this file needed could not be made, see backup()
         self.unbacked = None
+        # why the file could not be read, see read()
+        self.unread = None
+        # sections a map could not load, by key, as read: once the file is
+        # backed up, the run's own take their place rather than being merged
+        # into them, so long as they are still as read
+        self.replaced = {}
 
     def log(self, level, msg):
         self._log(level, msg)
@@ -87,16 +110,28 @@ class MapFile:
         """
         return 'warning' if self.explicit else 'info'
 
-    def read(self):
+    def read(self, locked=False):
         """Load the file. Afterward ``sections`` holds every section found,
         ``fresh`` says whether the file contributed anything, and
-        ``backup_path`` names the backup taken for a reset, if any.
+        ``backup_path`` names the backup taken for a reset, if any. With
+        ``locked``, as a run that may write the file reads it at its start,
+        the read of a file that is there, and any reset, hold the lock, so
+        that no other run resets the file at the same time.
 
         A missing or empty file is fresh with no notice. A file that is not
         JSON, or has no usable format number, is backed up, a notice names
         both paths, and the file is fresh. A file of a newer format is
-        fresh too, and ``newer_format`` holds its number.
+        fresh too, and ``newer_format`` holds its number. So is a file that
+        cannot be read, as one this user may not read: ``unread`` says why,
+        and it is never written, since writing it would lose what it holds.
         """
+        if locked and not self.read_only and os.path.exists(self.path):
+            with self.lock(optional=True):
+                self._read()
+        else:
+            self._read()
+
+    def _read(self):
         self.sections = {}
         self.fresh = True
         self.newer_format = None
@@ -112,7 +147,13 @@ class MapFile:
             self._reset('malformed', 'error', 'cannot be parsed')
             return
         except OSError as err:
-            self.log('error', f"Could not load '{self.path}': {err}")
+            self.unread = err.strerror or str(err)
+            self.read_only = True
+            self.log(
+                'error',
+                f"Mapping file {self.path} could not be read: {self.unread}. "
+                f"It is left as it is and this run does not update it."
+            )
             return
         number = content.get('format') if isinstance(content, dict) else None
         # a JSON true is an int to Python
@@ -234,7 +275,7 @@ class MapFile:
         """The section stored under ``key``, or None if the file has none."""
         return self.sections.get(key)
 
-    def write(self, sections, path=None):
+    def write(self, sections, path=None, extra=None):
         """Write a format 2 file holding ``sections`` and every section read
         from disk that ``sections`` does not replace, so maps that did not
         run this time and sections no map claims are carried forward
@@ -249,6 +290,10 @@ class MapFile:
         :param path:        Destination, defaulting to this file's path
         :type path:         ``str``
 
+        :param extra:       Top-level keys to write beside ``maps``, which
+                            no reader of this format loads
+        :type extra:        ``dict``
+
         :returns: The path written
         :rtype: ``str``
         """
@@ -262,17 +307,38 @@ class MapFile:
                 maps[key] = merged.pop(key)
         maps.update(merged)
         content = {'format': FORMAT, 'maps': maps}
+        content.update(extra or {})
+        text = json.dumps(content, indent=4)
+        try:
+            old = os.stat(path)
+        except FileNotFoundError:
+            old = None
+        if old is not None and old.st_nlink > 1:
+            # a replace would part the file from its other names, so it is
+            # rewritten where it is, as the lock keeps other runs out
+            with open(path, 'r+', encoding='utf-8') as dst:
+                dst.write(text)
+                dst.truncate()
+                dst.flush()
+                os.fsync(dst.fileno())
+            return path
         dest_dir = os.path.dirname(path) or '.'
         tmp = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
                                           dir=dest_dir, prefix='.mapfile-',
                                           delete=False)
         try:
             with tmp:
-                tmp.write(json.dumps(content, indent=4))
+                tmp.write(text)
                 # on disk before it takes the old file's place, or a crash
                 # could leave an empty file there
                 tmp.flush()
                 os.fsync(tmp.fileno())
+                if old is not None:
+                    # with the old file's permissions, and its owner and
+                    # group where this user may give them, so that a map
+                    # a group shares stays shared
+                    os.fchmod(tmp.fileno(), stat.S_IMODE(old.st_mode))
+                    _give(tmp.fileno(), old)
             os.replace(tmp.name, path)
         except BaseException:
             try:
@@ -282,3 +348,206 @@ class MapFile:
                 pass
             raise
         return path
+
+    @property
+    def lock_path(self):
+        """The sidecar file every commit locks. The lock is never taken on
+        the map itself: a commit replaces the map, and a process already
+        waiting on the old one would then hold a lock on a file nobody
+        reads.
+        """
+        return f"{self.path}.lock"
+
+    @contextlib.contextmanager
+    def lock(self, optional=False):
+        """Hold the sidecar lock, with this process's PID written in it,
+        for the duration of the ``with`` block.
+
+        :param optional:    Run the block without the lock if the lock
+                            file cannot be opened, as where this user may
+                            not write; a round then fails on it instead
+        :type optional:     ``bool``
+
+        :raises MappingLockError: when the lock stays held for
+                                  ``LOCK_TIMEOUT`` seconds
+        :raises OSError: when the lock file is a link or not a regular
+                         file, which this would otherwise truncate
+        """
+        # read and write, created if missing; O_NOFOLLOW makes the open
+        # fail on a link rather than follow it
+        try:
+            fd = os.open(self.lock_path,
+                         os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError:
+            if not optional:
+                raise
+            fd = None
+        if fd is None:
+            yield
+            return
+        try:
+            held = os.fstat(fd)
+            if not stat.S_ISREG(held.st_mode):
+                raise OSError(f"{self.lock_path} is not a regular file")
+            if held.st_uid == os.getuid():
+                self._share_lock(fd, held)
+            deadline = time.monotonic() + LOCK_TIMEOUT
+            while True:
+                try:
+                    # an exclusive lock, without blocking (LOCK_NB): while
+                    # another process holds it this raises at once, so the
+                    # wait can time out
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        holder = os.pread(fd, 32, 0).decode(
+                            errors='replace').strip() or 'unknown'
+                        raise MappingLockError(
+                            f"timed out after {LOCK_TIMEOUT} seconds "
+                            f"waiting for {self.lock_path}, held by PID "
+                            f"{holder}"
+                        ) from None
+                    time.sleep(LOCK_RETRY)
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, f"{os.getpid()}\n".encode(), 0)
+            yield
+        finally:
+            # closing the descriptor releases the lock
+            os.close(fd)
+
+    def _share_lock(self, fd, held):
+        """Let whoever may write the map open its lock as well: the read
+        and write bits of the map's group and others, and its group."""
+        try:
+            ellingson = os.stat(self.path)
+        except FileNotFoundError:
+            return
+        mode = 0o600 | (stat.S_IMODE(ellingson.st_mode) & 0o066)
+        if stat.S_IMODE(held.st_mode) != mode:
+            os.fchmod(fd, mode)
+        _give(fd, ellingson, owner=False)
+
+    @contextlib.contextmanager
+    def round(self, export):
+        """An allocation round: hold the sidecar lock, read the file as
+        other runs have left it and yield its sections, then merge what
+        ``export()`` returns into them and write the result before the lock
+        is released, so runs sharing the file never lose each other's
+        entries. What is on disk wins for a key both hold. Nothing is
+        written if the block raises.
+
+        :param export:  Called at the end for ``{key: section}`` this run
+                        holds
+        :type export:   callable
+
+        :raises OSError: when the file's directory or lock cannot be made,
+                         or the file is of a newer format or could not be
+                         read or backed up, which this release must not
+                         rewrite
+        """
+        if self.unread:
+            raise OSError(f"{self.path} could not be read ({self.unread}), "
+                          f"so it is not rewritten")
+        if self.unbacked:
+            raise OSError(f"{self.path} could not be backed up "
+                          f"({self.unbacked}), so it is not rewritten")
+        try:
+            mapped = os.stat(self.path)
+        except FileNotFoundError:
+            mapped = None
+        if mapped is not None and (
+                not os.access(self.path, os.W_OK) or
+                not stat.S_IMODE(mapped.st_mode) & 0o222):
+            raise OSError(f"{self.path} is read-only, so it is not "
+                          f"rewritten")
+        os.makedirs(os.path.dirname(self.path) or '.', exist_ok=True)
+        with self.lock():
+            # a file this run already backed up and reported is neither
+            # backed up nor reported again
+            known = self.backup_path is not None
+            disk = MapFile(self.path, log=None if known else self._log,
+                           explicit=self.explicit, read_only=known)
+            disk.read()
+            if disk.unread is not None:
+                raise OSError(f"{self.path} could not be read "
+                              f"({disk.unread}), so it is not rewritten")
+            if disk.unbacked is not None:
+                raise OSError(f"{self.path} could not be backed up "
+                              f"({disk.unbacked}), so it is not rewritten")
+            if disk.newer_format is not None:
+                raise OSError(
+                    f"{self.path} has mapping format {disk.newer_format}, "
+                    f"newer than this release writes")
+            yield disk.sections
+            merged = {}
+            for key, section in export().items():
+                theirs = disk.section(key)
+                if key in self.replaced and theirs == self.replaced[key]:
+                    theirs = None
+                merged[key] = merge_section(theirs, section)
+            disk.write(merged)
+
+    def commit(self, sections):
+        """Merge ``sections`` into the file in a round that allocates
+        nothing.
+
+        :param sections:    ``{key: section}`` this run holds
+        :type sections:     ``dict``
+
+        :returns: The path written
+        :rtype: ``str``
+        """
+        with self.round(lambda: sections):
+            pass
+        return self.path
+
+
+def _give(fd, model, owner=True):
+    """Give the file open as ``fd`` the group of the file ``model`` was
+    stat'ed from, and with ``owner`` its owner too, where this user may.
+    """
+    uid = model.st_uid if owner else -1
+    try:
+        os.fchown(fd, uid, model.st_gid)
+    except PermissionError:
+        if owner:
+            _give(fd, model, owner=False)
+
+
+def merge_section(theirs, ours):
+    """Merge two copies of one map's section without overwriting any key
+    ``theirs`` holds. Entries ``ours`` alone has are added; an IPv6 network
+    both hold under the same obfuscated value merges its hosts the same
+    way; list container keys, such as the IPv4 ``fallback``, are joined.
+    A section of another version cannot be merged and ``ours`` is used.
+
+    :param theirs:  The section on disk, or None
+    :param ours:    The section this run holds
+
+    :returns: The merged section
+    :rtype: ``dict``
+    """
+    if not isinstance(theirs, dict) or \
+            not isinstance(theirs.get('entries'), dict) or \
+            theirs.get('version') != ours.get('version'):
+        return ours
+    merged = dict(ours)
+    for key, value in theirs.items():
+        if key in ('version', 'entries'):
+            continue
+        if isinstance(value, list) and isinstance(ours.get(key), list):
+            merged[key] = value + [v for v in ours[key] if v not in value]
+        else:
+            merged[key] = value
+    entries = dict(ours['entries'])
+    for key, value in theirs['entries'].items():
+        mine = entries.get(key)
+        if isinstance(value, dict) and isinstance(mine, dict) and \
+                value.get('obfuscated') == mine.get('obfuscated') and \
+                isinstance(value.get('hosts'), dict) and \
+                isinstance(mine.get('hosts'), dict):
+            value = dict(value, hosts={**mine['hosts'], **value['hosts']})
+        entries[key] = value
+    merged['entries'] = entries
+    return merged

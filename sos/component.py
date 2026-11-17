@@ -278,8 +278,12 @@ class SoSComponent():
         # as SoSOptions, and if we do this check after they are loaded we would
         # need to do a second update from cmdline options for overriding config
         # file values
-        if '--clean' in self.cmdline or '--mask' in self.cmdline:
-            opts.update_from_conf(self.args.config_file, 'clean')
+        if any(flag in self.cmdline
+               for flag in ('--clean', '--cleaner', '--mask')):
+            # sos clean's dry-run is its own: the same key in its section
+            # must not turn on the dry run of the command that cleans
+            opts.update_from_conf(self.args.config_file, 'clean',
+                                  skip=('dry_run',))
 
         if os.getuid() != 0:
             userconf = os.path.join(Path.home(), '.config/sos/sos.conf')

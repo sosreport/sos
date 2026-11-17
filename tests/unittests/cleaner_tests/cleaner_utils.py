@@ -15,8 +15,16 @@ from os.path import join
 from unittest import mock
 
 from sos.cleaner import SoSCleaner
+from sos.cleaner.mapfile import merge_section
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.options import SoSOptions
+
+
+def _fold_in(_map, other):
+    """Have ``_map`` take in the section of ``other``, as a round takes in
+    what another run committed to the mapping file"""
+    return _map.fold_in(merge_section(_map.export_section(),
+                                      other.export_section()))
 
 
 class _FakeCleaner:
@@ -28,6 +36,10 @@ class _FakeCleaner:
 
     def __init__(self, parsers):
         self.parsers = parsers
+
+    def late_round(self):
+        # no other run shares these maps, so there is no lock to take
+        return mock.MagicMock()
 
     def log_info(self, *args, **kwargs):
         pass

@@ -6,14 +6,19 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import errno
 import json
 import os
+import stat
 import tempfile
+import threading
+import time
 import unittest
 from os.path import join
 from unittest import mock
 
-from sos.cleaner.mapfile import MapFile, FORMAT
+from sos.cleaner.mapfile import MapFile, FORMAT, merge_section
+from sos.cleaner.exceptions import MappingLockError
 
 
 class MapFileTests(unittest.TestCase):
@@ -108,6 +113,38 @@ class MapFileTests(unittest.TestCase):
             self.assertTrue(third.read_only)
             self.assertIn('could not be backed up', self.notices[-1][1])
 
+    def test_mapfile_round_writes_nothing_it_could_not_back_up(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = self._write(workdir, json.dumps({'format': FORMAT,
+                                                    'maps': {}}))
+            mf = self._read(path)
+            # another run, of an older release, writes the file meanwhile
+            legacy = json.dumps({'hostname_map': {'plague.example': 'h0'}})
+            self._write(workdir, legacy)
+            with mock.patch('sos.cleaner.mapfile.shutil.copyfileobj',
+                            side_effect=OSError(28, 'No space left')):
+                with self.assertRaisesRegex(OSError, 'could not be backed'):
+                    with mf.round(lambda: {'keyword_map': {
+                            'version': 1, 'entries': {}}}):
+                        pass
+            with open(path, encoding='utf-8') as f:
+                self.assertEqual(f.read(), legacy)
+
+    def test_mapfile_startup_read_waits_for_the_lock(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = self._write(workdir, json.dumps({'mac_map': {}}))
+            other = MapFile(path, log=self._log)
+            with other.lock(), \
+                    mock.patch('sos.cleaner.mapfile.LOCK_TIMEOUT', 0.2):
+                with self.assertRaises(MappingLockError):
+                    MapFile(path, log=self._log).read(locked=True)
+                # no reset was made while another run held the lock
+                self.assertEqual(sorted(os.listdir(workdir)),
+                                 ['mapping', 'mapping.lock'])
+                # a run that never writes the file does not wait
+                MapFile(path, log=self._log, read_only=True).read(
+                    locked=True)
+
     def test_mapfile_that_cannot_be_backed_up_is_left_alone(self):
         legacy = json.dumps({'hostname_map': {'plague.ellingson.net': 'h0'}})
         denied = PermissionError(13, 'Permission denied')
@@ -147,6 +184,75 @@ class MapFileTests(unittest.TestCase):
                 self.assertTrue(mf.backup_path.endswith('.format1.bak'))
                 self.assertIsNone(mf.newer_format)
 
+    def test_mapfile_of_a_newer_format_is_never_written(self):
+        content = json.dumps({'format': FORMAT + 1, 'keyword_map': {
+            'version': 1, 'entries': {'gibson': 'obfuscatedword0'}}})
+        with tempfile.TemporaryDirectory() as workdir:
+            path = self._write(workdir, content)
+            mf = self._read(path)
+            self.assertTrue(mf.fresh)
+            self.assertEqual(mf.sections, {})
+            self.assertEqual(mf.newer_format, FORMAT + 1)
+            self.assertIsNone(mf.backup_path)
+            self.assertEqual([lvl for lvl, _ in self.notices], ['warning'])
+            self.assertIn('newer release', self.notices[0][1])
+            with self.assertRaises(OSError) as err:
+                with mf.round(lambda: {}):
+                    self.fail('a round opened on a newer file')
+            self.assertIn('newer than this release', str(err.exception))
+            with open(path, encoding='utf-8') as f:
+                self.assertEqual(f.read(), content)
+            self.assertEqual(sorted(os.listdir(workdir)),
+                             ['mapping', 'mapping.lock'])
+
+    def test_mapfile_reset_is_backed_up_and_reported_once(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = self._write(workdir, json.dumps({'mac_map': {}}))
+            mf = self._read(path)
+            # the first round reads the file again before replacing it
+            with mf.round(lambda: {}):
+                pass
+            with mf.round(lambda: {}):
+                pass
+            self.assertEqual(len(self.notices), 1)
+            self.assertEqual(
+                [f for f in os.listdir(workdir) if f.endswith('.bak')],
+                [os.path.basename(mf.backup_path)])
+            with open(path, encoding='utf-8') as f:
+                self.assertEqual(json.load(f),
+                                 {'format': FORMAT, 'maps': {}})
+
+    def test_mapfile_follows_a_link_to_the_file(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            os.makedirs(join(workdir, 'shared'))
+            real = self._write(join(workdir, 'shared'), '', name='mapping')
+            link = join(workdir, 'default_mapping')
+            os.symlink(real, link)
+            mf = self._read(link)
+            section = {'version': 1, 'entries': {'gibson': 'razor'}}
+            with mf.round(lambda: {'keyword_map': section}):
+                pass
+            # the file the link names is replaced and locked, not the link
+            self.assertTrue(os.path.islink(link))
+            with open(real, encoding='utf-8') as f:
+                self.assertEqual(json.load(f)['maps']['keyword_map'],
+                                 section)
+            self.assertEqual(sorted(os.listdir(join(workdir, 'shared'))),
+                             ['mapping', 'mapping.lock'])
+
+    def test_mapfile_lock_is_not_taken_through_a_link(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = join(workdir, 'mapping')
+            target = self._write(workdir, 'gibson', name='elsewhere')
+            os.symlink(target, f'{path}.lock')
+            mf = self._read(path)
+            with self.assertRaises(OSError):
+                with mf.round(lambda: {}):
+                    self.fail('the lock was taken through a link')
+            with open(target, encoding='utf-8') as f:
+                self.assertEqual(f.read(), 'gibson')
+            self.assertFalse(os.path.exists(path))
+
     def test_mapfile_format1_is_backed_up_and_fresh(self):
         legacy = json.dumps({
             'hostname_map': {'plague.ellingson.net': 'host0'},
@@ -179,6 +285,40 @@ class MapFileTests(unittest.TestCase):
                 self.assertIn(mf.backup_path, self.notices[0][1])
                 self.assertIn(path, self.notices[0][1])
 
+    def test_mapfile_read_only_format1_is_left_as_it_is(self):
+        legacy = json.dumps({'hostname_map': {'plague.ellingson.net': 'h0'}})
+        with tempfile.TemporaryDirectory() as workdir:
+            path = self._write(workdir, legacy)
+            cache = join(workdir, 'cleaner_cache', 'soshostnamemap')
+            os.makedirs(cache)
+            mf = MapFile(path, log=self._log, read_only=True)
+            mf.read()
+            self.assertTrue(mf.fresh)
+            self.assertEqual(mf.sections, {})
+            self.assertIsNone(mf.backup('mismatch'))
+            self.assertEqual(sorted(os.listdir(workdir)),
+                             ['cleaner_cache', 'mapping'])
+            self.assertTrue(os.path.isdir(cache))
+            with open(path, encoding='utf-8') as f:
+                self.assertEqual(f.read(), legacy)
+            self.assertEqual([lvl for lvl, _ in self.notices], ['warning'])
+            self.assertIn(path, self.notices[0][1])
+
+    def test_mapfile_drops_a_dry_run_summary(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = self._write(workdir, json.dumps({
+                'format': FORMAT,
+                'maps': {'keyword_map': {
+                    'version': 1, 'entries': {'gibson': 'obfuscatedword0'}}},
+                'dry_run': {'keyword_map': {'count': 1, 'first_seen': {
+                    'gibson': 'sosreport-ellingson/etc/motd'}}},
+            }))
+            mf = self._read(path)
+            self.assertEqual(list(mf.sections), ['keyword_map'])
+            mf.write({})
+            with open(path, encoding='utf-8') as f:
+                self.assertNotIn('dry_run', json.load(f))
+
     def test_mapfile_backup_is_taken_once(self):
         with tempfile.TemporaryDirectory() as workdir:
             path = self._write(workdir, json.dumps({'format': FORMAT}))
@@ -189,6 +329,34 @@ class MapFileTests(unittest.TestCase):
             self.assertTrue(first.endswith('.mismatch.bak'))
             backups = [f for f in os.listdir(workdir) if f.endswith('.bak')]
             self.assertEqual(len(backups), 1)
+
+    def test_mapfile_that_cannot_be_read_is_never_written(self):
+        content = json.dumps({'format': FORMAT, 'maps': {'keyword_map': {
+            'version': 1, 'entries': {'gibson': 'obfuscatedword0'}}}})
+        ours = {'keyword_map': {'version': 1, 'entries': {
+            'plague': 'obfuscatedword0'}}}
+        eio = OSError(errno.EIO, 'Input/output error')
+        with tempfile.TemporaryDirectory() as workdir:
+            path = self._write(workdir, content)
+            with mock.patch('sos.cleaner.mapfile.json.load', side_effect=eio):
+                mf = self._read(path)
+            self.assertTrue(mf.fresh)
+            self.assertTrue(mf.read_only)
+            self.assertEqual([lvl for lvl, _ in self.notices], ['error'])
+            self.assertIn('left as it is', self.notices[0][1])
+            with self.assertRaises(OSError):
+                with mf.round(lambda: ours):
+                    pass
+            # nor when the file could be read first, and not in the round
+            readable = self._read(path)
+            with mock.patch('sos.cleaner.mapfile.json.load', side_effect=eio):
+                with self.assertRaises(OSError):
+                    with readable.round(lambda: ours):
+                        pass
+            with open(path, encoding='utf-8') as mf:
+                self.assertEqual(mf.read(), content)
+            self.assertEqual(sorted(os.listdir(workdir)),
+                             ['mapping', 'mapping.lock'])
 
     def test_mapfile_format2_sections_load(self):
         maps = {
@@ -306,3 +474,155 @@ class MapFileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as workdir:
             with self.assertRaises(OSError):
                 self._read(workdir)
+
+
+class MapFileCommitTests(unittest.TestCase):
+    """Every commit merges into the file as it is on disk, under a lock on a
+    sidecar file, and never overwrites a key already there"""
+
+    @staticmethod
+    def _section(entries, **extra):
+        return dict({'version': 1, 'entries': entries}, **extra)
+
+    @staticmethod
+    def _entries(path, key='ip_map'):
+        with open(path, encoding='utf-8') as mf:
+            return json.load(mf)['maps'][key]['entries']
+
+    def test_commit_keeps_keys_on_disk(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = join(workdir, 'mapping')
+            loaded = MapFile(path)
+            loaded.read()
+            # another run commits while this one works
+            MapFile(path).commit({'ip_map': self._section(
+                {'10.0.0.1': '98.0.0.1'})})
+            loaded.commit({'ip_map': self._section(
+                {'10.0.0.1': '98.0.0.9', '10.0.0.2': '98.0.0.10'})})
+            self.assertEqual(self._entries(path), {
+                '10.0.0.1': '98.0.0.1', '10.0.0.2': '98.0.0.10'})
+            with open(loaded.lock_path, encoding='utf-8') as lf:
+                self.assertEqual(lf.read(), f'{os.getpid()}\n')
+
+    def test_concurrent_commits_lose_nothing(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = join(workdir, 'mapping')
+            threads = [
+                threading.Thread(target=MapFile(path).commit, args=(
+                    {'ip_map': self._section({f'10.0.1.{n}': f'98.0.1.{n}'})},
+                ))
+                for n in range(1, 9)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(len(self._entries(path)), 8)
+
+    def test_waiter_reads_the_map_replaced_while_it_waited(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = join(workdir, 'mapping')
+            holder = MapFile(path)
+            waiter = MapFile(path)
+            thread = threading.Thread(target=waiter.commit, args=(
+                {'ip_map': self._section({'10.0.2.2': '98.0.2.2'})},))
+            with holder.lock():
+                thread.start()
+                time.sleep(0.5)
+                self.assertTrue(thread.is_alive())
+                # a commit replaces the map with a new file
+                holder.write({'ip_map': self._section(
+                    {'10.0.2.1': '98.0.2.1'})})
+            thread.join()
+            self.assertEqual(self._entries(path), {
+                '10.0.2.1': '98.0.2.1', '10.0.2.2': '98.0.2.2'})
+
+    def test_commit_keeps_the_files_modes_group_and_links(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = join(workdir, 'mapping')
+            MapFile(path).commit({'ip_map': self._section(
+                {'10.0.0.1': '98.0.0.1'})})
+            # a new file is its owner's alone
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            groups = [gid for gid in os.getgroups() if gid != os.getgid()]
+            if groups:
+                os.chown(path, -1, groups[0])
+            os.chmod(path, 0o660)
+            MapFile(path).commit({'ip_map': self._section(
+                {'10.0.0.2': '98.0.0.2'})})
+            mapped = os.stat(path)
+            self.assertEqual(stat.S_IMODE(mapped.st_mode), 0o660)
+            if groups:
+                self.assertEqual(mapped.st_gid, groups[0])
+            # whoever may write the map may open its lock
+            locked = os.stat(f'{path}.lock')
+            self.assertEqual(stat.S_IMODE(locked.st_mode), 0o660)
+            self.assertEqual(locked.st_gid, mapped.st_gid)
+            # a link to it still names the map, written where it is
+            os.link(path, join(workdir, 'alias'))
+            MapFile(path).commit({'ip_map': self._section(
+                {'10.0.0.3': '98.0.0.3'})})
+            self.assertEqual(os.stat(path).st_ino, mapped.st_ino)
+            self.assertEqual(len(self._entries(join(workdir, 'alias'))), 3)
+
+    def test_a_read_only_map_is_not_rewritten(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = join(workdir, 'mapping')
+            MapFile(path).commit({'ip_map': self._section(
+                {'10.0.0.1': '98.0.0.1'})})
+            os.chmod(path, 0o444)
+            with open(path, 'rb') as mf:
+                before = mf.read()
+            loaded = MapFile(path)
+            loaded.read()
+            self.assertEqual(self._entries(path), {'10.0.0.1': '98.0.0.1'})
+            with self.assertRaises(OSError) as err:
+                loaded.commit({'ip_map': self._section(
+                    {'10.0.0.2': '98.0.0.2'})})
+            self.assertIn('read-only', str(err.exception))
+            with open(path, 'rb') as mf:
+                self.assertEqual(mf.read(), before)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o444)
+
+    def test_lock_expiry_names_the_file_and_holder(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = join(workdir, 'mapping')
+            with mock.patch('sos.cleaner.mapfile.LOCK_TIMEOUT', 0.3), \
+                    MapFile(path).lock():
+                with self.assertRaises(MappingLockError) as crash:
+                    MapFile(path).commit({'ip_map': self._section({})})
+            self.assertIn(f'{path}.lock', str(crash.exception))
+            self.assertIn(f'PID {os.getpid()}', str(crash.exception))
+            self.assertFalse(os.path.exists(path))
+
+    def test_merge_ipv6_hosts_under_the_same_network(self):
+        theirs = self._section({
+            'fd53:1::/64': {'obfuscated': 'fd53:0:0:1::/64',
+                            'hosts': {'fd53:1::1': 'fd53:0:0:1::1'}},
+            'fd53:2::/64': {'obfuscated': 'fd53:0:0:2::/64', 'hosts': {}},
+        }, fallback=[])
+        ours = self._section({
+            'fd53:1::/64': {'obfuscated': 'fd53:0:0:1::/64',
+                            'hosts': {'fd53:1::1': 'fd53:0:0:1::9',
+                                      'fd53:1::2': 'fd53:0:0:1::2'}},
+            'fd53:2::/64': {'obfuscated': 'fd53:0:0:9::/64',
+                            'hosts': {'fd53:2::5': 'fd53:0:0:9::1'}},
+        }, fallback=[])
+        merged = merge_section(theirs, ours)['entries']
+        self.assertEqual(merged['fd53:1::/64']['hosts'], {
+            'fd53:1::1': 'fd53:0:0:1::1', 'fd53:1::2': 'fd53:0:0:1::2'})
+        # a network allocated differently keeps the disk's whole entry
+        self.assertEqual(merged['fd53:2::/64'], theirs['entries'][
+            'fd53:2::/64'])
+
+    def test_merge_container_lists_and_versions(self):
+        theirs = self._section({'10.0.0.0/2': '98.0.0.1/2'},
+                               fallback=['0.0.0.0/2'])
+        ours = self._section({'64.0.0.0/2': '98.0.0.2/2'},
+                             fallback=['64.0.0.0/2', '0.0.0.0/2'])
+        merged = merge_section(theirs, ours)
+        self.assertEqual(merged['fallback'], ['0.0.0.0/2', '64.0.0.0/2'])
+        self.assertEqual(len(merged['entries']), 2)
+        newer = dict(theirs, version=2)
+        self.assertEqual(merge_section(newer, ours), ours)
+        self.assertEqual(merge_section(None, ours), ours)

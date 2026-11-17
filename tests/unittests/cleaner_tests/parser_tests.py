@@ -18,6 +18,7 @@ from sos.cleaner.parsers.username_parser import SoSUsernameParser
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings import LineTokens
+from tests.unittests.cleaner_tests.cleaner_utils import _fold_in
 
 
 class CleanerParserTests(unittest.TestCase):
@@ -363,6 +364,15 @@ class CleanerParserTests(unittest.TestCase):
         line = 'notfoobar and foobars line'
         _test = self.kw_parser.parse_line(line)[0]
         self.assertEqual(line, _test)
+
+    def test_keyword_parser_concurrently_changed(self):
+        # a keyword self.kw_parser added in setUp reaches
+        # self.kw_parser_none when its section is folded in, as what a
+        # concurrent run wrote to the mapping file is
+        _fold_in(self.kw_parser_none.mapping, self.kw_parser.mapping)
+        line = 'this is my foobar test line'
+        _test = self.kw_parser_none.parse_line(line)[0]
+        self.assertNotEqual(line, _test)
 
     def test_ipv6_parser_strings(self):
         t1 = 'testing abcd:ef01::1234 as a compressed address'

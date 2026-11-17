@@ -8,7 +8,9 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import contextlib
 import hashlib
+import itertools
 import logging
 import re
 import os
@@ -20,6 +22,7 @@ import sys
 import tempfile
 import time
 
+from argparse import ArgumentTypeError
 from datetime import datetime
 from pwd import getpwuid
 
@@ -27,7 +30,7 @@ import sos.cleaner.preppers
 
 from sos import __version__
 from sos.component import SoSComponent
-from sos.cleaner.mapfile import MapFile
+from sos.cleaner.mapfile import MapFile, merge_section
 from sos.cleaner.engine.scan import Proposal, ScanResult, allocation_order
 from sos.cleaner.exceptions import (CleanerFatalError, EXIT_FAILED,
                                     EXIT_INCOMPLETE)
@@ -83,6 +86,29 @@ def _skipped_by_all(parsers, path):
     """
     return all(any(_skip.match(path) for _skip in _p.skip_patterns)
                for _p in parsers)
+
+
+def _added_keys(mapping, count):
+    """The keys ``mapping`` gained since its dataset held ``count``, which
+    are its last ones: a dataset only grows, by insertion.
+    """
+    return itertools.islice(reversed(mapping.dataset),
+                            max(len(mapping.dataset) - count, 0))
+
+
+def _dataset_sizes(parsers):
+    """``{map key: dataset size}`` of ``parsers``, for ``_added_keys()``."""
+    return {p.map_file_key: len(p.mapping.dataset) for p in parsers}
+
+
+def _job_count(value):
+    """The argparse type of ``--jobs``: a number of workers, at least one,
+    as with none nothing would be cleaned.
+    """
+    count = int(value)
+    if count < 1:
+        raise ArgumentTypeError('at least one worker process is needed')
+    return count
 
 
 def _prep_material(parsers, archive, prepper):
@@ -205,14 +231,33 @@ class SoSCleaner(SoSComponent):
     obfuscated counterpart mapped to them for ease of reference later on. This
     file should be kept private.
 
-    If obfuscation cannot be completed, because a worker fails, no
-    obfuscated archive is written and the command exits with status 4. 'sos
-    report --clean' and 'sos collect --clean' do not package the report in
-    that case either, and exit the same way. Status 3 means that something
-    was written, with items left as collected in it or a node's report left
-    out of it. A run canceled during obfuscation stops its workers and
-    exits with status 130, leaving its temporary directory in place and
-    naming it.
+    Unless --no-update is given, the --map-file is updated in rounds as the
+    run gives out values: one for the items read before the first archive is
+    scanned, one for each archive between its two passes, and one for each
+    later step that needs a new value, such as an archive's obfuscated name.
+    Each round holds a lock on FILE.lock, takes in the pairs other runs have
+    written to FILE since, gives values to the items still without one, and
+    writes FILE before releasing the lock. Runs sharing one mapping file
+    therefore never give one value to two items, and an item both runs find
+    gets one value. A run that cannot take the lock within five minutes fails
+    and names the process holding it.
+
+    With --dry-run, 'sos clean' finds the items and gives them values as a
+    real run would, writes that mapping beside where the archive would go as
+    <name>-proposed_map, and stops. Nothing in the target is changed, no
+    archive is written, and the --map-file is neither locked nor updated. The
+    proposed mapping loads through --map-file, and its dry_run entry lists
+    the items the run would add to each map and where each was first seen.
+    It holds every item found beside its value and should be kept private.
+
+    If obfuscation cannot be completed, because a worker fails or the lock
+    on the mapping file cannot be taken, no obfuscated archive is written
+    and the command exits with status 4. 'sos report --clean' and 'sos
+    collect --clean' do not package the report in that case either, and
+    exit the same way. Status 3 means that something was written, with
+    items left as collected in it or a node's report left out of it. A run
+    canceled during obfuscation stops its workers and exits with status
+    130, leaving its temporary directory in place and naming it.
 
     A mapping file written by an earlier release of sos, one without a
     top-level 'format' marker, is not loaded. It is kept beside itself as
@@ -220,9 +265,9 @@ class SoSCleaner(SoSComponent):
     a fresh mapping file is started, and a notice is logged, or printed
     when the file was named with --map-file. A file that cannot be parsed
     is kept as FILE.<timestamp>.malformed.bak in the same way. A run that
-    does not write the mapping file, with --no-update, makes no backup. A
-    file from a later release of sos is not loaded either, and is left as
-    it is: the run goes on without updating it.
+    does not write the mapping file, with --no-update or --dry-run, makes
+    no backup. A file from a later release of sos is not loaded either,
+    and is left as it is: the run goes on without updating it.
     """
 
     desc = "Obfuscate sensitive networking information in a report"
@@ -231,6 +276,7 @@ class SoSCleaner(SoSComponent):
         'archive_type': 'auto',
         'domains': [],
         'disable_parsers': [],
+        'dry_run': False,
         'skip_cleaning_files': [],
         'jobs': 4,
         'keywords': [],
@@ -246,6 +292,7 @@ class SoSCleaner(SoSComponent):
 
     def __init__(self, parser=None, args=None, cmdline=None, in_place=False,
                  hook_commons=None):
+        self.in_place = in_place
         if not in_place:
             # we are running `sos clean` directly
             super().__init__(parser, args, cmdline)
@@ -276,6 +323,10 @@ class SoSCleaner(SoSComponent):
         self.cleaner_mapping = self.map_file.sections
         # set by start_allocation() until finalize() or a fatal error
         self._started = False
+        # allocations are made in rounds that hold the mapping file's lock
+        # (see locked_round()); _round is the open one
+        self._rounds = False
+        self._round = None
         # worker processes of the archive being obfuscated
         self._workers = []
         # the private map as execute() wrote it, (path, sections)
@@ -283,13 +334,17 @@ class SoSCleaner(SoSComponent):
         # how many items pass two found, in any archive, that pass one had
         # not: report and collect read this for their exit status
         self.missed = 0
+        # the archives a dry run could not scan
+        self.unscanned = []
         # the reports of a nested target that could not be obfuscated and
         # were left out of what was written
         self.left_out = []
         # why each report that could not be obfuscated could not be
         self.report_errors = []
+        # where a dry run first saw the items it gave values, by the prepper
+        # stage or pass one, {key: {item: path}}
+        self.proposed = {}
         os.umask(0o77)
-        self.in_place = in_place
         self.hash_name = self.policy.get_preferred_hash_name()
 
         self.cleaner_md = self.manifest.components.add_section('cleaner')
@@ -335,6 +390,8 @@ class SoSCleaner(SoSComponent):
             globals()[cls_name](*parser_args)
             for cls_name in parser_names
         ]
+        # how much of each map the mapping file filled
+        self.loaded_sizes = _dataset_sizes(self.parsers)
         self.report_discarded_sections()
 
         self.archive_types = [
@@ -351,6 +408,14 @@ class SoSCleaner(SoSComponent):
 
         self.log_info(
             f"Cleaner initialized. From cmdline: {self.from_cmdline}")
+
+    @property
+    def dry_run(self):
+        """True for ``sos clean --dry-run``: scan, allocate and write the
+        proposed mapping, changing nothing else. Only ``sos clean`` reads
+        the option; report's own ``--dry-run`` is not the cleaner's.
+        """
+        return not self.in_place and bool(self.opts.dry_run)
 
     def _fmt_log_msg(self, msg, caller=None):
         return f"[cleaner{f':{caller}' if caller else ''}] {msg}"
@@ -398,8 +463,8 @@ class SoSCleaner(SoSComponent):
 
         map_file = MapFile(self.opts.map_file, log=self._map_file_log,
                            explicit=explicit,
-                           read_only=self.opts.no_update)
-        map_file.read()
+                           read_only=self.dry_run or self.opts.no_update)
+        map_file.read(locked=True)
         return map_file
 
     def _map_file_log(self, level, msg):
@@ -412,7 +477,8 @@ class SoSCleaner(SoSComponent):
 
     def report_discarded_sections(self):
         """Back the mapping file up once and say which sections the maps
-        could not load, so the user knows those maps start fresh.
+        could not load, so the user knows those maps start fresh. This
+        run's sections take their place in the file.
         """
         discarded = [p for p in self.parsers if p.mapping.section_discarded]
         if not discarded:
@@ -429,12 +495,15 @@ class SoSCleaner(SoSComponent):
                 f"the file as it is: {detail}"
             )
             return
+        for parser in discarded:
+            key = parser.map_file_key
+            self.map_file.replaced[key] = self.map_file.section(key)
         self._map_file_log(
             self.map_file.notice_level,
             f"Mapping file {self.map_file.path} was backed up to {backup} "
             f"because these sections could not be loaded and start fresh, "
-            f"so their obfuscation will not correlate with earlier runs: "
-            f"{detail}"
+            f"and this run's take their place in it, so their obfuscation "
+            f"will not correlate with earlier runs: {detail}"
         )
 
     def print_disclaimer(self):
@@ -486,12 +555,17 @@ third party.
                                default=[], dest='disable_parsers',
                                help=('Disable specific parsers, so that those '
                                      'elements are not obfuscated'))
+        clean_grp.add_argument('--dry-run', default=False,
+                               action='store_true', dest='dry_run',
+                               help=('Write the mapping obfuscation would '
+                                     'use, without changing the target or '
+                                     'updating the --map-file'))
         clean_grp.add_argument('--skip-cleaning-files', '--skip-masking-files',
                                action='extend', default=[],
                                dest='skip_cleaning_files',
                                help=('List of files to skip/ignore during '
                                      'cleaning. Globs are supported.'))
-        clean_grp.add_argument('-j', '--jobs', default=4, type=int,
+        clean_grp.add_argument('-j', '--jobs', default=4, type=_job_count,
                                help='Number of worker processes cleaning '
                                     'each archive')
         clean_grp.add_argument('--keywords', action='extend', default=[],
@@ -564,6 +638,7 @@ third party.
                     break
         if not _arc:
             return
+        _arc.read_only = self.dry_run
         self.main_archive = _arc
         self.report_paths.append(_arc)
         if _arc.is_nested:
@@ -601,10 +676,11 @@ third party.
         be unpacked, cleaned, and repacked and the final top-level archive will
         then be repacked as well.
 
-        If obfuscation can no longer be trusted, because a worker failed,
-        nothing more is written to the mapping file and the error is raised to
-        report or collect, which must not package what they have; `sos clean`
-        exits with ``EXIT_FAILED`` without producing an archive.
+        If obfuscation can no longer be trusted, because a worker failed
+        or the mapping file's lock could not be taken, nothing more is
+        written to the mapping file and the error is raised to report or
+        collect, which must not package what they have; `sos clean` exits
+        with ``EXIT_FAILED`` without producing an archive.
 
         Report and collect do not package after any other error either, nor
         when no report could be obfuscated, which is raised to them as the
@@ -662,6 +738,8 @@ third party.
         self.preload_all_archives_into_maps()
         self.generate_parser_item_regexes()
         self.obfuscate_report_paths()
+        if self.dry_run:
+            return self.end_dry_run()
 
         if not self.completed_reports:
             if self.in_place:
@@ -799,9 +877,16 @@ third party.
 
     def start_allocation(self):
         """From here on this run gives out values, in the parent process
-        only, and until ``finalize()``.
+        only, and until ``finalize()``. Where the run is to update the
+        mapping file, each is given inside a round on that file, see
+        ``locked_round()``.
         """
         self._started = True
+        if self.opts.map_file and not self.opts.no_update and \
+                not self.dry_run:
+            self._rounds = True
+            for parser in self.parsers:
+                parser.mapping.before_allocate = self._allocating
 
     def stop_allocation(self):
         """Write nothing more to the mapping file or the private map: for
@@ -836,19 +921,19 @@ third party.
         self._workers = []
 
     def finalize(self):
-        """Write the mapping file, and rewrite the private map if anything
-        was allocated after execute() wrote it, such as names first seen in
-        sos.log, the manifest or an archive name. Report, collect and clean
-        call this last; calling it again does nothing, and neither does
-        calling it after a fatal error or a cancel.
+        """Commit a round still open, and rewrite the private map if
+        anything was allocated after execute() wrote it, such as names
+        first seen in sos.log, the manifest or an archive name. Report,
+        collect and clean call this last; calling it again does nothing,
+        and neither does calling it after a fatal error or a cancel.
         """
         if not self._started:
             return
         try:
+            self._close_round()
             _map = self.compile_mapping_dict()
             if self.private_map and self.private_map[1] != _map:
                 self.rewrite_private_map(_map)
-            self.write_map_for_config(_map)
         finally:
             self.stop_allocation()
 
@@ -867,31 +952,139 @@ third party.
             self.log_error(f"Could not rewrite private map file "
                            f"{self.private_map[0]}: {err}")
 
+    @contextlib.contextmanager
+    def locked_round(self):
+        """Hold an allocation round around the block: lock the mapping
+        file, fold in what other runs committed to it, and when the block
+        ends write this run's maps into it and release the lock. Every value
+        this run commits is allocated in a round, so no two runs sharing
+        the file give one value to two items, and an item both runs see
+        keeps the value of the first to commit it. Without rounds, as with
+        ``--no-update``, or inside an open round, this does nothing.
+        """
+        if not self._rounds or self._round is not None:
+            yield
+            return
+        self._open_round()
+        try:
+            yield
+        except BaseException:
+            self._close_round(sys.exc_info())
+            raise
+        self._close_round()
+
+    @contextlib.contextmanager
+    def late_round(self):
+        """An obfuscate_file() or obfuscate_string() call. Its first
+        allocation, if any, opens a round (see ``_allocating()``), which is
+        committed when the call returns, so the lock is never held between
+        calls; a call that allocates nothing takes no lock.
+        """
+        if self._round is not None:
+            yield
+            return
+        try:
+            yield
+        except BaseException:
+            self._close_round(sys.exc_info())
+            raise
+        self._close_round()
+
+    def _allocating(self):
+        """Called by a map before it gives a new item a value: open a
+        round if none is, for the late call it is in to commit, or failing
+        that finalize().
+        """
+        if self._rounds and self._round is None:
+            self._open_round()
+
+    def _open_round(self):
+        stack = contextlib.ExitStack()
+        try:
+            disk = stack.enter_context(
+                self.map_file.round(self.compile_mapping_dict))
+        except OSError as err:
+            self._stop_rounds(err)
+            return
+        self._round = stack
+        try:
+            self.fold_in(disk)
+        except ValueError as err:
+            # release the lock without writing
+            self._close_round(sys.exc_info())
+            self._stop_rounds(err)
+        except BaseException:
+            self._close_round(sys.exc_info())
+            raise
+
+    def _close_round(self, exc_info=(None, None, None)):
+        """Commit the open round, if any, and release the lock; with an
+        exception in ``exc_info``, release it without writing anything.
+        """
+        stack, self._round = self._round, None
+        if stack is None:
+            return
+        try:
+            stack.__exit__(*exc_info)
+        except OSError as err:
+            self._stop_rounds(err)
+
+    def _stop_rounds(self, err):
+        """The mapping file cannot be locked or written, as for the default
+        file without root: go on without rounds and leave the file alone.
+        """
+        self.log_error(f"Could not update mapping config file "
+                       f"{self.map_file.path}: {err}")
+        self._rounds = False
+        for parser in self.parsers:
+            parser.mapping.before_allocate = None
+
+    def fold_in(self, disk):
+        """Take in the entries other runs committed to the mapping file
+        since this run read it, so this run's allocations avoid their
+        values and it uses theirs for an item both see. A value this run
+        has already given out is kept.
+
+        :param disk:    The file's sections, as read in the round
+        :type disk:     ``dict``
+
+        :raises ValueError: when a section another run left holds an entry
+                            its map cannot read
+        """
+        gained = {}
+        garbage = {}
+        for parser in self.parsers:
+            key = parser.map_file_key
+            held = parser.get_map_contents()
+            committed = disk.get(key)
+            if not isinstance(committed, dict) or \
+                    not isinstance(committed.get('entries'), dict) or \
+                    committed.get('version') != held.get('version'):
+                continue
+            # one this run could not load either, which it replaces
+            if key in self.map_file.replaced and \
+                    committed == self.map_file.replaced[key]:
+                continue
+            # the first section's entries win
+            merged = merge_section(held, committed)
+            if merged == held:
+                continue
+            try:
+                gained[key] = parser.mapping.fold_in(merged)
+            except ValueError as err:
+                garbage[key] = str(err)
+        if gained:
+            self.log_info(f"Took in entries other runs committed to "
+                          f"{self.map_file.path}: {gained}")
+        if garbage:
+            raise ValueError(f"sections changed by another run cannot be "
+                             f"loaded: {garbage}")
+
     def write_map_to_file(self, _map, path):
         """Write the mapping to a file on disk that is in the same location as
         the final archive(s).
         """
         return self.map_file.write(_map, path)
-
-    def write_map_for_config(self, _map):
-        """Write the mapping to the config file so that subsequent runs are
-        able to provide the same consistent mapping
-        """
-        if not self.opts.map_file or self.opts.no_update:
-            return
-        try:
-            if self.map_file.newer_format is not None:
-                raise OSError(
-                    f"{self.map_file.path} has mapping format "
-                    f"{self.map_file.newer_format}, newer than this release "
-                    f"writes")
-            os.makedirs(os.path.dirname(self.map_file.path) or '.',
-                        exist_ok=True)
-            self.write_map_to_file(_map, self.map_file.path)
-            self.log_debug(f"Wrote mapping to {self.map_file.path}")
-        except OSError as err:
-            self.log_error(f"Could not update mapping config file "
-                           f"{self.map_file.path}: {err}")
 
     def write_map_for_archive(self, _map):
         try:
@@ -957,7 +1150,7 @@ third party.
                 "archive.\n"
             )
             self.ui_log.info(msg)
-            if self.opts.keep_binary_files:
+            if self.opts.keep_binary_files and not self.dry_run:
                 self.ui_log.warning(
                     "WARNING: binary files that potentially contain "
                     "sensitive information will NOT be\n"
@@ -970,7 +1163,10 @@ third party.
                     "WARNING: No `openssl` command available. Replacing\n"
                     "`--treat-certificates` from `obfuscate` to `remove`."
                 )
-            if self.opts.treat_certificates == "obfuscate":
+            if self.dry_run:
+                # there is no final archive to warn about
+                pass
+            elif self.opts.treat_certificates == "obfuscate":
                 self.ui_log.warning(
                     "WARNING: certificate files that potentially contain "
                     "sensitive information will\n"
@@ -989,18 +1185,24 @@ third party.
                     "sensitive information will\n"
                     "be REMOVED in the final archive.\n"
                 )
+            clean = self.obfuscate_report
+            verb = 'Obfuscating'
+            if self.dry_run:
+                clean = self.propose_report
+                verb = 'Scanning'
             for report_path in self.report_paths:
-                self.ui_log.info(f"Obfuscating {report_path.archive_path}")
-                self.obfuscate_report(report_path)
+                self.ui_log.info(f"{verb} {report_path.archive_path}")
+                clean(report_path)
             # finally, obfuscate the nested archive if one exists
             if self.nested_archive:
-                if not self.completed_reports:
-                    # nothing is moved, removed or cleaned: execute()
-                    # fails the run with each report where it was
-                    return
-                self._drop_failed_archives()
-                self._replace_obfuscated_archives()
-                self.obfuscate_report(self.nested_archive)
+                if not self.dry_run:
+                    if not self.completed_reports:
+                        # nothing is moved, removed or cleaned: execute()
+                        # fails the run with each report where it was
+                        return
+                    self._drop_failed_archives()
+                    self._replace_obfuscated_archives()
+                clean(self.nested_archive)
         except KeyboardInterrupt:
             # a SIGINT sent to this process alone does not reach the workers
             self.stop_workers()
@@ -1095,6 +1297,7 @@ third party.
             for _file, content in files:
                 self.log_debug(f"Prepping {pname} parser with file {_file} "
                                f"from {archive.ui_name}")
+                sizes = _dataset_sizes([_parser])
                 for line in content.splitlines():
                     try:
                         _parser.parse_line(line)
@@ -1104,11 +1307,15 @@ third party.
                         self.log_debug(
                             f"Failed to prep {pname} map from {_file}: {err}"
                         )
+                self.note_first_seen([_parser], sizes, archive, path=_file)
             if map_items:
                 self.log_debug(f"Prepping {pname} mapping with items from "
                                f"{archive.ui_name}")
+                sizes = _dataset_sizes([_parser])
                 for item in map_items:
                     _parser.mapping.add(item)
+                self.note_first_seen([_parser], sizes, archive,
+                                     prepper=prepper.name)
 
             for ritem in regex_items:
                 _parser.mapping.add_regex_item(ritem)
@@ -1152,12 +1359,19 @@ third party.
             # -> .. . And check just those files till they exist.
             _file = 'var/log/audit/audit.log'
             n = 0
+            audit_parsers = [parser for _, _, parser in parser_audits_map]
             while True:
                 content = archive.get_file_content(_file)
                 if not content:
                     break
-                self._prep_audit_content(content, parser_audits_map,
-                                         _file)
+                sizes = _dataset_sizes(audit_parsers)
+                # the log was read without the mapping file's lock; a
+                # round opens only if it holds an item that needs a value
+                with self.late_round():
+                    self._prep_audit_content(content, parser_audits_map,
+                                             _file)
+                self.note_first_seen(audit_parsers, sizes, archive,
+                                     path=_file)
                 n += 1
                 _file = f'var/log/audit/audit.log.{n}'
 
@@ -1175,6 +1389,25 @@ third party.
                     f"Failed to prep content from {_file}: {err}"
                 )
 
+    def note_first_seen(self, parsers, sizes, archive, path=None,
+                        prepper=None):
+        """In a dry run, record where every key each of ``parsers`` gained
+        since ``sizes`` was first seen, unless the key already has a place:
+        the file ``path`` in ``archive``, or the list ``prepper`` gave.
+
+        :param sizes:   ``{map key: dataset size}`` from ``_dataset_sizes()``
+        :type sizes:    ``dict``
+        """
+        if not self.dry_run:
+            return
+        where = (os.path.join(archive.archive_name, path) if path else
+                 f"{archive.archive_name} ({prepper} prepper)")
+        for parser in parsers:
+            found = self.proposed.setdefault(parser.map_file_key, {})
+            for item in _added_keys(parser.mapping,
+                                    sizes[parser.map_file_key]):
+                found.setdefault(item, where)
+
     def preload_all_archives_into_maps(self):
         """Before doing the actual obfuscation, if we have multiple archives
         to obfuscate then we need to preload each of them into the mappings
@@ -1183,16 +1416,18 @@ third party.
         """
         self.log_info("Pre-loading all archives into obfuscation maps")
         # read first: fetching a file from a node's compressed tarball is
-        # slow
+        # slow, and the mapping file's lock, which keeps other runs
+        # waiting, is held only while the maps give out values
         prepped = [
             (prepper, archive,
              _prep_material(self.parsers, archive, prepper))
             for prepper in self.get_preppers()
             for archive in self.report_paths
         ]
-        # then pump it into the maps
-        for prepper, archive, found in prepped:
-            self._prepare_archive_with_prepper(archive, prepper, found)
+        with self.locked_round():
+            # then pump it into the maps
+            for prepper, archive, found in prepped:
+                self._prepare_archive_with_prepper(archive, prepper, found)
         self._prep_load_auditlogs()
         self.main_archive.set_parsers(self.parsers)
 
@@ -1215,7 +1450,8 @@ third party.
             start_time = datetime.now()
             arc_md.add_field('start_time', start_time)
             result = self.scan_report(archive)
-            self.allocate_round(result)
+            with self.locked_round():
+                self.allocate_round(result)
             archive.report_msg("Beginning obfuscation...")
 
             files_obfuscated_count = total_sub_count = removed_file_count = 0
@@ -1282,6 +1518,102 @@ third party.
                              f"{archive.archive_name}: {err}")
             self.report_errors.append(
                 f"{archive.archive_name}: {err.__class__.__name__}: {err}")
+
+    def propose_report(self, archive):
+        """A dry run's pass over one archive: pass one and the allocation
+        round, which commits nothing, then the removal of the archive's
+        extraction if it made one, so a collect archive has one node
+        extracted at a time. What the round gave new values is added to
+        ``self.proposed`` with where it was first seen, as a path that
+        starts with the archive's name.
+
+        :param archive:     The archive or directory to scan
+        :type archive:      ``SoSObfuscationArchive``
+        """
+        try:
+            result = self.scan_report(archive)
+            proposal = self.allocate_round(result)
+            for key, found in proposal.summary.items():
+                for item, path in found.items():
+                    self.proposed.setdefault(key, {}).setdefault(
+                        item, os.path.join(archive.archive_name, path))
+            archive.report_msg("Scan completed")
+        except CleanerFatalError:
+            archive.report_msg("Scan failed")
+            raise
+        except Exception as err:
+            self.ui_log.info("Exception while processing "
+                             f"{archive.archive_name}: {err}")
+            self.report_errors.append(
+                f"{archive.archive_name}: {err.__class__.__name__}: {err}")
+            self.unscanned.append(archive.archive_name)
+        finally:
+            # only an extraction into the tmp dir, never a directory target
+            if archive.is_extracted and \
+                    archive.extracted_path != archive.archive_path:
+                archive.remove_extracted_path()
+
+    def end_dry_run(self):
+        """Write the proposed mapping beside where the private map would
+        go: every map's section as a real run would leave it, which loads
+        through ``--map-file``, and a ``dry_run`` summary, which the loader
+        drops. Per map, the summary counts the items the run adds to the
+        mapping and gives where each was first seen: a file pass one or the
+        prepper stage read, as a path that starts with the archive's name,
+        or the archive and the prepper whose own list gave it, such as the
+        system hostname, ``etc/hosts`` or ``--domains``.
+
+        :returns:   The proposed mapping's path
+        :rtype:     ``str``
+        """
+        path = os.path.join(
+            self.sys_tmp,
+            self.obfuscate_string(f"{self.arc_name}-proposed_map")
+        )
+        sections = self.compile_mapping_dict()
+        summary = {}
+        for parser in self.parsers:
+            key = parser.map_file_key
+            # every allocation of a dry run is made in this process
+            new = list(itertools.islice(parser.mapping.dataset,
+                                        self.loaded_sizes[key], None))
+            if new:
+                found = self.proposed.get(key, {})
+                summary[key] = {
+                    'count': len(new),
+                    'first_seen': {item: found.get(item) for item in new},
+                }
+        self.map_file.write(sections, path, extra={'dry_run': summary})
+        self.finalize()
+
+        self.ui_log.info(
+            "\nDry run complete: nothing in the target was changed and the "
+            "mapping file was not updated.\n"
+        )
+        if summary:
+            counts = ', '.join(f"{key} {found['count']}"
+                               for key, found in summary.items())
+            self.ui_log.info(f"Items given new values: {counts}\n")
+        else:
+            self.ui_log.info("No items needed new values.\n")
+        self.ui_log.info(
+            f"The proposed mapping is available at\n\t{path}\n\n"
+            "It holds every item found beside its obfuscated value: keep "
+            "it private."
+        )
+        if self.unscanned:
+            self.ui_error(
+                f"\n{len(self.unscanned)} of {len(self.report_paths)} "
+                f"archives could not be scanned, so the proposed mapping "
+                f"leaves out what they hold: {', '.join(self.unscanned)}"
+            )
+        if not self.in_place:
+            self.cleanup()
+        if self.unscanned:
+            # nothing was obfuscated, so not one of the cleaner's own
+            # statuses: the dry run did not do all of its job
+            self._exit(1)
+        return path
 
     def rename_nodes(self, archive, misses):
         """The renames pass two leaves to the parent: directory names and
@@ -1364,7 +1696,8 @@ third party.
                           _arc_worker)
         self._workers = pool.processes
         try:
-            for _ in range(self.opts.jobs):
+            # a count below one can still come from a configuration file
+            for _ in range(max(self.opts.jobs, 1)):
                 pool.start_worker()
         except OSError as err:
             self.stop_workers()
@@ -1490,7 +1823,8 @@ third party.
         :param result:  What pass one found
         :type result:   ``ScanResult``
 
-        :returns:   The maps after the round, and what it allocated
+        :returns:   The maps after the round, and every key it added with
+                    where the candidate that added it was first seen
         :rtype:     ``Proposal``
         """
         maps = {p.map_file_key: p.mapping for p in self.parsers}
@@ -1499,12 +1833,16 @@ third party.
             mapping = maps.get(key)
             if mapping is None or mapping.candidate(item) is None:
                 continue
-            if mapping.get(item) != item:
-                summary.setdefault(key, {})[item] = result.items[key][item][0]
+            count = len(mapping.dataset)
+            mapping.get(item)
+            for new in _added_keys(mapping, count):
+                summary.setdefault(key, {}).setdefault(
+                    new, result.items[key][item][0])
         return Proposal(self.compile_mapping_dict(), summary)
 
     def obfuscate_file(self, filename):
-        self.main_archive.obfuscate_arc_file(filename)
+        with self.late_round():
+            self.main_archive.obfuscate_arc_file(filename)
 
     def obfuscate_symlinks(self, archive):
         """Iterate over symlinks in the archive and obfuscate their names.
@@ -1584,13 +1922,14 @@ third party.
     # TODO: this is a duplicate method from SoSObfuscationArchive but we can't
     # easily remove either of them..?
     def obfuscate_string(self, string_data):
-        for parser in self.parsers:
-            try:
-                string_data = parser.parse_string_for_keys(string_data)
-            except CleanerFatalError:
-                raise
-            except Exception as err:
-                self.log_info(f"Error obfuscating string data: {err}")
+        with self.late_round():
+            for parser in self.parsers:
+                try:
+                    string_data = parser.parse_string_for_keys(string_data)
+                except CleanerFatalError:
+                    raise
+                except Exception as err:
+                    self.log_info(f"Error obfuscating string data: {err}")
         return string_data
 
     def write_stats_to_manifest(self):

@@ -6,11 +6,15 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import argparse
+import io
 import json
 import multiprocessing
 import os
+import shutil
 import signal
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -27,13 +31,237 @@ from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.mappings.username_map import SoSUsernameMap
-from tests.unittests.cleaner_tests.cleaner_utils import _in_place_cleaner
+from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
+                                                         _certificate_to_text,
+                                                         _in_place_cleaner)
 
 
 def _stubborn_worker(ready):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     ready.set()
     time.sleep(60)
+
+
+class DryRunTests(_ArchiveFixture, unittest.TestCase):
+    """sos clean --dry-run scans and allocates as a real run does, writes
+    the mapping that run would use, and changes nothing else."""
+
+    FILES = dict(_ArchiveFixture.FILES, **{'boot/blob.bin': 'x\x00\x01'})
+
+    def _run(self, workdir, target, dry, **opts):
+        """Run a cleaner on ``target`` as sos clean would, ``dry`` or not;
+        return the cleaner and the proposed or private map's path."""
+        patcher = mock.patch.object(SoSCleaner, 'dry_run', return_value=dry,
+                                    new_callable=mock.PropertyMock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        opts.setdefault('domains', ['example.com'])
+        cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                       quiet=True, **opts)
+        cleaner.set_target_path(target)
+        with mock.patch.object(DataDirArchive, 'certificate_text',
+                               return_value=self.CERT_TEXT), \
+                mock.patch.object(DataDirArchive, 'certificate_to_text',
+                                  _certificate_to_text):
+            path = cleaner.execute()
+            if not dry:
+                path = path[0]
+                cleaner.finalize()
+        patcher.stop()
+        return cleaner, path
+
+    @staticmethod
+    def _load(path):
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+
+    @staticmethod
+    def _sections(content):
+        return content['maps']
+
+    def test_dry_run_changes_nothing_and_proposes_a_mapping(self):
+        workdir, root = self._fixture(self.FILES)
+        # a real run as non-root would make these writable
+        os.chmod(join(root, 'etc/hosts'), 0o444)
+        os.chmod(join(root, 'etc/pki'), 0o555)
+        self.addCleanup(os.chmod, join(root, 'etc/pki'), 0o700)
+        before = self._snapshot(root)
+        _, path = self._run(join(workdir, 'run'), root, dry=True)
+        self.assertEqual(self._snapshot(root), before)
+        # no mapping file and no lock
+        self.assertEqual(os.listdir(join(workdir, 'run', 'cleaner')), [])
+        self.assertTrue(path.endswith('-proposed_map'))
+        proposal = self._load(path)
+        self.assertEqual(proposal['format'], FORMAT)
+        hosts = proposal['maps']['hostname_map']['entries']
+        self.assertNotIn('crash-override', hosts['crash-override.example.com'])
+        found = proposal['dry_run']['hostname_map']
+        self.assertEqual(found['count'], len(found['first_seen']))
+        self.assertEqual(sorted(found['first_seen']), sorted(hosts))
+        self.assertNotIn(None, found['first_seen'].values())
+        for item, where in (
+                ('zero-cool.example.com', 'etc/pki/tls/certs/site.pem'),
+                ('acid-burn.example.com',
+                 'var/log/remote/acid-burn.example.com')):
+            self.assertEqual(found['first_seen'][item],
+                             f"sosreport-fixture/{where}")
+        # the hostname prepper's own list, from etc/hosts and --domains,
+        # gave these their values before pass one
+        for item in ('crash-override.example.com', 'crash-override',
+                     'example.com'):
+            self.assertEqual(found['first_seen'][item],
+                             'sosreport-fixture (hostname prepper)')
+        addresses = proposal['dry_run']['ip_map']['first_seen']
+        # a network is seen where the address that made it is
+        self.assertEqual(
+            addresses['10.0.0.0/24'], addresses['10.0.0.5/24'])
+
+    def test_relative_target_under_a_directory_is_cleaned(self):
+        for dry in (True, False):
+            with self.subTest(dry=dry):
+                workdir, root = self._fixture(self.FILES)
+                # as 'sos clean somewhere/sosreport-fixture'
+                self.addCleanup(os.chdir, os.getcwd())
+                os.chdir(os.path.dirname(workdir))
+                target = os.path.relpath(root)
+                self.assertEqual(os.path.dirname(target),
+                                 os.path.basename(workdir))
+                cleaner, path = self._run(join(workdir, 'run'), target, dry)
+                self.assertEqual(cleaner.unscanned, [])
+                addresses = self._load(path)['maps']['ip_map']['entries']
+                self.assertIn('10.0.0.5/24', addresses)
+                self.assertEqual(len(cleaner.completed_reports), int(not dry))
+
+    def test_dry_run_says_what_it_could_not_scan(self):
+        workdir, root = self._fixture(self.FILES)
+        with mock.patch.object(SoSCleaner, 'scan_report',
+                               side_effect=OSError('hack the planet')), \
+                self.assertLogs('sos_ui', level='ERROR') as logs:
+            with self.assertRaises(SystemExit) as err:
+                self._run(join(workdir, 'run'), root, dry=True)
+        self.assertEqual(err.exception.code, 1)
+        self.assertIn('1 of 1 archives could not be scanned', logs.output[0])
+        self.assertIn('sosreport-fixture', logs.output[0])
+        # what the preppers found was still proposed
+        proposed = [name for name in os.listdir(join(workdir, 'run'))
+                    if name.endswith('-proposed_map')]
+        self.assertEqual(len(proposed), 1)
+
+    def test_proposal_is_the_private_map_of_a_real_run(self):
+        dry_dir, dry_root = self._fixture(self.FILES)
+        real_dir, real_root = self._fixture(self.FILES)
+        _, proposed = self._run(join(dry_dir, 'run'), dry_root, dry=True)
+        _, private = self._run(join(real_dir, 'run'), real_root, dry=False)
+        self.assertEqual(self._sections(self._load(proposed)),
+                         self._sections(self._load(private)))
+
+    def test_proposal_loads_through_map_file(self):
+        dry_dir, dry_root = self._fixture(self.FILES)
+        real_dir, real_root = self._fixture(self.FILES)
+        _, proposed = self._run(join(dry_dir, 'run'), dry_root, dry=True)
+        sections = self._sections(self._load(proposed))
+        cleaner, private = self._run(join(real_dir, 'run'), real_root,
+                                     dry=False, map_file=proposed)
+        self.assertNotIn('dry_run', cleaner.cleaner_mapping)
+        # nothing new to allocate: the real run used the proposed values
+        self.assertEqual(self._sections(self._load(private)), sections)
+        self.assertNotIn('dry_run', self._load(private))
+        # the real run's rounds rewrote the file it was given without it
+        self.assertNotIn('dry_run', self._load(proposed))
+
+    def test_summary_lists_only_items_new_to_the_mapping(self):
+        workdir, root = self._fixture({
+            'etc/hosts': '10.0.0.1 cereal.example.com\n',
+            'var/log/net.log': 'peer fd12:3456:789a::5 and '
+                               'fd12:3456:789a::9 up\n'})
+        mapping = join(workdir, 'mapping')
+        known = SoSIPv6Map()
+        known.get('fd12:3456:789a::5')
+        hosts = SoSHostnameMap()
+        hosts.add('example.com')
+        hosts.add('cereal.example.com')
+        MapFile(mapping).write({'ipv6_map': known.export_section(),
+                                'hostname_map': hosts.export_section()})
+        _, path = self._run(join(workdir, 'run'), root, dry=True,
+                            map_file=mapping)
+        summary = self._load(path)['dry_run']
+        # a new host in a network the file holds is new
+        self.assertEqual(summary['ipv6_map'], {'count': 1, 'first_seen': {
+            'fd12:3456:789a::9': 'sosreport-fixture/var/log/net.log'}})
+        self.assertNotIn('hostname_map', summary)
+        self.assertIn('10.0.0.1', summary['ip_map']['first_seen'])
+
+    def test_dry_run_leaves_unloadable_sections_alone(self):
+        workdir, root = self._fixture({'etc/hosts': '10.0.0.1 phreak\n'})
+        mapping = join(workdir, 'mapping')
+        content = json.dumps({'format': FORMAT, 'maps': {'hostname_map': {
+            'version': 99, 'entries': {'phreak.example.com': 'host0'}}}})
+        with open(mapping, 'w', encoding='utf-8') as f:
+            f.write(content)
+        with self.assertLogs('sos_ui', level='WARNING') as logs:
+            self._run(join(workdir, 'run'), root, dry=True, map_file=mapping)
+        self.assertTrue(any('start fresh in this run' in line
+                            for line in logs.output))
+        self.assertEqual(sorted(os.listdir(workdir)),
+                         ['mapping', 'run', 'sosreport-fixture'])
+        with open(mapping, encoding='utf-8') as f:
+            self.assertEqual(f.read(), content)
+
+    @staticmethod
+    def _tar(source, dest):
+        with tarfile.open(dest, 'w:xz') as tar:
+            tar.add(source, arcname=os.path.basename(source))
+        shutil.rmtree(source)
+
+    def test_collect_archive_extracts_one_node_at_a_time(self):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        outer = join(workdir, 'sos-collector-gibson')
+        for node, line in (('acidburn', '10.0.0.2 acidburn.example.com'),
+                           ('zerocool', '10.0.0.3 zerocool.example.com')):
+            root = join(workdir, f"sosreport-{node}")
+            os.makedirs(join(root, 'etc'))
+            with open(join(root, 'etc/hosts'), 'w', encoding='utf-8') as f:
+                f.write(f"{line}\n")
+            os.makedirs(outer, exist_ok=True)
+            self._tar(root, join(outer, f"sosreport-{node}.tar.xz"))
+        os.makedirs(join(outer, 'sos_logs'))
+        with open(join(outer, 'sos_logs/sos.log'), 'w',
+                  encoding='utf-8') as f:
+            f.write('collected from the-plague.example.com\n')
+        target = f"{outer}.tar.xz"
+        self._tar(outer, target)
+        with open(target, 'rb') as f:
+            before = f.read()
+
+        # where archives are extracted
+        tmp = join(workdir, 'run', 'tmp', 'cleaner')
+        extracted = []
+        scan = SoSCleaner.scan_report
+
+        def scan_noting_extractions(cleaner, archive):
+            result = scan(cleaner, archive)
+            extracted.append(sorted(d for d in os.listdir(tmp)
+                                    if d.startswith('sosreport-')))
+            return result
+        with mock.patch.object(SoSCleaner, 'scan_report',
+                               scan_noting_extractions):
+            _, path = self._run(join(workdir, 'run'), target, dry=True)
+        self.assertEqual(sorted(map(len, extracted)), [0, 1, 1])
+        self.assertEqual(sorted(sum(extracted, [])),
+                         ['sosreport-acidburn', 'sosreport-zerocool'])
+        self.assertEqual([d for d in os.listdir(tmp) if d.startswith('sos')],
+                         [])
+        with open(target, 'rb') as f:
+            self.assertEqual(f.read(), before)
+        first_seen = self._load(path)['dry_run']['hostname_map']['first_seen']
+        # the hostname prepper reads etc/hosts itself
+        self.assertEqual(first_seen['acidburn.example.com'],
+                         'sosreport-acidburn (hostname prepper)')
+        self.assertEqual(first_seen['zerocool.example.com'],
+                         'sosreport-zerocool (hostname prepper)')
+        self.assertEqual(first_seen['the-plague.example.com'],
+                         'sos-collector-gibson/sos_logs/sos.log')
 
 
 class CleanerLifetimeTests(unittest.TestCase):
@@ -215,15 +443,6 @@ class CleanerLifetimeTests(unittest.TestCase):
                              words.dataset)
             cleaner.finalize()
 
-    def test_no_update_writes_nothing_beside_the_mapping_file(self):
-        with tempfile.TemporaryDirectory() as workdir:
-            cleaner, parsers = self._cleaner(workdir, no_update=True)
-            fake = parsers['ip_map'].mapping.get('10.13.37.1')
-            self.assertNotEqual(fake, '10.13.37.1')
-            cleaner.finalize()
-            self.assertEqual(os.listdir(join(workdir, 'cleaner')), [])
-            self.assertEqual(self._caches(workdir), [])
-
     @staticmethod
     def _target(workdir):
         target = join(workdir, 'target')
@@ -251,6 +470,25 @@ class CleanerLifetimeTests(unittest.TestCase):
             # only the worker given the one file fails
             self.assertIn('1 of 2 workers failed', str(err.exception))
             self.assertEqual(cleaner.completed_reports, [])
+
+    def test_job_count_below_one_is_refused_or_raised_to_one(self):
+        parser = argparse.ArgumentParser()
+        SoSCleaner.add_parser_options(parser)
+        self.assertEqual(parser.parse_args(['-j', '2', 'gibson']).jobs, 2)
+        for count in ('0', '-1', 'none'):
+            with self.subTest(count=count), \
+                    mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+                with self.assertRaises(SystemExit):
+                    parser.parse_args(['-j', count, 'gibson'])
+                self.assertIn('--jobs', err.getvalue())
+        # a count from a configuration file, or from report's --threads
+        with tempfile.TemporaryDirectory() as workdir:
+            target = self._target(workdir)
+            cleaner, _ = self._cleaner(workdir, jobs=0, quiet=True)
+            cleaner.obfuscate_report(self._archive(cleaner, target))
+            self.assertEqual(len(cleaner.completed_reports), 1)
+            with open(join(target, 'ifcfg-eth0'), encoding='utf-8') as f:
+                self.assertNotIn('10.20.30.40', f.read())
 
     def test_worker_that_stops_without_a_result_fails_the_archive(self):
         with tempfile.TemporaryDirectory() as workdir:

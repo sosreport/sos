@@ -6,18 +6,31 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import fcntl
 import json
+import multiprocessing
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from ipaddress import ip_address, ip_network
 from os.path import join
+from unittest import mock
 
+from sos.cleaner import SoSCleaner
+from sos.cleaner.mapfile import MapFile, FORMAT
+from sos.cleaner.archives.generic import DataDirArchive
+from sos.cleaner.mappings.ip_map import SoSIPMap
+from sos.cleaner.mappings.mac_map import SoSMacMap
+from sos.cleaner.mappings.hostname_map import SoSHostnameMap
+from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.engine.scan import ScanResult, allocation_order
-from tests.unittests.cleaner_tests.cleaner_utils import _ArchiveFixture
+from sos.cleaner.archives.sos import SoSReportArchive
+from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
+                                                         _in_place_cleaner)
 
 
 class AllocationRoundTests(_ArchiveFixture, unittest.TestCase):
@@ -121,3 +134,383 @@ print(json.dumps(mapping.dataset, sort_keys=True))
             outputs.add(proc.stdout.strip().splitlines()[-1])
         self.assertEqual(len(outputs), 1)
         self.assertEqual(len(json.loads(outputs.pop())), 7)
+
+
+class LockedRoundTests(unittest.TestCase):
+    """Every value a run commits is allocated in a round that holds the
+    mapping file's lock and first takes in what other runs committed, so
+    runs sharing the file never give one value to two items."""
+
+    def _workdir(self):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        return workdir
+
+    @staticmethod
+    def _write(root, files):
+        for name, content in files.items():
+            os.makedirs(os.path.dirname(join(root, name)), exist_ok=True)
+            with open(join(root, name), 'w', encoding='utf-8') as f:
+                f.write(content)
+
+    @staticmethod
+    def _entries(path):
+        with open(path, encoding='utf-8') as mf:
+            content = json.load(mf)['maps']
+        return {key: content[key]['entries']
+                for key in ('hostname_map', 'ip_map', 'mac_map')}
+
+    def test_fold_in_avoids_and_learns_values_other_runs_committed(self):
+        other = {'hostname_map': SoSHostnameMap(), 'ip_map': SoSIPMap(),
+                 'mac_map': SoSMacMap(), 'keyword_map': SoSKeywordMap()}
+        theirs = (('hostname_map', 'example.com'),
+                  ('hostname_map', 'acidburn.example.com'),
+                  ('ip_map', '10.0.0.9'), ('mac_map', '52:54:00:00:00:09'),
+                  ('keyword_map', 'ellingson'))
+        for key, item in theirs:
+            other[key].add(item)
+        cleaner, parsers = _in_place_cleaner(self, self._workdir(),
+                                             no_update=True)
+        cleaner.fold_in({k: m.export_section() for k, m in other.items()})
+        for key, item in theirs:
+            self.assertEqual(parsers[key].mapping.dataset[item],
+                             other[key].dataset[item])
+        for key, item in (('hostname_map', 'zerocool.example.com'),
+                          ('ip_map', '10.0.0.8'),
+                          ('mac_map', '52:54:00:00:00:08'),
+                          ('keyword_map', 'plague')):
+            with self.subTest(key=key):
+                value = parsers[key].mapping.get(item)
+                self.assertNotEqual(value, item)
+                self.assertNotIn(value, other[key].dataset.values())
+
+    def test_a_file_that_could_not_be_backed_up_is_never_rewritten(self):
+        workdir = self._workdir()
+        shared = join(workdir, 'shared_mapping')
+        legacy = json.dumps({'hostname_map': {'plague.ellingson.net': 'h0'}})
+        with open(shared, 'w', encoding='utf-8') as mf:
+            mf.write(legacy)
+        denied = PermissionError(13, 'Permission denied')
+        with mock.patch('sos.cleaner.mapfile.os.open', side_effect=denied):
+            cleaner, parsers = _in_place_cleaner(self, workdir,
+                                                 map_file=shared)
+        with self.assertLogs('sos', level='ERROR') as logs:
+            with cleaner.locked_round():
+                value = parsers['ip_map'].mapping.get('10.0.0.8')
+        # the run goes on, and writing the file would lose what it holds
+        self.assertNotEqual(value, '10.0.0.8')
+        self.assertIn('could not be backed up', logs.output[0])
+        with open(shared, encoding='utf-8') as mf:
+            self.assertEqual(mf.read(), legacy)
+        self.assertFalse(os.path.exists(f"{shared}.lock"))
+
+    def test_fold_in_of_an_unreadable_section_stops_rounds(self):
+        workdir = self._workdir()
+        shared = join(workdir, 'shared_mapping')
+        cleaner, parsers = _in_place_cleaner(self, workdir, map_file=shared)
+        with cleaner.locked_round():
+            mine = parsers['ip_map'].mapping.get('10.0.0.8')
+            word = parsers['keyword_map'].mapping.get('ellingson')
+        with open(shared, encoding='utf-8') as mf:
+            content = json.load(mf)
+        # as edited by hand between two rounds of this run
+        content['maps']['ip_map']['entries']['10.0.0.9'] = None
+        content['maps']['keyword_map']['entries']['plague'] = \
+            'obfuscatedword9'
+        with open(shared, 'w', encoding='utf-8') as mf:
+            json.dump(content, mf)
+        with self.assertLogs('sos', level='ERROR') as logs:
+            with cleaner.locked_round():
+                other = parsers['ip_map'].mapping.get('10.0.0.7')
+        self.assertIn('cannot be loaded', logs.output[0])
+        self.assertIn('ip_map', logs.output[0])
+        # the run goes on with its own maps and leaves the file alone
+        self.assertEqual(parsers['ip_map'].mapping.get('10.0.0.8'), mine)
+        self.assertNotIn(other, ('10.0.0.7', mine))
+        self.assertEqual(parsers['keyword_map'].mapping.get('ellingson'),
+                         word)
+        # a section that could be read was still taken in
+        self.assertEqual(parsers['keyword_map'].mapping.get('plague'),
+                         'obfuscatedword9')
+        with cleaner.locked_round():
+            parsers['ip_map'].mapping.get('10.0.0.6')
+        with open(shared, encoding='utf-8') as mf:
+            self.assertEqual(json.load(mf), content)
+        # and the lock is not left held: an exclusive lock taken without
+        # blocking (LOCK_EX | LOCK_NB) would raise if it were
+        with open(f'{shared}.lock', 'r+', encoding='utf-8') as lockf:
+            fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_a_section_with_an_unreadable_entry_is_replaced_once(self):
+        workdir = self._workdir()
+        shared = join(workdir, 'shared_mapping')
+        # as edited by hand before this run
+        maps = {
+            'ip_map': {'version': SoSIPMap.version,
+                       'entries': {'10.0.0.9': None}},
+            'keyword_map': {'version': SoSKeywordMap.version,
+                            'entries': {'gibson': 'obfuscatedword4'}},
+        }
+        with open(shared, 'w', encoding='utf-8') as mf:
+            json.dump({'format': FORMAT, 'maps': maps}, mf)
+        cleaner, parsers = _in_place_cleaner(self, workdir, map_file=shared)
+        self.assertTrue(parsers['ip_map'].mapping.section_discarded)
+        with mock.patch.object(cleaner, 'log_error') as log_error:
+            with cleaner.locked_round():
+                mine = parsers['ip_map'].mapping.get('10.0.0.8')
+        log_error.assert_not_called()
+        with open(shared, encoding='utf-8') as mf:
+            maps = json.load(mf)['maps']
+        self.assertNotIn('10.0.0.9', json.dumps(maps['ip_map']))
+        self.assertEqual(maps['keyword_map']['entries']['gibson'],
+                         'obfuscatedword4')
+        # the next run loads the whole file, and backs nothing up
+        _, again = _in_place_cleaner(self, join(workdir, 'again'),
+                                     map_file=shared)
+        self.assertFalse(again['ip_map'].mapping.section_discarded)
+        self.assertEqual(again['ip_map'].mapping.get('10.0.0.8'), mine)
+        self.assertEqual(
+            len([f for f in os.listdir(workdir) if f.endswith('.bak')]), 1)
+
+    def test_fold_in_keeps_values_this_run_gave_out(self):
+        cleaner, parsers = _in_place_cleaner(self, self._workdir(),
+                                             no_update=True)
+        words = parsers['keyword_map'].mapping
+        mine = words.get('ellingson')
+        cleaner.fold_in({'keyword_map': {
+            'version': SoSKeywordMap.version,
+            'entries': {'ellingson': 'obfuscatedword7',
+                        'plague': 'obfuscatedword3'}}})
+        self.assertEqual(words.get('ellingson'), mine)
+        self.assertEqual(words.get('plague'), 'obfuscatedword3')
+        self.assertNotIn(words.get('cereal'), (mine, 'obfuscatedword3'))
+
+    def _run(self, workdir, name, shared, events, delay):
+        """One run of sos clean as report and collect drive it, in a
+        forked process; the delayed run holds its archive's round open."""
+        cleaner, _ = _in_place_cleaner(
+            self, join(workdir, name), start=False, map_file=shared, jobs=2,
+            quiet=True, domains=['example.com'])
+        cleaner.set_target_path(join(workdir, name, 'target'))
+        allocated, ready = events
+        if delay:
+            ready.wait(60)
+            allocate = SoSCleaner.allocate_round
+
+            def slow(this, result):
+                proposal = allocate(this, result)
+                allocated.set()
+                time.sleep(delay)
+                return proposal
+            with mock.patch.object(SoSCleaner, 'allocate_round', slow):
+                cleaner.execute()
+        else:
+            # this run has read the file; it starts once the other has
+            # allocated and not yet committed
+            ready.set()
+            allocated.wait(60)
+            cleaner.execute()
+        cleaner.finalize()
+
+    def test_concurrent_runs_never_share_a_value(self):
+        workdir = self._workdir()
+        shared = join(workdir, 'shared', 'mapping')
+        runs = {
+            'zero': ('10.0.0.2 zerocool.example.com\n', '52:54:00:00:00:0a'),
+            'acid': ('10.0.0.3 acidburn.example.com\n', '52:54:00:00:00:0b'),
+        }
+        for name, (host, mac) in runs.items():
+            self._write(join(workdir, name, 'target'), {
+                'etc/hosts': '10.0.0.1 gibson.example.com\n' + host,
+                'ip_addr': f"link/ether {mac} brd\n"})
+        events = (multiprocessing.Event(), multiprocessing.Event())
+        procs = [multiprocessing.Process(target=self._run, args=(
+            workdir, name, shared, events, delay))
+            for name, delay in (('zero', 1.5), ('acid', 0))]
+        for proc in procs:
+            proc.start()
+        for proc in procs:
+            proc.join(120)
+            self.assertEqual(proc.exitcode, 0)
+        private = {}
+        for name in runs:
+            found = [f for f in os.listdir(join(workdir, name))
+                     if f.endswith('private_map')]
+            self.assertEqual(len(found), 1)
+            private[name] = self._entries(join(workdir, name, found[0]))
+        on_disk = self._entries(shared)
+        for key in on_disk:
+            with self.subTest(key=key):
+                reals = {}
+                for entries in private.values():
+                    for real, fake in entries[key].items():
+                        reals.setdefault(fake, set()).add(real)
+                        # every value a run used is in the shared file
+                        self.assertEqual(on_disk[key].get(real), fake)
+                self.assertEqual(
+                    [fake for fake, items in reals.items() if len(items) > 1],
+                    [])
+        for key, item in (('hostname_map', 'gibson.example.com'),
+                          ('ip_map', '10.0.0.1')):
+            self.assertEqual(private['zero'][key][item],
+                             private['acid'][key][item])
+        # the second run took in what the first committed
+        self.assertIn('zerocool.example.com', private['acid']['hostname_map'])
+
+    def _late_cleaner(self, workdir):
+        cleaner, parsers = _in_place_cleaner(self, workdir, start=False)
+        parsers['hostname_map'].mapping.add('example.com')
+        cleaner.start_allocation()
+        root = join(workdir, 'report')
+        self._write(root, {'sos_logs/sos.log':
+                           'connected to acidburn.example.com\n'})
+        cleaner.main_archive = DataDirArchive(root, cleaner.tmpdir, False,
+                                              'keep')
+        cleaner.main_archive.extract()
+        cleaner.main_archive.set_parsers(cleaner.parsers)
+        return cleaner, parsers, root
+
+    def test_late_call_commits_its_round(self):
+        workdir = self._workdir()
+        cleaner, parsers, root = self._late_cleaner(workdir)
+        lock_path = f"{cleaner.opts.map_file}.lock"
+        with mock.patch.object(MapFile, 'lock', autospec=True,
+                               side_effect=MapFile.lock) as lock:
+            self.assertEqual(cleaner.obfuscate_string('nothing to see'),
+                             'nothing to see')
+            self.assertEqual(lock.call_count, 0)
+            name = cleaner.obfuscate_string('report of gibson.example.com')
+            cleaner.obfuscate_file(join(root, 'sos_logs/sos.log'))
+            self.assertEqual(lock.call_count, 2)
+        # committed when each call returned, and the lock is free
+        hosts = self._entries(cleaner.opts.map_file)['hostname_map']
+        self.assertEqual(name, f"report of {hosts['gibson.example.com']}")
+        with open(join(root, 'sos_logs/sos.log'), encoding='utf-8') as f:
+            self.assertEqual(
+                f.read(),
+                f"connected to {hosts['acidburn.example.com']}\n")
+        # an exclusive lock taken without blocking (LOCK_EX | LOCK_NB)
+        # would raise if the lock were still held
+        with open(lock_path, 'rb') as lockf:
+            fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertIsNone(cleaner._round)  # pylint: disable=W0212
+        cleaner.finalize()
+        self.assertEqual(
+            parsers['hostname_map'].mapping.get('gibson.example.com'),
+            hosts['gibson.example.com'])
+
+    def test_an_fqdn_brings_its_domain_and_short_name_in_one_round(self):
+        workdir = self._workdir()
+        cleaner, parsers = _in_place_cleaner(self, workdir, start=False)
+        hosts = parsers['hostname_map'].mapping
+        hosts.add('example.com')
+        cleaner.start_allocation()
+        with mock.patch.object(MapFile, 'lock', autospec=True,
+                               side_effect=MapFile.lock) as lock:
+            fqdn = hosts.get('acidburn.lab.example.com')
+            self.assertEqual(lock.call_count, 1)
+            # both were given in that round, and are found without another
+            short, domain = hosts.get('acidburn'), hosts.get('lab.example.com')
+            self.assertEqual(lock.call_count, 1)
+        self.assertEqual(fqdn, f"{short}.{domain}")
+        self.assertNotIn('acidburn', fqdn)
+        cleaner.finalize()
+        on_disk = self._entries(cleaner.opts.map_file)['hostname_map']
+        for item, value in (('acidburn.lab.example.com', fqdn),
+                            ('acidburn', short),
+                            ('lab.example.com', domain)):
+            self.assertEqual(on_disk[item], value)
+
+    def test_prep_files_are_read_before_the_lock_is_taken(self):
+        workdir = self._workdir()
+        cleaner, parsers = _in_place_cleaner(self, workdir, start=False,
+                                             quiet=True)
+        self._write(join(workdir, 'target'), {
+            'etc/hosts': '10.0.0.1 gibson.ellingson.example gibson\n',
+            'sos_commands/host/hostname_-f': 'gibson.ellingson.example\n',
+            'var/log/audit/audit.log':
+                'type=USER_LOGIN msg=audit(1): pid=1 uid=0 auid=1000 '
+                'msg=\'op=login acct="zerocool" res=success\' '
+                'UID="root" AUID="zerocool"\n',
+            'sos_logs/sos.log': 'quiet\n',
+        })
+        cleaner.set_target_path(join(workdir, 'target'))
+        read_in_round = {}
+        get_content = SoSReportArchive.get_file_content
+
+        def reading(archive, path):
+            content = get_content(archive, path)
+            if content:
+                # pylint: disable=protected-access
+                read_in_round[path] = cleaner._round is not None
+            return content
+
+        # a directory holding sos_logs is a report
+        with mock.patch.object(SoSReportArchive, 'get_file_content',
+                               reading):
+            cleaner.execute()
+        cleaner.finalize()
+        self.assertIn('etc/hosts', read_in_round)
+        self.assertIn('var/log/audit/audit.log', read_in_round)
+        self.assertEqual([path for path, held in read_in_round.items()
+                          if held], [])
+        # what the files held was still given its values in a round
+        hosts = self._entries(cleaner.opts.map_file)['hostname_map']
+        self.assertEqual(hosts['gibson'],
+                         parsers['hostname_map'].mapping.get('gibson'))
+        with open(cleaner.opts.map_file, encoding='utf-8') as mf:
+            self.assertIn('zerocool',
+                          json.load(mf)['maps']['username_map']['entries'])
+
+    def test_no_update_leaves_an_unloadable_file_alone(self):
+        workdir = self._workdir()
+        legacy = json.dumps({'hostname_map': {'plague.ellingson.net': 'h0'}})
+        shared = join(workdir, 'legacy_mapping')
+        with open(shared, 'w', encoding='utf-8') as mf:
+            mf.write(legacy)
+        cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                       map_file=shared, no_update=True,
+                                       quiet=True)
+        self._write(join(workdir, 'target'),
+                    {'etc/hosts': '10.0.0.1 phreak\n'})
+        cleaner.set_target_path(join(workdir, 'target'))
+        cleaner.execute()
+        cleaner.finalize()
+        # no backup, however many runs there are, and nothing replaced
+        self.assertEqual([name for name in os.listdir(workdir)
+                          if name.startswith('legacy_mapping')],
+                         ['legacy_mapping'])
+        with open(shared, encoding='utf-8') as mf:
+            self.assertEqual(mf.read(), legacy)
+
+    def test_no_update_creates_no_lock(self):
+        workdir = self._workdir()
+        cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                       no_update=True, quiet=True)
+        self._write(join(workdir, 'target'),
+                    {'etc/hosts': '10.0.0.1 phreak\n'})
+        cleaner.set_target_path(join(workdir, 'target'))
+        cleaner.execute()
+        cleaner.obfuscate_string('10.0.0.7')
+        cleaner.finalize()
+        self.assertEqual(os.listdir(join(workdir, 'cleaner')), [])
+
+    @unittest.skipIf(os.getuid() == 0, 'root can write anywhere')
+    def test_unwritable_mapping_file_is_left_alone(self):
+        workdir = self._workdir()
+        cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                       quiet=True)
+        os.chmod(join(workdir, 'cleaner'), 0o500)
+        self.addCleanup(os.chmod, join(workdir, 'cleaner'), 0o700)
+        self._write(join(workdir, 'target'),
+                    {'etc/hosts': '10.0.0.1 phreak\n'})
+        cleaner.set_target_path(join(workdir, 'target'))
+        with self.assertLogs('sos', level='ERROR') as logs:
+            map_path, _ = cleaner.execute()
+        cleaner.finalize()
+        self.assertTrue(any('Could not update mapping config file' in line
+                            for line in logs.output))
+        self.assertEqual(os.listdir(join(workdir, 'cleaner')), [])
+        with open(map_path, encoding='utf-8') as mf:
+            self.assertIn('10.0.0.1',
+                          json.load(mf)['maps']['ip_map']['entries'])

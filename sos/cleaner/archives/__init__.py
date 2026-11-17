@@ -182,6 +182,8 @@ class SoSObfuscationArchive():
         # pass one's classification of each file, by relative path, which
         # the second pass acts on instead of classifying again
         self.file_actions = None
+        # a dry run: a directory target is not changed in any way
+        self.read_only = False
         self.log_info(
             f"Loaded {self.archive_path} as type {self.description}"
         )
@@ -669,8 +671,9 @@ class SoSObfuscationArchive():
         # situation where a particular path has insufficient permissions for
         # us to rewrite the contents and/or add it to the ending tarfile.
         # Unfortunately our only choice here is to change the permissions
-        # that were preserved during report collection
-        if os.getuid() != 0:
+        # that were preserved during report collection. A dry run only reads,
+        # so it leaves a directory target exactly as it is
+        if os.getuid() != 0 and (self.is_extracted or not self.read_only):
             self.log_debug('Verifying permissions of archive contents')
             for dirname, dirs, files in os.walk(self.extracted_path):
                 try:

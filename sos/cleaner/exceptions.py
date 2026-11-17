@@ -22,4 +22,10 @@ class CleanerFatalError(Exception):
     obfuscated, so nothing it touched may be packaged or shipped.
     """
 
+
+class MappingLockError(CleanerFatalError):
+    """The mapping file could not be locked: another run kept its lock for
+    too long.
+    """
+
 # vim: set et ts=4 sw=4 :

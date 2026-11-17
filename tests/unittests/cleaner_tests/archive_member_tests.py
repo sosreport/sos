@@ -6,6 +6,7 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import io
 import os
 import shutil
 import tarfile
@@ -244,7 +245,6 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
     """Out-of-tree symlink members must not write outside dest."""
 
     def _write_tar(self, members):
-        import io
         with tempfile.NamedTemporaryFile(
                 suffix='.tar', delete=False) as handle:
             tar_path = handle.name
