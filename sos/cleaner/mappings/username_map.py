@@ -8,6 +8,8 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import re
+
 from sos.cleaner.mappings import SoSMap
 
 
@@ -23,7 +25,20 @@ class SoSUsernameMap(SoSMap):
     ignore_short_items = True
     match_full_words_only = True
     use_token_lookup = True
-    name_count = 0
+
+    _value_re = re.compile(r'^obfuscateduser(\d+)$')
+
+    def __init__(self, *args, **kwargs):
+        self.name_count = 0
+        super().__init__(*args, **kwargs)
+
+    def load_config(self, entries, section=None):
+        """Continue the counter past the highest loaded value."""
+        super().load_config(entries, section)
+        for value in entries.values():
+            match = self._value_re.match(value)
+            if match:
+                self.name_count = max(self.name_count, int(match.group(1)) + 1)
 
     def sanitize_item(self, item):
         """Obfuscate a new username not currently found in the map

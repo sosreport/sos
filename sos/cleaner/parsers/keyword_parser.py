@@ -24,8 +24,8 @@ class SoSKeywordParser(SoSCleanerParser):
                  strict_tokenisation=False, no_update=False):
         self.mapping = SoSKeywordMap(
             workdir, strict_tokenisation=strict_tokenisation,
-            no_update=no_update)
-        super().__init__(config, skip_cleaning_files, strict_tokenisation)
+            no_update=no_update, config=config.get(self.map_file_key))
+        super().__init__(skip_cleaning_files, strict_tokenisation)
 
     def _parse_line(self, line):
         return line, 0

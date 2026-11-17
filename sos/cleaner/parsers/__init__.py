@@ -22,8 +22,8 @@ class SoSCleanerParser():
     Ideally a new parser subclass will only need to set the class level attrs
     in order to be fully functional.
 
-    :param conf_file: The configuration file to read from
-    :type conf_file: ``str``
+    :param skip_cleaning_files: Regexes of file names the parser must skip
+    :type skip_cleaning_files: ``list``
 
     :cvar name:     The parser name, used in logging errors
     :vartype name: ``str``
@@ -48,10 +48,8 @@ class SoSCleanerParser():
     map_file_key = 'unset'
     compile_regexes = True
 
-    def __init__(self, config={}, skip_cleaning_files=[],
+    def __init__(self, skip_cleaning_files=[],
                  strict_tokenisation=False):  # pylint: disable=unused-argument
-        if self.map_file_key in config:
-            self.mapping.conf_update(config[self.map_file_key])
         self.skip_cleaning_files = skip_cleaning_files
         self._generate_skip_regexes()
 
@@ -180,9 +178,10 @@ class SoSCleanerParser():
         return string_data
 
     def get_map_contents(self):
-        """Get the contents of the mapping used by the parser
+        """Get this parser's section of the mapping file
 
-        :returns: All matches and their obfuscate counterparts
+        :returns: The map's version and every match with its obfuscated
+                  counterpart
         :rtype: ``dict``
         """
-        return self.mapping.dataset
+        return self.mapping.export_section()

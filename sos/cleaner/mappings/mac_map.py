@@ -49,7 +49,23 @@ class SoSMacMap(SoSMap):
     mac6_template = '53:4f:53:ff:fe:%s:%s:%s'
     mac6_quad_template = '534f:53ff:fe%s:%s%s'
     compile_regexes = False
-    ob_hextets_cnt = 0
+
+    def __init__(self, *args, **kwargs):
+        self.ob_hextets_cnt = 0
+        super().__init__(*args, **kwargs)
+
+    def load_config(self, entries, section=None):
+        """Continue the device hextet counter past the highest loaded value;
+        every template ends in the three device hextets.
+        """
+        super().load_config(entries, section)
+        for value in entries.values():
+            digits = value.replace(':', '')
+            try:
+                self.ob_hextets_cnt = max(self.ob_hextets_cnt,
+                                          int(digits[-6:], 16))
+            except ValueError:
+                continue
 
     def add(self, item):
         item = item.replace('-', ':').lower().strip('=.,').strip()
