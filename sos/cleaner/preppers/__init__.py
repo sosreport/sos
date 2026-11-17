@@ -43,6 +43,11 @@ class SoSPrepper():
     should add to them like so:
 
         self.regex_items['hostname'].add('myhostname')
+
+    Of the items a prepper gives a map, those in its set of `domains` are
+    domains, which the map loads whole rather than as names in a domain:
+
+        self.domains['hostname'].add('example.com')
     """
 
     name = 'Undefined'
@@ -62,6 +67,9 @@ class SoSPrepper():
             'keyword': set(),
             'mac': set(),
             'username': set()
+        }
+        self.domains = {
+            'hostname': set()
         }
         self.opts = options
         self.soslog = logging.getLogger('sos')

@@ -65,13 +65,17 @@ class HostnamePrepper(SoSPrepper):
 
     local_hostnames = []
 
-    sssd_config_keys = {
+    # the sssd settings that name domains and realms, and those that name
+    # hosts, the servers
+    sssd_domain_keys = {
         'domains',
         'krb5_realm',
         'ad_domain',
         'ipa_domain',
         'dns_discovery_domain',
         'default_domain_suffix',
+    }
+    sssd_config_keys = sssd_domain_keys | {
         'ad_server',
         'ipa_server',
         'krb5_server',
@@ -113,7 +117,29 @@ class HostnamePrepper(SoSPrepper):
                 if domain and not self.is_vendor_domain(domain):
                     items.append(domain)
                     self.regex_items['hostname'].add(domain)
+        for value in self._sssd_values(archive, self.sssd_domain_keys):
+            for domain in value.split(','):
+                self._domain(self._sssd_value_to_name(domain))
+        # the domain an LDAP search base writes as a DN
+        for value in self._sssd_values(archive, {'ldap_search_base'}):
+            domain = self._dn_domain(value)
+            if domain and not self.is_vendor_domain(domain):
+                items.append(self._domain(domain))
         return items
+
+    def _domain(self, name):
+        """Note ``name`` as a domain, see ``domains``, and return it."""
+        if name:
+            self.domains['hostname'].add(name)
+        return name
+
+    @staticmethod
+    def _dn_domain(value):
+        """The domain the dc= components of the DN ``value`` write, as
+        'ad.initech.com' for 'ou=People,dc=ad,dc=initech,dc=com', else ''.
+        """
+        return '.'.join(re.findall(r'\bdc=([a-zA-Z0-9_-]+)', value,
+                                   flags=re.I))
 
     def is_vendor_domain(self, name):
         """Is ``name`` a vendor or public project domain, or a host or realm
@@ -154,7 +180,7 @@ class HostnamePrepper(SoSPrepper):
                 if directive in ('domain', 'search'):
                     for domain in parts[1:]:
                         if self.hostname_re.fullmatch(domain.strip()):
-                            items.append(domain.strip())
+                            items.append(self._domain(domain.strip()))
         except Exception as pump_up_the_jam:
             self.log_debug(
                 f"Failed to parse etc/resolv.conf: {pump_up_the_jam}"
@@ -211,12 +237,14 @@ class HostnamePrepper(SoSPrepper):
                         # both with and without the leading dot.
                         domain = value.strip()
                         if domain:
-                            items.append(domain)
+                            items.append(self._domain(domain))
                         key_part = key.lstrip('.')
                         if self.hostname_re.fullmatch(key_part):
                             items.append(key_part)
+                            if key.startswith('.'):
+                                self._domain(key_part)
                     elif key in realm_keys:
-                        items.append(value)
+                        items.append(self._domain(value))
                     elif key in kdc_keys:
                         # Strip optional port suffix (host:port)
                         host = value.split(':')[0].strip()
@@ -251,7 +279,6 @@ class HostnamePrepper(SoSPrepper):
         uri_re = re.compile(
             r'ldaps?://([a-zA-Z0-9._-]+)', re.IGNORECASE
         )
-        dc_re = re.compile(r'\bdc=([a-zA-Z0-9_-]+)', re.IGNORECASE)
 
         for path in ldap_files:
             try:
@@ -273,11 +300,9 @@ class HostnamePrepper(SoSPrepper):
                             if self.hostname_re.fullmatch(host):
                                 items.append(host)
                     elif directive == 'base':
-                        dc_parts = dc_re.findall(value)
-                        if dc_parts:
-                            domain = '.'.join(dc_parts)
-                            if self.hostname_re.fullmatch(domain):
-                                items.append(domain)
+                        domain = self._dn_domain(value)
+                        if self.hostname_re.fullmatch(domain):
+                            items.append(self._domain(domain))
             except Exception as exc:
                 self.log_debug(
                     f"Failed to parse {path}: {exc}"
@@ -306,7 +331,7 @@ class HostnamePrepper(SoSPrepper):
                 key = key.strip().lower()
                 value = value.strip().strip('"').strip("'")
                 if key == 'realm' and value:
-                    items.append(value)
+                    items.append(self._domain(value))
                 elif key == 'password server' and \
                         self.hostname_re.fullmatch(value):
                     items.append(value)
@@ -324,6 +349,7 @@ class HostnamePrepper(SoSPrepper):
         """
         items = []
         ipa_keys = {'domain', 'server', 'realm'}
+        ipa_domain_keys = {'domain', 'realm'}
         try:
             content = archive.get_file_content('etc/ipa/default.conf')
             if not content:
@@ -340,6 +366,8 @@ class HostnamePrepper(SoSPrepper):
                 value = value.strip().strip('"').strip("'")
                 if key in ipa_keys and value:
                     items.append(value)
+                    if key in ipa_domain_keys:
+                        self._domain(value)
         except Exception as exc:
             self.log_debug(
                 f"Failed to parse etc/ipa/default.conf: {exc}"
@@ -498,7 +526,7 @@ class HostnamePrepper(SoSPrepper):
             if len(labels) > 3:
                 # make sure we get example.com if the system's hostname
                 # is something like foo.bar.example.com
-                items.append(self._organization_domain(labels))
+                items.append(self._domain(self._organization_domain(labels)))
             items.append(name)
         # a short name may come from two of the files
         items = list(dict.fromkeys(items))
@@ -519,7 +547,7 @@ class HostnamePrepper(SoSPrepper):
                 items.append(short)
 
         for domain in self.opts.domains:
-            items.append(domain)
+            items.append(self._domain(domain))
 
         for _source in (self._get_items_from_sssd_conf,
                         self._get_items_from_resolv_conf,
@@ -531,4 +559,13 @@ class HostnamePrepper(SoSPrepper):
             items.extend(i for i in _source(archive)
                          if not self.is_vendor_domain(i))
 
+        # a domain longer than the one its organization registered, such
+        # as corp.example.com, names that one too: its other hosts are the
+        # organization's as well. It is loaded whole, as its own
+        for domain in sorted(self.domains['hostname']):
+            labels = domain.rstrip('.').split('.')
+            parent = self._organization_domain(labels)
+            if len(labels) > parent.count('.') + 1 and \
+                    not self.is_vendor_domain(parent):
+                items.append(self._domain(parent))
         return items

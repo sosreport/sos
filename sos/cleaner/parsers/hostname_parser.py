@@ -18,9 +18,24 @@ class SoSHostnameParser(SoSCleanerParser):
     name = 'Hostname Parser'
     map_file_key = 'hostname_map'
     map_class = SoSHostnameMap
+    # a '_' before a name is a separator, as in 'ip_gibson.example.com',
+    # only after a word: '_msdcs.example.com' starts with a service label,
+    # which stays, and the match then starts at the domain after it. A
+    # name after a '%XX' escape, as in 'https%3A%2F%2Fgibson.example.com',
+    # starts after the escape's two digits, and one after a '%' that is
+    # neither an escape nor a one-letter directive, as printf's '%s.' or
+    # systemd's '%H.', right after it: SQL's LIKE '%example.com', sudoers'
+    # '%EXAMPLE.COM'
     regex_pattern = re.compile(
-        r'(((\b|_)[a-zA-Z0-9-\.]{1,200}\.[a-zA-Z]{1,63}(\b|_)))'
+        r'((((?<!%)\b|(?<=%[0-9a-fA-F]{2})|'
+        r'(?<=%)(?![0-9a-fA-F]{2}|[a-zA-Z]\.)|(?<=\w)_)'
+        r'[a-zA-Z0-9-\.]{1,200}\.[a-zA-Z]{1,63}(\b|_)))'
     )
+    # a domain written as an LDAP DN, as 'dc=ad,dc=initech,dc=com', also
+    # as a setting's value: 'ldap_search_base=dc=initech,dc=com'
+    dn_pattern = re.compile(
+        r'(?<![\w-])((?:dc=[a-z0-9-]+\s*,\s*)+dc=[a-z0-9-]+)(?![\w-])',
+        re.I)
 
     def parse_line(self, line, tokens=None):
         """This will be called for every line in every file we process, so that
@@ -37,6 +52,23 @@ class SoSHostnameParser(SoSCleanerParser):
                                                                    tokens)
             count += _rcount
         return line, count
+
+    def _matches(self, line):
+        """The matches of the pattern and, where there are any, of the
+        runs of dc= components that write a domain as an LDAP DN, in
+        order: of two that overlap, the one that starts first.
+        """
+        dns = list(self.dn_pattern.finditer(line)) if '=' in line else []
+        if not dns:
+            return self.regex_pattern.finditer(line)
+        found = []
+        done = 0
+        for match in sorted(dns + list(self.regex_pattern.finditer(line)),
+                            key=lambda match: match.start(1)):
+            if match.start(1) >= done:
+                found.append(match)
+                done = match.end(1)
+        return found
 
     def _parse_name(self, name):
         return self._replace_matches(name, self.mapping.get_in_name)

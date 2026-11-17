@@ -33,8 +33,8 @@ from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.mappings.username_map import SoSUsernameMap
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
-                                                         _certificate_to_text,
-                                                         _in_place_cleaner)
+                                                         _in_place_cleaner,
+                                                         _run_cleaner)
 
 
 def _stubborn_worker(ready):
@@ -49,27 +49,7 @@ class DryRunTests(_ArchiveFixture, unittest.TestCase):
 
     FILES = dict(_ArchiveFixture.FILES, **{'boot/blob.bin': 'x\x00\x01'})
 
-    def _run(self, workdir, target, dry, **opts):
-        """Run a cleaner on ``target`` as sos clean would, ``dry`` or not;
-        return the cleaner and the proposed or private map's path."""
-        patcher = mock.patch.object(SoSCleaner, 'dry_run', return_value=dry,
-                                    new_callable=mock.PropertyMock)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        opts.setdefault('domains', ['example.com'])
-        cleaner, _ = _in_place_cleaner(self, workdir, start=False,
-                                       quiet=True, **opts)
-        cleaner.set_target_path(target)
-        with mock.patch.object(DataDirArchive, 'certificate_text',
-                               return_value=self.CERT_TEXT), \
-                mock.patch.object(DataDirArchive, 'certificate_to_text',
-                                  _certificate_to_text):
-            path = cleaner.execute()
-            if not dry:
-                path = path[0]
-                cleaner.finalize()
-        patcher.stop()
-        return cleaner, path
+    _run = _run_cleaner
 
     @staticmethod
     def _load(path):

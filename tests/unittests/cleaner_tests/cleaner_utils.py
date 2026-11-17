@@ -183,6 +183,29 @@ def _certificate_to_text(_archive, fname):
     return f"{fname}.text"
 
 
+def _run_cleaner(test, workdir, target, dry, **opts):
+    """Run a cleaner on ``target`` as sos clean would, ``dry`` or not;
+    return the cleaner and the proposed or private map's path."""
+    patcher = mock.patch.object(SoSCleaner, 'dry_run', return_value=dry,
+                                new_callable=mock.PropertyMock)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    opts.setdefault('domains', ['example.com'])
+    cleaner, _ = _in_place_cleaner(test, workdir, start=False,
+                                   quiet=True, **opts)
+    cleaner.set_target_path(target)
+    with mock.patch.object(DataDirArchive, 'certificate_text',
+                           return_value=_ArchiveFixture.CERT_TEXT), \
+            mock.patch.object(DataDirArchive, 'certificate_to_text',
+                              _certificate_to_text):
+        path = cleaner.execute()
+        if not dry:
+            path = path[0]
+            cleaner.finalize()
+    patcher.stop()
+    return cleaner, path
+
+
 def _warn_then_return(text, *args):
     """Work for a step that logs a warning and then returns ``text``, or
     what ``extract_archive()`` returns for ``args`` if it has any"""

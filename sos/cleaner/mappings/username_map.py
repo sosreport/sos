@@ -25,12 +25,25 @@ class SoSUsernameMap(SoSMap):
     ignore_short_items = True
     match_full_words_only = True
     use_token_lookup = True
+    # the longest name ps, w and who write whole: of a longer one, ps
+    # writes the first seven characters and a '+', w and who the first
+    # eight, see add_regex_item()
+    shown_width = 8
 
     _value_re = re.compile(r'^obfuscateduser(\d+)$')
+    # names, in lower case, never given a value: the accounts of the
+    # system and what the OS calls itself, which the cleaner sets
+    kept_names = frozenset()
 
     def __init__(self, *args, **kwargs):
         self.name_count = 0
+        # each form a name is cut short to, to the name, or to None where
+        # two names are cut short to it
+        self._cut_short = {}
         super().__init__(*args, **kwargs)
+
+    def ignore_item(self, item):
+        return item.lower() in self.kept_names or super().ignore_item(item)
 
     def load_config(self, entries, section=None):
         """Continue the counter past the highest loaded value."""
@@ -48,3 +61,29 @@ class SoSUsernameMap(SoSMap):
             self.name_count += 1
             if self.value_free(ob_name):
                 return ob_name
+
+    def add_regex_item(self, item):
+        """A name longer than ps, w and who write is looked for as they
+        write it too, 'crashov+' and 'crashove' for 'crashoverride', and
+        written as the name, unless another name is cut short to the same
+        or the map holds that form as a name of its own.
+        """
+        super().add_regex_item(item)
+        lowered = item.lower()
+        if len(item) <= self.shown_width or \
+                lowered not in self._regexes_made:
+            return
+        width = self.shown_width
+        for form in (lowered[:width - 1] + '+', lowered[:width]):
+            source = self._cut_short.setdefault(form, lowered)
+            if source == lowered:
+                if form not in self._regexes_made:
+                    self._regex_source[form] = item
+                    super().add_regex_item(form)
+            elif source is not None:
+                self._cut_short[form] = None
+                if form not in self.dataset and \
+                        self._regex_source.get(form) != form:
+                    self._regex_source.pop(form, None)
+                    self._regexes_made.discard(form)
+                    self.generate_compiled_regexes()

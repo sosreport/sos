@@ -6,6 +6,7 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import re
 import unittest
 
 from sos.cleaner.mapfile import FORMAT
@@ -227,9 +228,8 @@ class CleanerParserTests(unittest.TestCase):
                              (SoSUsernameParser(config={}), 'ThePlague'),
                              (SoSHostnameParser({}), 'GIBSON')):
             with self.subTest(item=item):
-                parser.mapping.add(item)
+                value = parser.mapping.add(item)
                 parser.generate_item_regexes()
-                value = parser.mapping.dataset[item]
                 keys = list(parser.mapping.dataset)
                 line = f"{item} {item.lower()} {item.upper()} end\n"
                 self.assertEqual(parser.parse_line(line)[0],
@@ -323,8 +323,9 @@ class CleanerParserTests(unittest.TestCase):
             parser.mapping.add('ellingson.com')
             out = {name: parser.parse_line(name)[0] for name in order}
             for name in names:
-                self.assertRegex(out[name],
-                                 r'^host\d+\.obfuscateddomain\d+\.com$')
+                self.assertRegex(
+                    out[name], r'^host\d+\.(host\d+\.)?obfuscateddomain\d+'
+                               r'\.com$')
             self.assertEqual(len(set(out.values())), len(out))
             # the known name keeps the value it was first given
             self.assertEqual(parser.parse_line('gibson.ellingson.com')[0],
@@ -335,6 +336,13 @@ class CleanerParserTests(unittest.TestCase):
         parser.parse_line('gibson.ellingson.com plague-gibson.ellingson.com')
         self.assertEqual(parser.parse_line('sosreport-gibson-2024')[0],
                          f"sosreport-{parser.mapping.get('gibson')}-2024")
+        # as an allocation round gives them, a name under a host's is
+        # written under its value, a common word as it is
+        host = parser.mapping.get('gibson.ellingson.com')
+        self.assertEqual(parser.parse_line('smtp.gibson.ellingson.com')[0],
+                         f"smtp.{host}")
+        self.assertRegex(parser.parse_line('cereal.gibson.ellingson.com')[0],
+                         rf"^host\d+\.{re.escape(host)}$")
 
     def test_hostname_no_obfuscate_underscore(self):
         line = 'pam_env.so _why.not_'

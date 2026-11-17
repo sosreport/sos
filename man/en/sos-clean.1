@@ -120,10 +120,16 @@ Keywords provided by this option will be obfuscated as "obfuscatedwordX" where X
 integer based on the keyword's index in the parser. Note that a keyword is replaced, in any case,
 only where it stands as a whole word, with no letter or digit next to it: "gibson" is replaced in
 "gibson.log" and "GIBSON_01", but not in "gibsons".
+
+The full name of a person in the GECOS field of an account with an id from 1000 to 60000, two
+words or more as "Dade Murphy", is found on its own and replaced as a keyword, as a whole phrase.
+The room, phone and other parts of the field are not, nor is a name of one word.
 .TP
 .B \-\-keyword-file FILE
 Provide a file that contains a list of keywords that should be obfuscated. Each word must
-be specified on a newline within the file.
+be specified on a newline within the file. The file must be in UTF-8, with or without a byte
+order mark, or in UTF-16 or UTF-32 with one; a file in any other encoding is an error, and the
+run does not start.
 .TP
 .B \-\-usernames USERNAMES
 Provide a comma-delimited list of usernames to obfuscate in addition to those
