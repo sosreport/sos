@@ -23,16 +23,13 @@ class KeywordPrepper(SoSPrepper):
 
     # pylint: disable=unused-argument
     def _get_items_for_keyword(self, archive):
-        items = []
-        for kw in self.opts.keywords:
-            items.append(kw)
+        items = list(self.opts.keywords)
         if self.opts.keyword_file and os.path.exists(self.opts.keyword_file):
-            with open(self.opts.keyword_file, 'r', encoding='utf-8') as kwf:
-                items.extend(kwf.read().splitlines())
-
-        for item in items:
-            self.regex_items['keyword'].add(item)
-
+            with open(self.opts.keyword_file, 'r', encoding='utf-8-sig',
+                      errors='replace') as kwf:
+                # a keyword is the line without the space around it
+                items.extend(kw for kw in map(str.strip, kwf) if kw)
+        self.regex_items['keyword'].update(items)
         return items
 
 # vim: set et ts=4 sw=4 :

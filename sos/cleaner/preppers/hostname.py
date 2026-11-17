@@ -9,6 +9,7 @@
 # See the LICENSE file in the source distribution for further information.
 
 import glob
+import ipaddress
 import os
 import re
 
@@ -48,6 +49,8 @@ class HostnamePrepper(SoSPrepper):
         'centos.org',
         'debian.org',
         'fedoraproject.org',
+        # Google Cloud's own services, as its metadata server
+        'google.internal',
         'opensuse.org',
         'oracle.com',
         'redhat.com',
@@ -169,6 +172,14 @@ class HostnamePrepper(SoSPrepper):
         name = name.lower().rstrip('.')
         return any(name == _dom or name.endswith(f'.{_dom}')
                    for _dom in self.vendor_domains)
+
+    def get_audit_items(self, line):
+        """A name under a vendor's domain, as a client 'access.redhat.com'
+        in a login record, is not seeded, as from the configuration: it
+        would make 'access' a host's word.
+        """
+        return [item for item in super().get_audit_items(line)
+                if not self.is_vendor_domain(item)]
 
     def _get_items_from_resolv_conf(self, archive):
         """Extract search domains and domain directives from /etc/resolv.conf.
@@ -442,47 +453,131 @@ class HostnamePrepper(SoSPrepper):
         rest = sorted(set(items) - set(local))
         return local + rest
 
+    # where a report holds its host's own name, most telling first
+    own_name_files = (
+        'sos_commands/host/hostname_-f',
+        'sos_commands/host/hostname',
+        'etc/hostname',
+    )
+    # one host name: labels of letters, digits, '-' and '_', with a letter
+    # somewhere, which an address or a version number has not
+    name_re = re.compile(
+        r'(?=.*[a-zA-Z])[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*\.?')
+    # second-level labels under a country's domain, as in ellingson.co.uk: the
+    # organization's own domain then has three labels, not two
+    country_second_levels = frozenset((
+        'ac', 'co', 'com', 'edu', 'go', 'gov', 'mil', 'ne', 'net', 'nom',
+        'or', 'org', 'sch'))
+    # names every hosts file may give its loopback and multicast lines
+    stock_host_names = frozenset((
+        'broadcasthost', 'ip6-allhosts', 'ip6-allnodes', 'ip6-allrouters',
+        'ip6-localhost', 'ip6-localnet', 'ip6-loopback', 'ip6-mcastprefix',
+        # a Google Cloud instance's metadata server
+        'metadata', 'metadata.google.internal'))
+    # the names a cluster's resolver gives its services, which an
+    # OpenShift node's hosts file holds: no host of the site's, and their
+    # labels name the cluster's own components
+    cluster_suffixes = ('.svc', '.cluster.local')
+
+    def _is_host_name(self, name):
+        """Whether ``name`` could be a host's name, and is not the local
+        host's stock one.
+        """
+        return bool(self.name_re.fullmatch(name)) and \
+            'localhost' not in name.lower() and \
+            name.lower() not in self.stock_host_names
+
+    def _own_names(self, archive):
+        """The reporting host's own names, as its report gives them. The
+        output of 'hostname -f' is used when it is a name: sos keeps what a
+        command prints on failure too, and "hostname: Name or service not
+        known" is no name. The other files then say what the host is
+        called.
+
+        :returns:   The names, the fully qualified one first if there is
+                    one
+        :rtype:     ``list``
+        """
+        files = self.own_name_files
+        if archive.is_insights:
+            files = ('data/insights_commands/hostname_-f',) + files[1:]
+        elif not archive.is_sos:
+            files = ('hostname',)
+        names = []
+        for _file in files:
+            words = archive.get_file_content(_file).split()
+            name = words[0].rstrip('.') if len(words) == 1 else ''
+            if self._is_host_name(name) and name not in names:
+                names.append(name)
+        # a name with dots says more than one without
+        return sorted(names, key=lambda name: '.' not in name)
+
+    def _organization_domain(self, labels):
+        """The domain a host's organization registered, from the labels of
+        its fully qualified name: the last two, or the last three under a
+        country's second-level domain, such as ellingson.co.uk.
+        """
+        size = 2
+        if len(labels[-1]) == 2 and \
+                labels[-2].lower() in self.country_second_levels:
+            size = 3
+        return '.'.join(labels[-size:])
+
+    def _names_from_hosts(self, content):
+        """The host names an /etc/hosts file gives real hosts: the fields
+        after the address of each line that has one. The loopback lines
+        are read too, as a host's own name is often on one, but not the
+        lines that send a name to 0.0.0.0 or ::, which are block lists of
+        other people's names.
+        """
+        names = []
+        for line in content.splitlines():
+            # strip comments before anything else
+            fields = line.split('#')[0].split()
+            if len(fields) < 2:
+                continue
+            try:
+                address = ipaddress.ip_address(fields[0].split('%')[0])
+            except ValueError:
+                continue
+            if address.is_unspecified:
+                continue
+            names.extend(name for name in fields[1:]
+                         if self._is_host_name(name) and not
+                         name.lower().endswith(self.cluster_suffixes))
+        return names
+
     def _get_items_for_hostname(self, archive):
         items = []
         self.local_hostnames = []
-        _file = 'hostname'
-        if archive.is_sos:
-            _file = 'sos_commands/host/hostname_-f'
-        elif archive.is_insights:
-            _file = 'data/insights_commands/hostname_-f'
-
-        content = archive.get_file_content(_file)
-        if content and content != 'localhost':
-            domains = content.split('.')
-            if len(domains) > 1:
-                items.append(domains[0])
-                self.regex_items['hostname'].add((domains[0]))
-            if len(domains) > 3:
+        for name in self._own_names(archive):
+            labels = name.split('.')
+            # the short name, which is the whole of a name without a domain
+            self.regex_items['hostname'].add(labels[0])
+            if len(labels) > 1:
+                items.append(labels[0])
+            if len(labels) > 3:
                 # make sure we get example.com if the system's hostname
                 # is something like foo.bar.example.com
-                top_domain = '.'.join(domains[-2:])
-                items.append(top_domain.strip())
-            items.append(content.strip())
-            self.local_hostnames = list(items)
+                items.append(self._organization_domain(labels))
+            items.append(name)
+        # a short name may come from two of the files
+        items = list(dict.fromkeys(items))
+        self.local_hostnames = list(items)
 
-        _hosts = archive.get_file_content('etc/hosts')
-        for line in _hosts.splitlines():
-            if line.startswith('#'):
-                continue
-            # strip inline comments before processing
-            line = line.split('#')[0].strip()
-            if not line:
-                continue
-            hostln = line.split()[1:]
-            for host in hostln:
-                if host.split('.')[0] in ('localhost', 'localhost4',
-                                          'localhost6'):
-                    continue
-                if len(host.split('.')) == 1:
-                    self.regex_items['hostname'].add(host)
-                # unconditionally append host to items to avoid
-                # missing short hostnames like 'my-computer'
-                items.append(host)
+        for host in self._names_from_hosts(
+                archive.get_file_content('etc/hosts')):
+            # with or without a domain, its short name is a host's: the
+            # map takes it as any other, so that one that is a common word
+            # is not replaced wherever it stands, see common_words
+            short = host.split('.')[0]
+            # unconditionally append host to items to avoid
+            # missing short hostnames like 'my-computer'
+            items.append(host)
+            if host.count('.') == 1:
+                # the map takes a name of two labels, as 'pbx.lan', for a
+                # domain, which gives its first label no value
+                items.append(short)
 
         for domain in self.opts.domains:
             items.append(domain)

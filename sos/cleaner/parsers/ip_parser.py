@@ -17,10 +17,17 @@ class SoSIPParser(SoSCleanerParser):
     """Handles parsing for IP addresses"""
 
     name = 'IP Parser'
+    # IPv4 with or without CIDR. A prefix length is 0 to 32 and ends there:
+    # in '10.0.0.1/8080', '10.0.0.1/99' or '10.0.0.0/255.0.0.0' the slash
+    # starts something else, and the address is taken on its own
+    _address = (r'(?:[0-9]{1,3}\.){3}[0-9]{1,3}'
+                r'(?:\/(?:3[0-2]|[12]?[0-9])(?!\d))?')
     regex_pattern = re.compile(
-        # IPv4 with or without CIDR
-        r'((?<!(-|\.|\d))([0-9]{1,3}\.){3}([0-9]){1,3}(\/([0-9]{1,2}))?)'
+        # not after a digit or a dot, which would make it the tail of
+        # something longer, nor after a hyphen, as in a package version
+        rf'((?<![-.\d]){_address})'
     )
+    _range_end = re.compile(rf'-({_address})')
 
     parser_skip_files = [
         # skip these as version numbers will frequently look like IP addresses
@@ -45,3 +52,6 @@ class SoSIPParser(SoSCleanerParser):
     map_file_key = 'ip_map'
     map_class = SoSIPMap
     compile_regexes = False
+
+    def _matches(self, line):
+        return self._matches_with_range_ends(line, self._range_end)

@@ -77,17 +77,19 @@ class SoSMacMap(SoSMap):
         return any(r.match(item) for r in
                    (self._mac6_re, self._mac6_quad_re, self._mac_re))
 
+    @staticmethod
+    def normalize(item):
+        """The form a match is stored and looked up in."""
+        return item.replace('-', ':').lower().strip('=.,').strip()
+
     def add(self, item):
-        item = item.replace('-', ':').lower().strip('=.,').strip()
-        return super().add(item)
+        return super().add(self.normalize(item))
 
     def get(self, item):
-        item = item.replace('-', ':').lower().strip('=.,').strip()
-        return super().get(item)
+        return super().get(self.normalize(item))
 
     def candidate(self, item):
-        item = item.replace('-', ':').lower().strip('=.,').strip()
-        return super().candidate(item)
+        return super().candidate(self.normalize(item))
 
     def sanitize_item(self, item):
         """Obfuscate the device hextets, and append those to our 'vendor'

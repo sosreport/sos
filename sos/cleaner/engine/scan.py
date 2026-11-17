@@ -24,6 +24,7 @@ PACKED = 'packed'            # a --pack-dir tarball, kept as it is
 UNPARSED = 'unparsed'        # every parser skips it: left alone
 CERTIFICATE = 'certificate'  # converted to text, then cleaned
 SCAN = 'scan'                # cleaned
+FAILED = 'failed'            # pass one failed on it: removed and counted
 
 # the actions whose content is cleaned
 CLEANED = (CERTIFICATE, SCAN)

@@ -10,6 +10,7 @@
 
 import glob
 import os
+import re
 
 from sos.cleaner.preppers import SoSPrepper
 
@@ -30,6 +31,8 @@ class UsernamePrepper(SoSPrepper):
 
     sssd_username_keys = {
         'users',
+        # as sssd-session-recording(5) spells it
+        'exclude_users',
         'excluded_users',
         'pam_trusted_users',
         'simple_allow_users',
@@ -54,11 +57,44 @@ class UsernamePrepper(SoSPrepper):
         'test',
         'timeout:',
         'ubuntu',
+        # what auditd writes for an id that was never set
+        'unset',
         'username',
         'wtmp',
     ]
 
-    audit_logs_re = r'(?:UID|AUID)=(?:")?(\w+)(?:")?'
+    # an enriched audit record gives the names of its numeric ids in upper
+    # case fields: ... auid=1000 uid=0 ... AUID="zerocool" UID="root"
+    audit_logs_re = r'(?<![\w-])(A?UID)="([^"]+)"'
+    audit_ids_re = re.compile(r'\b(a?uid)=(\d+)')
+    # the ids of people, as the login files are read: from 1000 up, short
+    # of the value the kernel gives a session nobody has logged in to
+    uid_min = 1000
+    uid_unset = 4294967295
+
+    @staticmethod
+    def bare_name(name):
+        """The login name alone of ``name``: 'dade' for both
+        'dade@ellingson.com' and 'ELLINGSON\\dade'.
+        """
+        return name.split('\\')[-1].split('@')[0]
+
+    def get_audit_items(self, line):
+        """The login names of the people a record names: each AUID and
+        UID whose numeric id is a person's, without a domain it is written
+        with. The names of system accounts, and the word "unset", are not
+        usernames to replace.
+        """
+        numbers = {key: int(number)
+                   for key, number in self.audit_ids_re.findall(line)}
+        items = []
+        for key, name in re.findall(self.audit_logs_re, line):
+            number = numbers.get(key.lower(), 0)
+            name = self.bare_name(name)
+            if self.uid_min <= number < self.uid_unset and name and \
+                    name not in self.skip_list:
+                items.append(name)
+        return items
 
     def _get_conf_files(self, archive):
         paths = set()
@@ -155,15 +191,16 @@ class UsernamePrepper(SoSPrepper):
                             continue
                     if user and user not in self.skip_list:
                         items.add(user)
-                        if '\\' in user:
-                            items.add(user.split('\\')[-1])
+                        # the name alone, for DOMAIN\\user and user@domain
+                        bare = user.split('\\')[-1].split('@')[0]
+                        if bare and bare not in self.skip_list:
+                            items.add(bare)
                 except Exception:
                     # empty line or otherwise unusable for name sourcing
                     pass
 
-        for opt_user in self.opts.usernames:
-            if opt_user not in self.skip_list:
-                items.add(opt_user)
+        # what the user asked for by name is taken as given
+        items.update(self.opts.usernames)
 
         items.update(self._get_items_from_sssd_conf(archive))
 

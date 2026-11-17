@@ -6,6 +6,7 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import re
 import unittest
 from ipaddress import ip_address, ip_interface, ip_network
 from unittest import mock
@@ -215,31 +216,90 @@ class CleanerMapTests(unittest.TestCase):
                          'plague.gibson.io')
 
     def test_hostname_with_file_extension_is_obfuscated(self):
-        # a name followed by an extension get() keeps as written, as in
+        # a name followed by a file extension, as in
         # 'certs/myhost.example.com.crt', is found although the extension
-        # is not a top-level domain the loaded domain was seen with
+        # is not a top-level domain the loaded domain was seen with, and
+        # the extension is kept as written
         _map = SoSHostnameMap()
         _map.add('ellingson.com')
         known = _map.get('gibson.ellingson.com')
-        for num, ext in enumerate(_map.strip_exts):
+        # as is whatever else follows a name after a '.' or a '-', however
+        # many parts it has
+        exts = ('.yaml', '.crt', '.key', '.pem', '.log', '.conf', '.txt',
+                '.json', '.keytab', '.rpmsave', '.log.gz', '-key.pem',
+                '-1.0-3.noarch', '.tar.xz', '-2026-11-12', '.au')
+        for num, ext in enumerate(exts):
             with self.subTest(ext=ext):
                 self.assertEqual(_map.get(f'gibson.ellingson.com{ext}'),
                                  known + ext)
+                self.assertEqual(_map.get(f'ellingson.com{ext}'),
+                                 _map.get('ellingson.com') + ext)
+                self.assertEqual(
+                    _map.candidate(f'joey.ellingson.com{ext}'),
+                    'joey.ellingson.com')
                 new = _map.get(f'phreak{num}.ellingson.com{ext}')
                 self.assertRegex(
-                    new, rf'^host\d+\.obfuscateddomain0\.com\.{ext[1:]}$')
+                    new,
+                    rf'^host\d+\.obfuscateddomain0\.com{re.escape(ext)}$')
                 self.assertEqual(_map.get(f'phreak{num}.ellingson.com'),
                                  new[:-len(ext)])
+        self.assertNotIn('joey.ellingson.com', _map.dataset)
+        # the package Red Hat Satellite names after its own host
+        nvr = _map.get('katello-ca-consumer-plague.ellingson.com-1.0-3')
+        self.assertRegex(nvr, r'^host\d+\.obfuscateddomain0\.com-1\.0-3$')
+        self.assertEqual(
+            _map.get('katello-ca-consumer-plague.ellingson.com'),
+            nvr[:-len('-1.0-3')])
         # the edges a pattern match carries stay outside the extension,
-        # and only the last extension is split off
+        # and the longest name in the loaded domain is the one taken
         self.assertEqual(_map.get('_gibson.ellingson.com.conf_'),
                          f'_{known}.conf_')
         self.assertEqual(_map.get('cereal.log.ellingson.com.log'),
                          _map.get('cereal.log.ellingson.com') + '.log')
-        # without the extension, the name must still be a loaded one
+        # without the extension, the name must still be a loaded one, and
+        # a first label alone is not a name in the domain
         for name in ('ellingson.conf', 'gibson.ellingson.org.log',
-                     'org.ellingson.Anaconda.conf'):
+                     'org.ellingson.Anaconda.conf', 'gibson-key.pem',
+                     'ellingson-1.0.noarch'):
             self.assertEqual(_map.get(name), name)
+
+    def test_hostname_domain_is_not_matched_inside_another(self):
+        # 'www.ellingson.evil.com' is a host in 'evil.com', which is not
+        # loaded; a loaded domain is matched at the end of a name only
+        _map = SoSHostnameMap()
+        _map.add('ellingson.com')
+        for name in ('www.ellingson.evil.com', 'gibson.ellingson.evil.com',
+                     'ellingson.evil.com'):
+            self.assertFalse(_map.domain_name_in_loaded_domains(name))
+            self.assertEqual(_map.get(name), name)
+        self.assertNotIn('ellingson.evil', _map._domains)
+
+    def test_hostname_parser_keeps_the_rest_of_a_file_name(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add('gibson.ellingson.com')
+        line = ('cp /etc/pki/gibson.ellingson.com-key.pem '
+                '/root/razor.ellingson.com.keytab.bak '
+                'katello-ca-consumer-gibson.ellingson.com-1.0-3.noarch')
+        cleaned = parser.parse_line(line)[0]
+        self.assertNotIn('ellingson', cleaned)
+        self.assertNotIn('gibson', cleaned)
+        self.assertNotIn('razor', cleaned)
+        self.assertRegex(
+            cleaned,
+            r'^cp /etc/pki/host0\.obfuscateddomain0\.com-key\.pem '
+            r'/root/host\d+\.obfuscateddomain0\.com\.keytab\.bak '
+            r'host\d+\.obfuscateddomain0\.com-1\.0-3\.noarch$')
+        # and in a name
+        self.assertRegex(
+            parser.parse_string_for_keys('cereal.ellingson.com.pem'),
+            r'^host\d+\.obfuscateddomain0\.com\.pem$')
+        # pass one finds the same names
+        scanner = SoSHostnameParser(config={})
+        scanner.mapping.add('gibson.ellingson.com')
+        self.assertEqual(
+            [item for item, _ in scanner.scan_line(line)],
+            ['razor.ellingson.com',
+             'katello-ca-consumer-gibson.ellingson.com'])
 
     def test_hostname_keeps_host_value_under_a_longer_name(self):
         # 'cereal.gibson.ellingson.com' makes 'gibson.ellingson' a domain;
@@ -730,6 +790,8 @@ class MapAllocationTests(unittest.TestCase):
         parser = SoSHostnameParser(
             config={'hostname_map': self._domain_section})
         _map = parser.mapping
+        # a common word is replaced only as a host the preppers named
+        _map.mark_known(['mail'])
         _map.before_allocate = hook = mock.Mock()
         _map.miss_context = 'etc/hosts'
         self.assertEqual(_map.get('zerocool.gibson.example.com'),

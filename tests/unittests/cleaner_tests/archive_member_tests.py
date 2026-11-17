@@ -263,6 +263,9 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
                     info.type = tarfile.DIRTYPE
                     info.mode = extra
                     tf.addfile(info)
+                elif kind == 'filemode':
+                    info.mode = extra
+                    tf.addfile(info)
                 else:
                     payload = extra
                     info.size = len(payload)
@@ -329,6 +332,46 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
             logcm.output,
         )
         os.remove(tar_path)
+
+    def test_without_tarfile_filters_nothing_is_written_through_a_link(self):
+        from sos.cleaner.archives import extract_archive
+
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        dest = join(workdir, 'dest')
+        os.makedirs(dest)
+        tar_path = self._write_tar([
+            ('sosreport-host/etc', 'dir', 0o755),
+            ('sosreport-host/etc/hostname', 'file', b'gibson\n'),
+            # each target stays inside as written; followed one after the
+            # other they lead two directories above the report
+            ('sosreport-host/here', 'symlink', '.'),
+            ('sosreport-host/up', 'symlink', 'here/here/here/../..'),
+            ('sosreport-host/up/garbage', 'file', b'cookie\n'),
+            # and a file that would be set-user-id and world-writable
+            ('sosreport-host/sbin', 'dir', 0o755),
+            ('sosreport-host/sbin/davinci', 'filemode', 0o6777),
+        ])
+        self.addCleanup(os.remove, tar_path)
+        # as on a Python older than the extraction filters
+        with mock.patch.object(tarfile, 'data_filter', None, create=True), \
+                self.assertLogs('sos', level='WARNING') as logs:
+            extract_archive(tar_path, dest)
+        root = join(dest, 'cleaner', 'sosreport-host')
+        self.assertTrue(any('path leads through a link' in line
+                            for line in logs.output), logs.output)
+        self.assertTrue(os.path.islink(join(root, 'up')))
+        # 'up' leads from the report to dest itself
+        written = [join(dirname, name)
+                   for dirname, _, names in os.walk(workdir)
+                   for name in names if name == 'garbage']
+        self.assertEqual(written, [])
+        with open(join(root, 'etc/hostname'), encoding='utf-8') as f:
+            self.assertEqual(f.read(), 'gibson\n')
+        # 0o7777 keeps the set-user-id and set-group-id bits of the 0o6777
+        # member too, to show they were cleared
+        self.assertEqual(os.stat(join(root, 'sbin/davinci')).st_mode & 0o7777,
+                         0o755)
 
     def test_absolute_symlink_when_extractall_ignores_filter(self):
         """Debian 12 / Python 3.11.2 ignores TarFile.extraction_filter."""

@@ -129,47 +129,6 @@ class IPMapRebuildTests(unittest.TestCase):
         self.assertEqual(ip_map.get('10.1.0.0'), '100.0.0.0')
         self.assertEqual(ip_map.get('10.255.255.255'), '101.255.255.255')
 
-    def _populate(self, ip_map):
-        for item in ('10.73.8.0/24', '10.73.8.10/24', '10.73.8.11/24',
-                     '10.73.8.12', '10.73.8.13/32', '10.0.0.0/8',
-                     '10.9.8.7', '198.51.100.5', '203.0.113.9/32',
-                     '10.73.9.0/23', '10.73.9.200/23'):
-            ip_map.get(item)
-
-    def test_ip_map_load_config_rebuilds_indexes(self):
-        fresh = SoSIPMap()
-        self._populate(fresh)
-        loaded = SoSIPMap(config=fresh.export_section())
-        self.assertEqual(loaded.dataset, fresh.dataset)
-        self.assertEqual(loaded._networks, fresh._networks)
-        self.assertEqual(loaded._net_index, fresh._net_index)
-        self.assertEqual(loaded._bare_to_cidr, fresh._bare_to_cidr)
-        self.assertEqual(loaded._host_cursor, fresh._host_cursor)
-        self.assertEqual(loaded._occupied, fresh._occupied)
-        self.assertEqual(loaded._regions, fresh._regions)
-        self.assertEqual(loaded._region_cursor, fresh._region_cursor)
-        self.assertEqual(loaded._claimed_regions, fresh._claimed_regions)
-        self.assertEqual(loaded._single_cursor, fresh._single_cursor)
-        # and so the next allocations agree, whatever the kind
-        for item in ('10.73.8.50', '10.73.8.51/24', '10.73.10.0/24',
-                     '192.0.2.1', '10.200.0.1', '10.73.9.201'):
-            self.assertEqual(loaded.get(item), fresh.get(item), item)
-
-    def test_ip_map_load_config_is_order_independent(self):
-        fresh = SoSIPMap()
-        self._populate(fresh)
-        section = fresh.export_section()
-        items = list(section['entries'].items())
-        random.Random(1337).shuffle(items)
-        section['entries'] = dict(items)
-        loaded = SoSIPMap(config=section)
-        self.assertEqual(loaded._net_index, fresh._net_index)
-        self.assertEqual(loaded._host_cursor, fresh._host_cursor)
-        self.assertEqual(loaded._occupied, fresh._occupied)
-        self.assertEqual(loaded._regions, fresh._regions)
-        self.assertEqual(loaded._region_cursor, fresh._region_cursor)
-        self.assertEqual(loaded._single_cursor, fresh._single_cursor)
-
 
 class IPv6MapTests(unittest.TestCase):
     """The integer-based IPv6 map: fake networks under 534f::/16 and
@@ -444,19 +403,19 @@ class IPAllocatorTests(unittest.TestCase):
     def test_ip_allocator_too_short_prefix_falls_back(self):
         ip_map = SoSIPMap()
         with self.assertLogs('sos', level='WARNING'):
-            fallen = ip_map.get('8.0.0.0/2')
+            fallen = ip_map.get('72.0.0.0/2')
         self.assertTrue(fallen.startswith('98.') and fallen.endswith('/2'))
-        self.assertNotIn('8.0.0.0/2', [str(n) for n in ip_map._networks])
-        self.assertTrue(ip_map.get('9.1.1.1').startswith('98.'))
+        self.assertNotIn('64.0.0.0/2', [str(n) for n in ip_map._networks])
+        self.assertTrue(ip_map.get('73.1.1.1').startswith('98.'))
         # the real value never leaks
-        self.assertNotEqual(ip_map.get('8.0.0.0/2'), '8.0.0.0/2')
+        self.assertNotEqual(ip_map.get('72.0.0.0/2'), '72.0.0.0/2')
 
     def _populate(self, ip_map):
         for item in ('10.73.8.0/24', '10.73.8.10/24', '10.73.8.11/24',
                      '10.73.8.12', '10.73.8.13/32', '10.0.0.0/8',
                      '10.9.8.7', '198.51.100.5', '203.0.113.9/32',
                      '10.73.9.0/23', '10.73.9.200/23', '172.30.0.0/16',
-                     '172.30.4.4', '8.0.0.0/2', '8.1.1.1', '8.1.1.2/2'):
+                     '172.30.4.4', '72.0.0.0/2', '72.1.1.1', '72.1.1.2/2'):
             with mock.patch.object(logging.getLogger('sos'), 'warning'):
                 ip_map.get(item)
 
@@ -465,29 +424,56 @@ class IPAllocatorTests(unittest.TestCase):
         self._populate(fresh)
         section = fresh.export_section()
         # the network is recorded in its normalized form
-        self.assertEqual(section['fallback'], ['0.0.0.0/2'])
-        loaded = SoSIPMap(config=section)
-        for attr in ('dataset', '_networks', '_net_index',
-                     '_bare_to_cidr', '_host_cursor', '_occupied',
-                     '_regions', '_region_cursor', '_claimed_regions',
-                     '_fallback_nets', 'fallback', '_single_cursor'):
-            self.assertEqual(getattr(loaded, attr), getattr(fresh, attr),
-                             attr)
+        self.assertEqual(section['fallback'], ['64.0.0.0/2'])
+        loads = {}
+        for order in ('as given', 'shuffled'):
+            entries = list(section['entries'].items())
+            if order == 'shuffled':
+                random.Random(1337).shuffle(entries)
+            loads[order] = SoSIPMap(config=dict(section,
+                                                entries=dict(entries)))
+            for attr in ('dataset', '_networks', '_net_index',
+                         '_bare_to_cidr', '_host_cursor', '_occupied',
+                         '_regions', '_region_cursor', '_claimed_regions',
+                         '_fallback_nets', 'fallback', '_single_cursor'):
+                with self.subTest(order=order, attr=attr):
+                    self.assertEqual(getattr(loads[order], attr),
+                                     getattr(fresh, attr))
+        # and so the next allocations agree, whatever the kind
         for item in ('10.73.10.0/24', '172.31.0.0/16', '11.0.0.0/8',
-                     '10.73.8.50', '10.73.9.201', '192.0.2.1',
-                     '8.2.2.2', '8.2.2.3/2', '10.0.0.0/12'):
-            self.assertEqual(loaded.get(item), fresh.get(item), item)
+                     '10.73.8.50', '10.73.8.51/24', '10.73.9.201',
+                     '192.0.2.1', '10.200.0.1', '72.2.2.2', '72.2.2.3/2',
+                     '10.0.0.0/12'):
+            value = fresh.get(item)
+            for order, loaded in loads.items():
+                with self.subTest(order=order, item=item):
+                    self.assertEqual(loaded.get(item), value)
 
-    def test_ip_allocator_reload_is_order_independent(self):
-        fresh = SoSIPMap()
-        self._populate(fresh)
-        section = fresh.export_section()
-        items = list(section['entries'].items())
-        random.Random(1337).shuffle(items)
-        section['entries'] = dict(items)
+    def test_ip_map_never_obfuscates_zero_with_a_prefix(self):
+        ip_map = SoSIPMap()
+        # a host written with the default route's prefix, or any other
+        # that makes its network start at 0.0.0.0, is still obfuscated
+        hacked = {item: ip_map.get(item)
+                  for item in ('10.13.37.1/0', '10.13.37.2/2')}
+        for item, fake in hacked.items():
+            prefix = item.split('/')[1]
+            self.assertTrue(fake.startswith('98.'), fake)
+            self.assertTrue(fake.endswith(f'/{prefix}'), fake)
+        self.assertEqual(ip_map.get('10.13.37.1'),
+                         hacked['10.13.37.1/0'].split('/')[0])
+        zeros = ('0.0.0.0', '0.0.0.0/0', '0.0.0.0/2', '0.0.0.0/8',
+                 '0.0.0.0/32')
+        for item in zeros:
+            self.assertEqual(ip_map.get(item), item)
+        self.assertEqual(ip_map.fallback, [])
+        self.assertFalse([key for key in ip_map.dataset
+                          if key.startswith('0.')])
+        # nor does a mapping file that holds a value for one bring it back
+        section = ip_map.export_section()
+        section['entries']['0.0.0.0/0'] = '98.0.0.99/0'
+        section['fallback'] = ['0.0.0.0/0']
         loaded = SoSIPMap(config=section)
-        for attr in ('_net_index', '_host_cursor', '_occupied',
-                     '_regions', '_region_cursor', '_claimed_regions',
-                     '_fallback_nets', '_single_cursor'):
-            self.assertEqual(getattr(loaded, attr), getattr(fresh, attr),
-                             attr)
+        for item in zeros:
+            self.assertEqual(loaded.get(item), item)
+        self.assertEqual(loaded.get('10.13.37.3/0'),
+                         ip_map.get('10.13.37.3/0'))

@@ -81,6 +81,9 @@ class SoSMap():
     skip_keys = []
     compile_regexes = True
     ignore_short_items = False
+    # items the user named, which are obfuscated however short they are;
+    # see too_short()
+    given_items = frozenset()
     match_full_words_only = False
     # When True, also treat special escape sequences as word boundaries:
     # %XX (percent+2hexdigits), #[0-9]{3} (hash+3decimal), B(;\d+)+m (ANSI seq)
@@ -136,6 +139,8 @@ class SoSMap():
         # items the parser matched that sanitize_item() refused, kept so a
         # repeat is ignored without storing an identity entry
         self._bad_items = set()
+        # real items about to be given values, see reserve()
+        self._reserved = set()
         # set by freeze(): add() records what it would allocate in misses,
         # under miss_context, the path being cleaned, instead
         self._frozen = False
@@ -274,13 +279,37 @@ class SoSMap():
         """
         if not item or item in self.skip_keys or item in self._bad_items:
             return True
-        if self.value_known(item) \
-                or (self.ignore_short_items and len(item) <= 3):
+        if self.value_known(item) or self.too_short(item):
             return True
         for skip in self.ignore_matches:
             if re.match(skip, item, re.I):
                 return True
         return False
+
+    def mark_known(self, items):
+        """Take ``items`` as names the preppers found to be real in the
+        report itself, rather than names a parser may come across in a
+        file. The base map makes nothing of the difference.
+
+        :param items:   The items a prepper gave for direct replacement
+        :type items:    ``list``
+        """
+
+    def too_short(self, item):
+        """Whether ``item`` is left as written for its length alone. A map
+        of whole words that ignores short items does so for the words that
+        three characters or fewer usually are, such as 'map' or 'dev', which
+        would be replaced wherever they stand. An item the user named is
+        not one of those.
+
+        :param item:    The item to test
+        :type item:     ``str``
+
+        :returns:       True if the map ignores ``item`` as too short
+        :rtype:         ``bool``
+        """
+        return (self.ignore_short_items and len(item) <= 3
+                and item not in self.given_items)
 
     def insert_to_dataset(self, item, value):
         self.dataset[item] = value
@@ -336,6 +365,8 @@ class SoSMap():
                            config=section)
         if fresh.section_discarded:
             raise ValueError(fresh.section_error)
+        fresh.given_items = self.given_items
+        fresh._reserved = set(self._reserved)
         for item, value in self.dataset.items():
             if item not in fresh.dataset:
                 fresh.insert_to_dataset(item, value)
@@ -387,6 +418,39 @@ class SoSMap():
         """
         return value
 
+    def reserve(self, items):
+        """Note real items that are about to be given values, so that no
+        value given from here on is one of them. Where a real host is
+        called 'host1', giving 'host1' to another host would leave the two
+        looking the same in what is written, and the real one unreplaced.
+
+        :param items:   Items as a parser found them
+        :type items:    ``list``
+        """
+        for item in items:
+            self._reserved.update(self.real_forms(item))
+
+    def real_forms(self, item):
+        """The real strings that giving ``item`` a value would make keys
+        of this map. Maps that store more than the item override this.
+
+        :returns:   The strings no value may equal
+        :rtype:     ``tuple``
+        """
+        return (item,)
+
+    def is_real(self, value):
+        """Whether ``value`` is a real item this map holds or was told
+        of, and so cannot be given out as an obfuscated value.
+        """
+        return value in self.dataset or value in self._reserved
+
+    def value_free(self, value):
+        """Whether ``value`` can be given to a new item: no item has it
+        already, and it is not a real item itself.
+        """
+        return not self.value_known(value) and not self.is_real(value)
+
     def value_known(self, item):
         """Whether ``item`` is an obfuscated value this map has produced or
         loaded, so that it must not be obfuscated again.
@@ -400,6 +464,8 @@ class SoSMap():
         return self.value_key(item) in self.values
 
     def add_sanitised_item_to_dataset(self, item):
+        # an item is never given itself, as a real 98.0.0.1 would be
+        self._reserved.update(self.real_forms(item))
         try:
             self.insert_to_dataset(item, self.sanitize_item(item))
         except Exception as err:  # pylint: disable=broad-except
@@ -488,7 +554,7 @@ class SoSMap():
             _reg = self.get_regex_result(item)
             if self.use_token_lookup:
                 self._regex_dict[item] = _reg
-                if item.isalnum():
+                if self._is_simple_token(item):
                     self._simple_tokens.add(item)
                 else:
                     self._complex_items.append(item)
@@ -507,10 +573,12 @@ class SoSMap():
                     item: self.get_regex_result(item) for item in keys
                 }
             self._simple_tokens = {
-                item for item in self._regexes_made if item.isalnum()
+                item for item in self._regexes_made
+                if self._is_simple_token(item)
             }
             self._complex_items = [
-                item for item in self._regexes_made if not item.isalnum()
+                item for item in self._regexes_made
+                if not self._is_simple_token(item)
             ]
             self._complex_index = {}
             self._complex_always = []
@@ -526,6 +594,15 @@ class SoSMap():
                 self.get_regex_fullword(pattern),
                 flags=re.I
             )
+
+    def _is_simple_token(self, item):
+        """Whether ``item`` is one token of a line, found by looking it up
+        among the line's tokens. Anything the splitter would cut, a space,
+        the hyphen of 'crash-override' or a letter outside a-z such as the
+        'u' with an umlaut in a name, makes it a complex item instead,
+        found through its first token.
+        """
+        return self._token_splitter.search(item) is None
 
     def _index_complex_item(self, item):
         """File a complex item under its first token, so a line is only
@@ -626,12 +703,15 @@ class SoSMap():
             # [\[0-9;] matches '[' (real ANSI) or ';'/digit (corrupted ANSI).
             lookbehind = (r'(?:(?<=%[0-9a-fA-F]{2})|(?<=#[0-9]{3})|'
                           r'(?<=[\[0-9;][0-9]m)|(?<![a-z0-9]))')
-            # Lookahead: followed by word boundary, _, -, or escape sequences
-            # ANSI lookahead: matches both real and corrupted ANSI sequences
-            lookahead = (r'(?=\b|_|-|%[0-9a-fA-F]{2}|#[0-9]{3}|'
-                         r'B(?:;[0-9]+)+m)')
+            # Lookahead: not followed by a letter or digit, which lets the
+            # %XX and #NNN sequences through, or followed by a real or
+            # corrupted ANSI sequence, which starts with a letter
+            lookahead = r'(?:(?![a-z0-9])|(?=B(?:;[0-9]+)+m))'
             return rf'{lookbehind}{item}{lookahead}'
-        return rf'(?<![a-z0-9]){item}(?=\b|_|-)'
+        # the item is a whole word when no letter or digit touches it. A
+        # word boundary would do for the right side only if every item
+        # ended in a letter or digit: 'c++' and 'corp.' do not
+        return rf'(?<![a-z0-9]){item}(?![a-z0-9])'
 
     def get_regex_fullword(self, item):
         item = rf'(?:{item})'

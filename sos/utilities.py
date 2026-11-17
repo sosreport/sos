@@ -151,20 +151,27 @@ def file_is_certificate(fname):
     This is especially helpful for `sos clean`, which cannot obfuscate
     certificate files content and instead, by default, will keep them as is.
 
+    A file that holds a private key is a key whatever else it holds, in any
+    PEM form: PKCS#8 ("PRIVATE KEY"), encrypted, or named for its algorithm.
+
     :param fname:   The full path of the file to check
     :type fname:    ``str``
 
-    :returns:   The type of the certificate or ``None``
+    :returns:   The type of the certificate, 'certificatekey',
+                'certificate' or 'certificaterequest', or ``None``
     :rtype:     ``string`` or ``None``
     """
-    if fname[-4:] in [".csr", ".crt", ".pem"]:
-        with open(fname, 'r', encoding='utf-8') as f:
-            content = f.read()
-            if re.search(r'-----BEGIN CERTIFICATE-----', content):
-                return "certificate"
-            if re.search(r'-----BEGIN [A-Z]+ PRIVATE KEY-----', content):
-                return "certificatekey"
+    if not fname.endswith((".csr", ".crt", ".pem", ".key")):
         return None
+    # a stray byte must not hide a key
+    with open(fname, 'r', encoding='utf-8', errors='replace') as f:
+        content = f.read()
+    if re.search(r'-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----', content):
+        return "certificatekey"
+    if re.search(r'-----BEGIN (?:[A-Z0-9]+ )?CERTIFICATE-----', content):
+        return "certificate"
+    if re.search(r'-----BEGIN (?:NEW )?CERTIFICATE REQUEST-----', content):
+        return "certificaterequest"
     return None
 
 

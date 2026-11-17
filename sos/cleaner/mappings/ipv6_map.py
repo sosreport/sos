@@ -152,6 +152,16 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
             fake = self._host_in(net, ip)
         return fake
 
+    def real_forms(self, item):
+        # the address as found, and as an allocated address is spelled
+        try:
+            return (item, ipaddress.IPv6Interface(item).ip.compressed)
+        except ValueError:
+            return (item,)
+
+    def is_real(self, value):
+        return super().is_real(value) or value in self._hosts
+
     def _known_host(self, ip):
         key = ip.compressed
         if key in self._hosts:
@@ -183,7 +193,7 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
         while offset < net.capacity:
             candidate = ipaddress.IPv6Address(net.fake_int + offset)
             offset += 1
-            if not self.value_known(str(candidate)):
+            if self.value_free(str(candidate)):
                 net.host_cursor = offset
                 return candidate.compressed
         net.host_cursor = offset
@@ -291,7 +301,7 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
                     f"no single address left under "
                     f"{ipaddress.IPv6Address(prefix | SINGLE_BLOCK)}/32")
             addr = ipaddress.IPv6Address(prefix | SINGLE_BLOCK | cursor)
-            if not self.value_known(str(addr)):
+            if self.value_free(str(addr)):
                 self._single_cursor[prefix] = cursor
                 return addr.compressed
 
