@@ -10,16 +10,23 @@
 
 import logging
 import multiprocessing
+import queue
 import signal
+import time
 
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
 
 # held from before a fork until the child is ready for them, see
 # start_child()
 HELD_SIGNALS = {signal.SIGINT, signal.SIGTERM}
+# how long the parent waits for news from a child before it looks at
+# whether they are all still running
+TICK = 0.5
+# how long a child that is stopped has to exit on SIGTERM before SIGKILL
+STOP_TIMEOUT = 5
 
 
-def start_child(target, args):
+def start_child(target, args, note=None):
     """Start ``target(*args)`` in a forked child and return its process.
 
     A signal that reaches the child between the fork and its own first
@@ -31,6 +38,14 @@ def start_child(target, args):
     default action. A SIGTERM held for the child then stops it, and a
     SIGINT ends it before ``target`` runs, as Ctrl-C ends a worker.
 
+    A signal held for the parent raises its exception as soon as the
+    signals are let through, before the process is returned, so whatever
+    is to stop the process, as ``Children.stop()``, is handed it in
+    ``note`` while they are still held.
+
+    :param note:    Called with the process once it is started
+    :type note:     ``callable``
+
     :raises OSError: if the process cannot be started
     """
     held = signal.pthread_sigmask(signal.SIG_BLOCK, HELD_SIGNALS)
@@ -38,6 +53,8 @@ def start_child(target, args):
         process = multiprocessing.Process(target=_child,
                                           args=(target, args, held))
         process.start()
+        if note is not None:
+            note(process)
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, held)
     return process
@@ -91,6 +108,9 @@ class Step():
     :param tag:         What tells this step from whatever else sends to
                         the outbox
 
+    :param note:        Called with the process once it is started, see
+                        ``start_child()``
+
     :raises OSError: if the process cannot be started
     """
 
@@ -99,9 +119,10 @@ class Step():
     FATAL = 'fatal'
     SAID = 'said'
 
-    def __init__(self, work, args, outbox, tag):
+    def __init__(self, work, args, outbox, tag, note=None):
         self.tag = tag
-        self.process = start_child(self._run, (work, args, outbox, tag))
+        self.process = start_child(self._run, (work, args, outbox, tag),
+                                   note)
 
     @classmethod
     def _run(cls, work, args, outbox, tag):
@@ -121,6 +142,134 @@ class Step():
             # the parent is told of the same interrupt
             return
         outbox.put((tag, end))
+
+
+class StepFailed(Exception):
+    """A ``Step`` run by ``Children.run()`` failed: the text is what the
+    child sent, the error's class and message."""
+
+
+class Children():
+    """The child processes of a run, the one outbox they all send to, and
+    the parent's one way of hearing from them. Every ``Step`` and every
+    worker of a ``WorkerPool`` is started here and noted, so ``stop()``
+    stops whatever is still running, as a cancel or a fatal error needs.
+
+    A child that is gone without sending what it was to send is settled
+    by one rule, see ``settled()``: having exited, it had sent all it was
+    going to, so a second quiet tick in which nothing came from it is the
+    end of it.
+    """
+
+    def __init__(self):
+        self.outbox = multiprocessing.Queue()
+        self.processes = []
+        # quiet ticks in a row for which each child waited on, by key, has
+        # been gone without a word
+        self._quiet = {}
+
+    def note(self, process):
+        """Note a child process started elsewhere, for ``stop()``."""
+        self.processes = [proc for proc in self.processes
+                          if proc.exitcode is None]
+        self.processes.append(process)
+        return process
+
+    def step(self, work, args, tag):
+        """Start ``work(*args)`` as a ``Step`` sending to the outbox.
+
+        :raises OSError: if the process cannot be started
+        """
+        return Step(work, args, self.outbox, tag, self.note)
+
+    def start_worker(self, pool):
+        """Fork one more worker of ``pool``, see ``WorkerPool``.
+
+        :raises OSError: if the process cannot be started
+        """
+        return pool.start_worker(self.note)
+
+    def hear(self, timeout=TICK):
+        """The next ``(tag, sent)`` a child sent, or None after a tick in
+        which nothing came."""
+        try:
+            return self.outbox.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def settled(self, key, gone):
+        """After a quiet tick: whether the child or pool waited on under
+        ``key``, which is ``gone`` without a word or not, has been so for a
+        second tick in a row and is to be taken as failed. Its count then
+        starts over, so that a later child under the same key, as a run of
+        another pipeline is, is given its own two ticks.
+        """
+        count = self._quiet.pop(key, 0) + 1
+        if not gone:
+            count = 0
+        elif count < 2:
+            self._quiet[key] = count
+        return count >= 2
+
+    def heard_from(self, key):
+        """``key`` sent what it was to send: start its quiet count over."""
+        self._quiet.pop(key, None)
+
+    def run(self, work, args, tag='run'):
+        """Run ``work(*args)`` in a ``Step`` of its own and wait for it,
+        passing on what it logs. Whatever is raised in the parent while it
+        waits, as a SIGTERM's or a Ctrl-C's exception, stops the child
+        first: a step can be stopped where a pool of the standard library
+        waits for its child to end. This is for a ``Children`` that runs
+        nothing else, as whatever comes to the outbox is taken for the
+        step's.
+
+        :returns:   What ``work`` returned
+
+        :raises CleanerFatalError: as the child sent it, or for an error
+                                   of the system
+        :raises StepFailed: when ``work`` raised anything else, or the
+                            child ended without a word
+        """
+        step = self.step(work, args, tag)
+        try:
+            while True:
+                heard = self.hear()
+                if heard is None:
+                    if self.settled(tag, step.process.exitcode is not None):
+                        raise StepFailed(f"the process exited with code "
+                                         f"{step.process.exitcode}")
+                    continue
+                outcome, value = heard[1]
+                if outcome == Step.SAID:
+                    logging.getLogger('sos').log(*value)
+                    continue
+                step.process.join()
+                self.heard_from(tag)
+                if outcome == Step.FATAL:
+                    raise CleanerFatalError(value)
+                if outcome == Step.FAILED:
+                    raise StepFailed(value)
+                return value
+        except BaseException:
+            self.stop()
+            raise
+
+    def stop(self):
+        """Stop every child still running: SIGTERM first, then SIGKILL for
+        one that has not exited within ``STOP_TIMEOUT`` seconds.
+        """
+        for proc in self.processes:
+            if proc.is_alive():
+                proc.terminate()
+        # from here on SIGKILL overrides the SIGTERM
+        override = time.monotonic() + STOP_TIMEOUT
+        for proc in self.processes:
+            proc.join(max(0, override - time.monotonic()))
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
+        self.processes = []
 
 
 class WorkerPool():
@@ -169,15 +318,20 @@ class WorkerPool():
         self.processes = []
         self.results = []
 
-    def start_worker(self):
+    def start_worker(self, note=None):
         """Fork one more worker. It sees the cleaner's maps as they are
         now.
 
+        :param note:    Called with the process once it is started, see
+                        ``start_child()``
+
         :raises OSError: if the process cannot be started
         """
-        process = start_child(self.body, (self,))
-        self.processes.append(process)
-        return process
+        def noted(process):
+            self.processes.append(process)
+            if note is not None:
+                note(process)
+        return start_child(self.body, (self,), noted)
 
     def next_file(self):
         """For a worker: the next ``(path, size)`` to do, or None when

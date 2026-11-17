@@ -13,6 +13,14 @@ import re
 from sos.cleaner.mappings import SoSMap
 
 
+def _is_domain(item):
+    return item.count('.') == 1
+
+
+def _not_domain(item):
+    return item.count('.') != 1
+
+
 class SoSHostnameMap(SoSMap):
     """Mapping store for hostnames and domain names
 
@@ -99,6 +107,9 @@ class SoSHostnameMap(SoSMap):
     # wall-clock on archives with thousands of them
     use_token_lookup = True
     strict_token_lookup = True
+    # after the addresses: names with two labels, domains, first, then the
+    # rest by length, so that a name precedes every longer name holding it
+    allocation_steps = ((50, _is_domain, None), (60, _not_domain, len))
 
     def __init__(self, *args, **kwargs):
         # per-instance state; as class attributes these were shared by
@@ -153,6 +164,12 @@ class SoSHostnameMap(SoSMap):
         if '.' in item and item.isupper():
             return value.upper()
         return value.lower()
+
+    def add_item(self, item, kind=None):
+        """A domain is loaded whole, see ``add_domain()``."""
+        if kind == 'domain':
+            return self.add_domain(item)
+        return super().add_item(item, kind)
 
     def add_domain(self, domain):
         """Give ``domain``, a domain the report's configuration names, its
@@ -515,6 +532,11 @@ class SoSHostnameMap(SoSMap):
         prefix, item, suffix = self._strip_edges(item)
         word, item = self._split_name_prefix(item)
         return prefix + word + self.get(item) + suffix
+
+    def late_items(self, items):
+        """Short names: one is replaced only where the map knows it, and
+        an earlier report's pass two did not."""
+        return [item for item in items if '.' not in item]
 
     def candidate_in_name(self, item):
         """``candidate()`` for a match in a file or directory name."""

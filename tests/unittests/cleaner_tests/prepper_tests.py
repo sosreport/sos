@@ -14,7 +14,6 @@ import unittest
 from os.path import join
 from unittest import mock
 
-from sos.cleaner import SoSCleaner
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
 from sos.cleaner.parsers.username_parser import SoSUsernameParser
 from sos.cleaner.preppers import SoSPrepper
@@ -23,6 +22,7 @@ from sos.cleaner.preppers.ip import IPPrepper
 from sos.cleaner.preppers.keywords import KeywordPrepper
 from sos.cleaner.preppers.usernames import UsernamePrepper
 from sos.cleaner.archives.sos import SoSReportArchive
+from sos.cleaner.engine.prep import Prepping, get_preppers
 from sos.options import SoSOptions
 from tests.unittests.cleaner_tests.cleaner_utils import (_in_place_cleaner,
                                                          _write_tree)
@@ -242,14 +242,12 @@ class PrepperTests(unittest.TestCase):
                 pass
 
         class StubCleaner:
+            dry_run = False
+
             def __init__(self, parser):
                 self.parsers = [parser]
-                self.short_names = set()
 
             def log_debug(self, msg, caller=None):
-                pass
-
-            def note_first_seen(self, *_args, **_kwargs):
                 pass
 
         class OrderedPrepper(SoSPrepper):
@@ -266,10 +264,8 @@ class PrepperTests(unittest.TestCase):
         results = []
         for order in (names, list(reversed(names))):
             parser = SoSUsernameParser(config={})
-            SoSCleaner._prepare_archive_with_prepper(
-                StubCleaner(parser), StubArchive(),
-                OrderedPrepper(SoSOptions(), order)
-            )
+            Prepping(StubCleaner(parser)).prepare_archive(
+                StubArchive(), OrderedPrepper(SoSOptions(), order))
             results.append(dict(parser.mapping.dataset))
         self.assertEqual(results[0], results[1])
         self.assertEqual(results[0]['acidburn'], 'obfuscateduser0')
@@ -297,21 +293,17 @@ class PrepperTests(unittest.TestCase):
                 pass
 
         class StubCleaner:
+            dry_run = False
+
             def __init__(self, parser):
                 self.parsers = [parser]
-                self.short_names = set()
 
             def log_debug(self, msg, caller=None):
                 pass
 
-            def note_first_seen(self, *_args, **_kwargs):
-                pass
-
         parser = SoSHostnameParser(config={})
-        SoSCleaner._prepare_archive_with_prepper(
-            StubCleaner(parser), StubArchive(),
-            HostnamePrepper(SoSOptions(domains=[]))
-        )
+        Prepping(StubCleaner(parser)).prepare_archive(
+            StubArchive(), HostnamePrepper(SoSOptions(domains=[])))
         ds = parser.mapping.dataset
         self.assertEqual(ds['zerocool'], 'host0')
         self.assertEqual(ds['zerocool.gibson.net'],
@@ -934,7 +926,7 @@ class PrepperTests(unittest.TestCase):
         workdir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, workdir)
         cleaner, parsers = _in_place_cleaner(self, workdir, quiet=True)
-        prepper = [prepper for prepper in cleaner.get_preppers()
+        prepper = [prepper for prepper in get_preppers(cleaner.opts)
                    if prepper.name == 'username'][0]
         content = (
             'type=USER_START msg=audit(1.2:3): pid=1 uid=0 auid=1002 '
@@ -945,9 +937,8 @@ class PrepperTests(unittest.TestCase):
             'AUID="acidburn@ellingson.example.com"\n'
             'type=SERVICE_START msg=audit(1.2:5): pid=1 uid=0 '
             'auid=4294967295\x1dUID="root" AUID="unset"\n')
-        with cleaner.late_round():
-            # pylint: disable=protected-access
-            cleaner._prep_audit_content(
+        with cleaner.rounds.late():
+            cleaner.prep.audit_content(
                 content, [(prepper, parsers['username_map'])],
                 'var/log/audit/audit.log')
         self.assertEqual(sorted(parsers['username_map'].mapping.dataset),
@@ -1154,6 +1145,26 @@ class PrepSourceReadingTests(unittest.TestCase):
                     self.assertEqual(
                         prepper.get_items_for_map('keyword', None),
                         ['M\xfcller', 'phreak'])
+
+    def test_a_search_domain_of_one_label(self):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        root = self._report(workdir)
+        for name, content in (
+                ('etc/resolv.conf', 'search lan ellingson.com\ndomain lan\n'),
+                ('etc/sssd/sssd.conf', '[sssd]\ndomains = default\n')):
+            with open(join(root, name), 'w', encoding='utf-8') as f:
+                f.write(content)
+        archive = SoSReportArchive(root, workdir, False, 'keep')
+        archive.extracted_path = root
+        archive.is_extracted = True
+        prepper = HostnamePrepper(SoSOptions(domains=[]))
+        items = prepper.get_items_for_map('hostname', archive)
+        self.assertIn('lan', items)
+        self.assertIn('ellingson.com', items)
+        self.assertNotIn('default', items)
+        self.assertEqual(prepper.item_kinds('hostname').get('lan'),
+                         'domain')
 
     def test_keyword_file_that_cannot_be_read_is_an_error(self):
         with tempfile.TemporaryDirectory() as workdir:

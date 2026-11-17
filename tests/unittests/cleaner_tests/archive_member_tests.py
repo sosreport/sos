@@ -24,6 +24,7 @@ from sos.cleaner.archives import (SoSObfuscationArchive, _top_directory,
                                   extract_archive)
 from sos.cleaner.archives import NAME_MAX
 from sos.cleaner.archives.sos import SoSReportArchive
+from sos.cleaner.engine.pipeline import ArchiveRun
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _FakeCleaner,
                                                          _certificate_to_text,
@@ -248,8 +249,9 @@ class LongNameRenameTests(unittest.TestCase):
         for fname in files:
             self.archive.obfuscate_filename(
                 os.path.relpath(fname, self.tmpdir), fname)
-        self.cleaner.obfuscate_directory_names(self.archive)
-        self.cleaner.obfuscate_symlinks(self.archive)
+        run = ArchiveRun(self.cleaner, 0, self.archive)
+        run.rename_directories()
+        run.rename_symlinks()
 
     def _names(self):
         for root, dirs, files in os.walk(self.tmpdir):
@@ -350,8 +352,8 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
         # as on a Python older than the extraction filters
         with mock.patch.object(tarfile, 'data_filter', None, create=True), \
                 self.assertLogs('sos', level='WARNING') as logs:
-            extract_archive(tar_path, dest)
-        root = join(dest, 'cleaner', 'sosreport-host')
+            root, _ = extract_archive(tar_path, dest)
+        self.assertEqual(os.path.basename(root), 'sosreport-host')
         self.assertTrue(any('path leads through a link' in line
                             for line in logs.output), logs.output)
         self.assertTrue(os.path.islink(join(root, 'up')))
@@ -444,8 +446,8 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
         dest = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, dest)
         with mock.patch('sos.cleaner.archives.os.getuid', return_value=1000):
-            extract_archive(tar_path, dest)
-        hostname = join(dest, 'cleaner', 'sosreport-host', 'etc', 'hostname')
+            root, _ = extract_archive(tar_path, dest)
+        hostname = join(root, 'etc', 'hostname')
         with open(hostname, 'rb') as f:
             self.assertEqual(f.read(), b'testhost\n')
 

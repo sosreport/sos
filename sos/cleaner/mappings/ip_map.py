@@ -14,7 +14,8 @@ import itertools
 import logging
 import math
 
-from sos.cleaner.mappings import OccupiedRanges, SoSMap
+from sos.cleaner.mappings import (OccupiedRanges, SoSMap, has_prefix_length,
+                                  no_prefix_length)
 
 # single addresses, those outside every known network, are numbered from
 # 98.0.0.1 up to 99.255.255.254 so that they run straight into the fake
@@ -50,6 +51,19 @@ def _block_at(blocks, value):
     if i >= 0 and blocks[i][1] >= value:
         return blocks[i]
     return None
+
+
+def _nesting(item):
+    """Networks before addresses written with a prefix length, and each
+    shortest prefix first, so that a network is placed inside every
+    network holding it that the same round finds, and an address after
+    them all."""
+    try:
+        written = ipaddress.IPv4Interface(item)
+    except ValueError:
+        return (True, 0)
+    return (written.ip != written.network.network_address,
+            written.network.prefixlen)
 
 
 class IPv4PoolExhausted(Exception):
@@ -88,6 +102,14 @@ class SoSIPMap(OccupiedRanges, SoSMap):
     ]
 
     compile_regexes = False
+    # networks first, so that an address falls inside its network
+    # whichever was seen first, and the IPv6 networks before the bare
+    # addresses of either map
+    allocation_steps = ((10, has_prefix_length, _nesting),
+                        (30, no_prefix_length, None))
+    # a network nests in those of its round only: the networks 'ip -o
+    # addr' gives are placed with those of every other file
+    prep_in_pass_one = True
 
     def __init__(self, *args, **kwargs):
         # per-instance state, so two maps in one process never share
@@ -331,6 +353,20 @@ class SoSIPMap(OccupiedRanges, SoSMap):
                                                     inner))
         self._bare_to_cidr[str(addr.ip)] = fake_host
         return f"{fake_host}/{network.prefixlen}"
+
+    def implied_items(self, item):
+        # an address written with its prefix length is given its network
+        # with it: as a candidate, the network is placed with the others,
+        # by its prefix length, before any address of the round
+        try:
+            addr = ipaddress.IPv4Interface(item.lstrip(self._filt_chars))
+        except ValueError:
+            return ()
+        network = addr.network
+        if addr.ip == network.network_address or \
+                network.prefixlen == 32 or self._starts_at_zero(network):
+            return ()
+        return (str(network),)
 
     @staticmethod
     def _starts_at_zero(network):

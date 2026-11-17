@@ -7,6 +7,7 @@
 # See the LICENSE file in the source distribution for further information.
 
 import argparse
+import errno
 import io
 import json
 import multiprocessing
@@ -27,13 +28,16 @@ from sos.cleaner.exceptions import (CleanerFatalError, CleanerTerminated,
                                     EXIT_TERMINATED)
 from sos.cleaner.archives import MANIFEST
 from sos.cleaner.archives.generic import DataDirArchive
+from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.mappings.ip_map import SoSIPMap
 from sos.cleaner.mappings.mac_map import SoSMacMap
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.mappings.username_map import SoSUsernameMap
+from sos.cleaner.engine.pipeline import ArchiveRun
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
+                                                         _extracted_tops,
                                                          _in_place_cleaner,
                                                          _run_cleaner)
 
@@ -171,7 +175,7 @@ class DryRunTests(_ArchiveFixture, unittest.TestCase):
 
     def test_dry_run_says_what_it_could_not_scan(self):
         workdir, root = self._fixture(self.FILES)
-        with mock.patch.object(SoSCleaner, 'scan_report',
+        with mock.patch.object(ArchiveRun, 'scan_names',
                                side_effect=OSError('hack the planet')), \
                 self.assertLogs('sos_ui', level='ERROR') as logs:
             with self.assertRaises(SystemExit) as err:
@@ -183,6 +187,17 @@ class DryRunTests(_ArchiveFixture, unittest.TestCase):
         proposed = [name for name in os.listdir(join(workdir, 'run'))
                     if name.endswith('-proposed_map')]
         self.assertEqual(len(proposed), 1)
+
+    def test_a_fatal_error_is_said_as_a_failed_scan(self):
+        workdir, root = self._fixture(self.FILES)
+        full = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        with mock.patch.object(SoSIPParser, 'scan_line', side_effect=full), \
+                self.assertLogs('sos_ui', level='INFO') as logs, \
+                self.assertRaises(CleanerFatalError):
+            self._run(join(workdir, 'run'), root, dry=True)
+        said = [line.split(':', 2)[2] for line in logs.output]
+        self.assertTrue(said[-1].endswith(' Scan failed'), said)
+        self.assertFalse(any('Obfuscation failed' in line for line in said))
 
     def test_proposal_is_the_private_map_of_a_real_run(self):
         dry_dir, dry_root = self._fixture(self.FILES)
@@ -274,14 +289,13 @@ class DryRunTests(_ArchiveFixture, unittest.TestCase):
         # where archives are extracted
         tmp = join(workdir, 'run', 'tmp', 'cleaner')
         extracted = []
-        scan = SoSCleaner.scan_report
+        scan = ArchiveRun.scan_names
 
-        def scan_noting_extractions(cleaner, archive):
-            result = scan(cleaner, archive)
-            extracted.append(sorted(d for d in os.listdir(tmp)
+        def scan_noting_extractions(run, result):
+            extracted.append(sorted(d for d in _extracted_tops(tmp)
                                     if d.startswith('sosreport-')))
-            return result
-        with mock.patch.object(SoSCleaner, 'scan_report',
+            return scan(run, result)
+        with mock.patch.object(ArchiveRun, 'scan_names',
                                scan_noting_extractions):
             _, path = self._run(join(workdir, 'run'), target, dry=True)
         self.assertEqual(sorted(map(len, extracted)), [0, 1, 1])
@@ -318,7 +332,7 @@ class CleanerLifetimeTests(unittest.TestCase):
             cleaner, parsers = self._cleaner(workdir)
             parsers['hostname_map'].mapping.add('gibson.example.com')
             private = cleaner.write_map_for_archive(
-                cleaner.compile_mapping_dict())
+                cleaner.rounds.mapping_dict())
             # as obfuscating sos.log does with a name it first sees there
             name = parsers['hostname_map'].mapping.add(
                 'zerocool.gibson.example.com')
@@ -339,7 +353,7 @@ class CleanerLifetimeTests(unittest.TestCase):
             cleaner, parsers = self._cleaner(workdir)
             parsers['hostname_map'].mapping.add('gibson.example.com')
             private = cleaner.write_map_for_archive(
-                cleaner.compile_mapping_dict())
+                cleaner.rounds.mapping_dict())
             with open(private, 'rb') as mf:
                 written = mf.read()
             parsers['hostname_map'].mapping.add(
@@ -508,7 +522,7 @@ class CleanerLifetimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as workdir:
             target = self._target(workdir)
             cleaner, _ = self._cleaner(workdir, jobs=0, quiet=True)
-            cleaner.obfuscate_report(self._archive(cleaner, target))
+            cleaner.clean_archives([self._archive(cleaner, target)], 1)
             self.assertEqual(len(cleaner.completed_reports), 1)
             with open(join(target, 'ifcfg-eth0'), encoding='utf-8') as f:
                 self.assertNotIn('10.20.30.40', f.read())
@@ -528,8 +542,8 @@ class CleanerLifetimeTests(unittest.TestCase):
             with mock.patch.object(DataDirArchive, 'obfuscate_arc_file',
                                    side_effect=terminated):
                 with self.assertRaises(CleanerFatalError) as err:
-                    cleaner.obfuscate_report(archive)
-            self.assertIn('1 of 2 workers failed', str(err.exception))
+                    cleaner.clean_archives([archive], 1)
+            self.assertIn('1 of 1 workers failed', str(err.exception))
             self.assertIn(str(-signal.SIGTERM), str(err.exception))
             self.assertEqual(cleaner.completed_reports, [])
 
@@ -561,12 +575,15 @@ class CleanerLifetimeTests(unittest.TestCase):
             with mock.patch.object(DataDirArchive, 'scan_arc_file',
                                    side_effect=scan):
                 with self.assertRaises(CleanerFatalError) as err:
-                    cleaner.scan_report(archive)
+                    cleaner.clean_archives([archive], 1)
             self.assertIn('1 of 2 workers failed', str(err.exception))
 
     def test_worker_that_cannot_start_fails_the_archive(self):
         with tempfile.TemporaryDirectory() as workdir:
             target = self._target(workdir)
+            # a second file, for a second worker
+            with open(join(target, 'davinci'), 'w', encoding='utf-8') as f:
+                f.write('virus\n')
             cleaner, _ = self._cleaner(workdir, jobs=2, quiet=True)
             archive = self._archive(cleaner, target)
             started = []
@@ -582,7 +599,7 @@ class CleanerLifetimeTests(unittest.TestCase):
             with mock.patch.object(multiprocessing.Process, 'start',
                                    start_one):
                 with self.assertRaises(CleanerFatalError) as err:
-                    cleaner.scan_report(archive)
+                    cleaner.clean_archives([archive], 1)
             self.assertIn('could not start a worker', str(err.exception))
             # the worker that did start is not left waiting for files
             self.assertFalse(started[0].is_alive())
@@ -610,14 +627,13 @@ class CleanerLifetimeTests(unittest.TestCase):
                     self.assertNotIn('10.13.37.1', mf.read())
 
     def _cancel_during(self, cleaner, workers, signum=signal.SIGINT):
-        """Run obfuscate_report_paths() with obfuscate_report() interrupted
+        """Run obfuscate_report_paths() with clean_archives() interrupted
         while ``workers`` run, as a SIGINT, or with ``signum`` a SIGTERM,
         to the cleaner's process alone would. Returns the mocked os._exit
         and the captured UI log.
         """
-        def interrupted(_archive):
-            # pylint: disable=protected-access
-            cleaner._workers = workers
+        def interrupted(_archives, _at_once):
+            cleaner.children.processes = workers
             if signum == signal.SIGTERM:
                 raise CleanerTerminated
             raise KeyboardInterrupt
@@ -625,7 +641,7 @@ class CleanerLifetimeTests(unittest.TestCase):
         cleaner.report_paths = [mock.Mock(archive_path='sosreport-zerocool')]
         cleaner.nested_archive = None
         # the workers were forked before os._exit is patched
-        with mock.patch.object(cleaner, 'obfuscate_report',
+        with mock.patch.object(cleaner, 'clean_archives',
                                side_effect=interrupted), \
                 mock.patch('sos.cleaner.os._exit',
                            side_effect=SystemExit) as _exit, \
@@ -715,6 +731,6 @@ class CleanerLifetimeTests(unittest.TestCase):
             stubborn.start()
             self.addCleanup(stubborn.kill)
             self.assertTrue(ready.wait(30))
-            with mock.patch('sos.cleaner.WORKER_STOP_TIMEOUT', 0.5):
+            with mock.patch('sos.cleaner.engine.workers.STOP_TIMEOUT', 0.5):
                 self._cancel_during(cleaner, [stubborn])
             self.assertEqual(stubborn.exitcode, -signal.SIGKILL)

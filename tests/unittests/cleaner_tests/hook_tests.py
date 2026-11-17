@@ -21,6 +21,7 @@ from sos.cleaner.exceptions import (CleanerFatalError, EXIT_FAILED,
 from sos.collector import SoSCollector
 from sos.report import SoSReport
 from sos.cleaner.parsers.ip_parser import SoSIPParser
+from sos.cleaner.engine.pipeline import ArchiveRun
 from tests.unittests.cleaner_tests.cleaner_utils import _in_place_cleaner
 
 
@@ -166,7 +167,7 @@ class CleanerHookFatalTests(unittest.TestCase):
             cleaner, _ = _in_place_cleaner(self, workdir, start=False,
                                            jobs=1, quiet=True)
             cleaner.set_target_path(target)
-            with mock.patch.object(SoSCleaner, 'rename_nodes',
+            with mock.patch.object(ArchiveRun, 'rename',
                                    side_effect=RuntimeError('garbage file')):
                 with self.assertRaises(CleanerFatalError) as err:
                     cleaner.execute()
@@ -178,7 +179,8 @@ class CleanerHookFatalTests(unittest.TestCase):
         self.assertEqual((EXIT_INCOMPLETE, EXIT_FAILED), (3, 4))
         cleaner = mock.Mock(missed=0, left_out=[], unrenamed=0,
                             failed_files=['garbage'], unreadable_nodes=[],
-                            late_names=set(), unallocated={})
+                            unallocated={})
+        cleaner.rounds.late_names = set()
         incomplete = SoSCleaner.incomplete.fget
         # a file removed because it could not be obfuscated is not one
         self.assertFalse(incomplete(cleaner))
@@ -190,11 +192,12 @@ class CleanerHookFatalTests(unittest.TestCase):
         self.assertTrue(incomplete(cleaner))
         self.assertIn('1 directories or symlinks could not be renamed',
                       SoSCleaner.incomplete_msg(cleaner))
-        cleaner.unrenamed, cleaner.late_names = 0, {'gibson'}
+        cleaner.unrenamed, cleaner.rounds.late_names = 0, {'gibson'}
         self.assertTrue(incomplete(cleaner))
         self.assertIn('1 short host names were first found after a report '
                       'was obfuscated', SoSCleaner.incomplete_msg(cleaner))
-        cleaner.late_names, cleaner.unallocated = set(), {'10.0.0.4': 'full'}
+        cleaner.rounds.late_names = set()
+        cleaner.unallocated = {'10.0.0.4': 'full'}
         self.assertTrue(incomplete(cleaner))
         self.assertIn('1 items could not be given an obfuscated value',
                       SoSCleaner.incomplete_msg(cleaner))
@@ -209,7 +212,7 @@ class CleanerHookFatalTests(unittest.TestCase):
             cleaner.in_place = False
             cleaner.from_cmdline = False
             cleaner.opts.target = target
-            with mock.patch.object(SoSCleaner, 'rename_nodes',
+            with mock.patch.object(ArchiveRun, 'rename',
                                    side_effect=RuntimeError('garbage')), \
                     mock.patch.object(SoSCleaner, 'cleanup'), \
                     self.assertRaises(SystemExit) as err:
@@ -218,9 +221,9 @@ class CleanerHookFatalTests(unittest.TestCase):
 
     @staticmethod
     def _rename_dirs(root, paths, names):
-        """obfuscate_directory_names() over a tree of ``paths`` under
-        ``root``, with ``names`` as what _obfuscate_name() gives, or
-        raises if it is an exception."""
+        """rename_directories() over a tree of ``paths`` under ``root``,
+        with ``names`` as what obfuscate_name() gives, or raises if it is
+        an exception."""
         for path in paths:
             os.makedirs(join(root, path))
 
@@ -231,13 +234,14 @@ class CleanerHookFatalTests(unittest.TestCase):
             return new
 
         cleaner = mock.Mock()
-        cleaner._obfuscate_name.side_effect = obfuscated
+        cleaner.obfuscate_name.side_effect = obfuscated
         archive = mock.Mock(extracted_path=root)
         # the names here are short enough to keep as they are
         archive.fit_name_max.side_effect = lambda name: name
         archive.get_directory_list.return_value = [
             path for path, _, _ in os.walk(root)]
-        return SoSCleaner.obfuscate_directory_names(cleaner, archive)
+        return ArchiveRun.rename_directories(
+            mock.Mock(cleaner=cleaner, archive=archive))
 
     def test_a_directory_whose_new_name_is_taken_gets_a_free_one(self):
         # net/host0 is not empty and host1 is: neither is replaced, and
@@ -259,7 +263,7 @@ class CleanerHookFatalTests(unittest.TestCase):
         # whatever order the file system lists them in
         listdir = os.listdir
         with tempfile.TemporaryDirectory() as root, \
-                mock.patch('sos.cleaner.os.listdir',
+                mock.patch('sos.cleaner.engine.pipeline.os.listdir',
                            side_effect=lambda p: sorted(listdir(p),
                                                         reverse=True)):
             self._rename_dirs(root, ('gibson/b', 'Gibson/a'),
@@ -278,7 +282,8 @@ class CleanerHookFatalTests(unittest.TestCase):
             rename(src, dst)
 
         with tempfile.TemporaryDirectory() as root, \
-                mock.patch('sos.cleaner.os.rename', side_effect=refused):
+                mock.patch('sos.cleaner.engine.pipeline.os.rename',
+                           side_effect=refused):
             unrenamed = self._rename_dirs(
                 root, ('net/gibson/x', 'kate/z'),
                 {'gibson': 'host0', 'kate': 'host1'})

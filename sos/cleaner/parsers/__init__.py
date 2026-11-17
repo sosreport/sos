@@ -113,6 +113,14 @@ class SoSCleanerParser():
     # the most answers remembered, 1 << 16 (65,536); at the limit _ask()
     # forgets them all and starts again
     ANSWER_LIMIT = 1 << 16
+    # whether the map replaces the owner and group names of archive
+    # members, see SoSCleaner.owner_name()
+    cleans_owner_names = False
+    # whether the reports of a sos collect archive are read for the
+    # parser's matches before any is cleaned, see
+    # sos.cleaner.engine.harvest: for a map that writes a match by what a
+    # longer one, perhaps first seen in a later report, has taught it
+    reads_ahead = False
 
     def __init__(self, config, skip_cleaning_files=[],
                  strict_tokenisation=False):
@@ -174,6 +182,14 @@ class SoSCleanerParser():
             self.skip_patterns.append(re.compile(p))
         self.user_skip_patterns = [re.compile(p) for p in
                                    self.skip_cleaning_files]
+
+    def take_options(self, opts):
+        """Take what the command's options give this parser beyond what
+        every parser is made with. The base parser takes nothing.
+
+        :param opts:    The options sos clean runs with
+        :type opts:     ``SoSOptions``
+        """
 
     @contextlib.contextmanager
     def looking_up_only(self):

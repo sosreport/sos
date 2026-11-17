@@ -14,9 +14,46 @@ import unittest
 from os.path import join
 from unittest import mock
 
-from sos.cleaner import SoSCleaner
-from tests.unittests.cleaner_tests.cleaner_utils import (_in_place_cleaner,
+from sos.cleaner.archives.generic import DataDirArchive
+from sos.cleaner.engine.harvest import Harvest, harvest_file
+from sos.cleaner.parsers.ip_parser import SoSIPParser
+from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
+from sos.cleaner.mappings.ip_map import SoSIPMap
+from sos.cleaner.mappings.hostname_map import SoSHostnameMap
+from sos.cleaner.engine.prep import Prepping
+from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
+                                                         _in_place_cleaner,
                                                          _write_tree)
+
+
+class ReadAheadParserTests(_ArchiveFixture, unittest.TestCase):
+    """The read-ahead reads for every parser that says it reads ahead, and
+    keeps what each finds apart."""
+
+    def test_every_parser_that_reads_ahead_is_read_for(self):
+        files = {'var/log/messages': 'ping 10.73.1.5 gibson.example.com\n',
+                 'var/log/plague-10.73.1.9.log': 'nothing here\n'}
+        workdir, root = self._fixture(files)
+        hosts, addresses = SoSHostnameParser({}), SoSIPParser({})
+        archive = DataDirArchive(root, workdir, False, 'obfuscate')
+        archive.set_parsers([hosts, addresses])
+        archive.extracted_path = root
+        harvest = Harvest('sosreport-fixture')
+        for name in files:
+            harvest_file(archive, [hosts, addresses], join(root, name),
+                         harvest)
+        self.assertEqual(harvest.names, {
+            'hostname_map': {'gibson.example.com': 'var/log/messages'},
+            'ip_map': {'10.73.1.5': 'var/log/messages'}})
+        self.assertEqual(harvest.in_names['hostname_map'], {
+            'plague-10.73.1.9.log': 'var/log/plague-10.73.1.9.log'})
+        self.assertTrue(SoSHostnameParser.reads_ahead)
+        self.assertFalse(SoSIPParser.reads_ahead)
+
+    def test_only_short_names_can_be_late(self):
+        self.assertEqual(SoSHostnameMap().late_items(
+            ['gibson', 'gibson.example.com']), ['gibson'])
+        self.assertEqual(SoSIPMap().late_items(['10.73.1.5']), [])
 
 
 class ReadAheadTests(unittest.TestCase):
@@ -100,7 +137,7 @@ class ReadAheadTests(unittest.TestCase):
         self.assertEqual(len(messages), 2)
         self.assertIn(f"ping {crash} ok\n{phreak} is up\n",
                       messages.values())
-        self.assertEqual(cleaner.late_names, set())
+        self.assertEqual(cleaner.rounds.late_names, set())
         self.assertFalse(cleaner.incomplete)
 
     def test_names_in_a_later_nodes_directories_and_links_are_read(self):
@@ -117,7 +154,7 @@ class ReadAheadTests(unittest.TestCase):
         cleaner, names = self._clean()
         _, tarballs = cleaner.execute()
         cleaner.finalize()
-        self.assertEqual(cleaner.late_names, set())
+        self.assertEqual(cleaner.rounds.late_names, set())
         self.assertFalse(cleaner.incomplete)
         fakes = [names.known(f"crash-0{number}") for number in (2, 3, 4)]
         for fake in fakes:
@@ -141,7 +178,7 @@ class ReadAheadTests(unittest.TestCase):
                 # cleaned before the second names the host in full
                 self.assertIn('ping crash-01 ok\n',
                               ''.join(self._messages(tarballs).values()))
-                self.assertEqual(cleaner.late_names, {'crash-01'})
+                self.assertEqual(cleaner.rounds.late_names, {'crash-01'})
                 self.assertTrue(cleaner.incomplete)
                 self.assertIn('1 short host names were first found after '
                               'a report was obfuscated, which may hold them '
@@ -151,18 +188,17 @@ class ReadAheadTests(unittest.TestCase):
 
     def test_a_packed_node_is_prepped_from_what_was_read(self):
         cleaner, names = self._clean()
-        preload = SoSCleaner.preload_all_archives_into_maps
+        preload = Prepping.preload
         tars = []
 
-        def preload_untarred(obj):
-            for archive in obj.report_paths:
+        def preload_untarred(prep):
+            for archive in prep.cleaner.report_paths:
                 self.assertIsNotNone(archive.prep_files)
                 archive.tarobj = mock.Mock()
                 tars.append(archive.tarobj)
-            preload(obj)
+            preload(prep)
 
-        with mock.patch.object(SoSCleaner, 'preload_all_archives_into_maps',
-                               preload_untarred):
+        with mock.patch.object(Prepping, 'preload', preload_untarred):
             cleaner.execute()
         cleaner.finalize()
         self.assertEqual(len(tars), 2)
@@ -170,7 +206,9 @@ class ReadAheadTests(unittest.TestCase):
             self.assertEqual(tar.mock_calls, [])
         # a drop-in found by its pattern, and files read through links
         self.assertIsNotNone(names.known('dc1.corp.example.com'))
-        self.assertIn('gibsonos', cleaner.kept_usernames)
+        users = {p.map_file_key: p.mapping
+                 for p in cleaner.parsers}['username_map']
+        self.assertIn('gibsonos', users.kept_names)
         self.assertRegex(names.known('acidburn.example.com'),
                          r'^host\d+\.obfuscateddomain0\.com$')
         for archive in cleaner.report_paths:

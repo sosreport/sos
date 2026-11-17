@@ -13,7 +13,6 @@ to be handled, and every item each map would have to allocate, with the
 place it is first seen.
 """
 
-import ipaddress
 from collections import namedtuple
 
 # how a file is handled; see SoSObfuscationArchive.classify_file()
@@ -85,58 +84,44 @@ class ScanResult():
         return chosen
 
 
-def _network(item):
-    return '/' in item
-
-
-def _bare(item):
-    return '/' not in item
-
-
-def _domain(item):
-    return item.count('.') == 1
-
-
-def _not_domain(item):
-    return item.count('.') != 1
-
-
-def _ipv4_nesting(item):
-    """Networks before addresses written with a prefix length, and each
-    shortest prefix first, so that a network is placed inside every
-    network holding it that the same round finds, and an address after
-    them all."""
-    try:
-        written = ipaddress.IPv4Interface(item)
-    except ValueError:
-        return (True, 0)
-    return (written.ip != written.network.network_address,
-            written.network.prefixlen)
-
-
-def allocation_order(result):
+def allocation_order(result, maps):
     """The candidates in ``result`` in the order an allocation round takes
-    them, as ``(map key, item)``: IPv4 items with a prefix length, IPv6
-    items with one, bare IPv4, bare IPv6, hostnames, MACs, then any other
-    map's, each step by first position. Networks come first so that an
-    address falls inside its network whichever was seen first. Hostnames
-    with two labels (domains) come first, then the rest by length, so that
-    a name precedes every longer name that contains it.
+    them, as ``(map key, item)``: the steps every map declares, see
+    ``SoSMap.allocation_steps``, by rank, each by first position, then
+    every item no step took, which is each item of a map that declares
+    none, by map key. Each candidate is in it once.
 
     :param result:  What pass one found
     :type result:   ``ScanResult``
 
+    :param maps:    The maps, by key
+    :type maps:     ``dict``
+
     :rtype:         ``list``
     """
-    steps = [('ip_map', _network, _ipv4_nesting),
-             ('ipv6_map', _network, None),
-             ('ip_map', _bare, None), ('ipv6_map', _bare, None),
-             ('hostname_map', _domain, None),
-             ('hostname_map', _not_domain, len), ('mac_map', None, None)]
-    ordered = {key for key, _, _ in steps}
-    steps.extend((key, None, None)
-                 for key in sorted(set(result.items) - ordered))
-    return [(key, item) for key, test, rank in steps
-            for item in result.ordered(key, test, rank)]
+    steps = sorted(((rank, key, test, order)
+                    for key, mapping in maps.items()
+                    for rank, test, order in mapping.allocation_steps),
+                   key=lambda step: step[0])
+    taken = {}
+    for _, key, test, order in steps:
+        for item in result.ordered(key, test, order):
+            taken.setdefault((key, item), None)
+    # an item a map's own steps leave out is not left without a value; only
+    # those are put in order again
+    for key in sorted(result.items):
+        for item in result.ordered(
+                key, lambda item, key=key: (key, item) not in taken):
+            taken[(key, item)] = None
+    return list(taken)
+
+
+def skipped_by_all(parsers, path):
+    """Whether ``path`` matches a skip pattern of every one of
+    ``parsers``. Pass two leaves the name of such a symlink alone, so pass
+    one does not scan it either, nor does the read ahead.
+    """
+    return all(any(_skip.match(path) for _skip in _p.skip_patterns)
+               for _p in parsers)
 
 # vim: set et ts=4 sw=4 :

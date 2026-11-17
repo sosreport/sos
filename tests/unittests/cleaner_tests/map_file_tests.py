@@ -19,6 +19,7 @@ from unittest import mock
 
 from sos.cleaner.mapfile import MapFile, FORMAT, merge_section
 from sos.cleaner.exceptions import MappingLockError
+from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 
 
 class MapFileTests(unittest.TestCase):
@@ -401,11 +402,12 @@ class MapFileTests(unittest.TestCase):
             self.assertEqual(list(written['maps']), ['hostname_map',
                                                      'mac_map'])
             self.assertEqual(written['format'], FORMAT)
+            # in the order given, which is the cleaner's parsers'
             mf.write({'mac_map': sections['mac_map'],
                       'hostname_map': sections['hostname_map']})
             with open(path, encoding='utf-8') as wf:
                 self.assertEqual(list(json.load(wf)['maps']),
-                                 ['hostname_map', 'mac_map'])
+                                 ['mac_map', 'hostname_map'])
             self.assertEqual(written['maps']['hostname_map'],
                              sections['hostname_map'])
             # indented, so the file stays readable by hand
@@ -608,7 +610,8 @@ class MapFileCommitTests(unittest.TestCase):
             'fd53:2::/64': {'obfuscated': 'fd53:0:0:9::/64',
                             'hosts': {'fd53:2::5': 'fd53:0:0:9::1'}},
         }, fallback=[])
-        merged = merge_section(theirs, ours)['entries']
+        merged = merge_section(theirs, ours,
+                               SoSIPv6Map.merge_entry)['entries']
         self.assertEqual(merged['fd53:1::/64']['hosts'], {
             'fd53:1::1': 'fd53:0:0:1::1', 'fd53:1::2': 'fd53:0:0:1::2'})
         # a network allocated differently keeps the disk's whole entry

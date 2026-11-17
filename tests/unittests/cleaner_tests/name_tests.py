@@ -257,6 +257,8 @@ class ShortNameTests(unittest.TestCase):
         files = dict(self.FILES)
         files['sos_commands/host/hostname_-f'] = 'gibson.ellingson.com\n'
         files['sos_commands/login/lastlog_-u_1000-60000'] = 'zerocool x\n'
+        # a domain of one label is kept as a domain is, whatever its length
+        files['etc/resolv.conf'] = 'search lan\n'
         with mock.patch.object(self, 'FILES', files):
             _, said, _ = self._clean()
         self.assertFalse([line for line in said if 'three char' in line])
@@ -422,7 +424,7 @@ class UsernameTests(unittest.TestCase):
         self.assertEqual(secure[4], 'ID_LIKE rhel centos')
         for name in ('gibsonos', 'fedora', 'rhel', 'centos'):
             self.assertNotIn(name, users.dataset)
-            self.assertIn(name, cleaner.kept_usernames)
+            self.assertIn(name, users.kept_names)
         # an owner of that name, with the id of a person, keeps it too
         ledger = cleaner.dress_ledger(MemberLedger())
         self.assertEqual(ledger.written_name('gibsonos', FIRST_USER_ID),
@@ -430,8 +432,8 @@ class UsernameTests(unittest.TestCase):
         self.assertEqual(ledger.written_name('GIBSONOS', FIRST_USER_ID), '')
 
     def test_an_os_name_given_by_name_is_replaced(self):
-        cleaner, cleaned, users = self._clean(usernames=['gibsonos'])
-        self.assertNotIn('gibsonos', cleaner.kept_usernames)
+        _, cleaned, users = self._clean(usernames=['gibsonos'])
+        self.assertNotIn('gibsonos', users.kept_names)
         value = users.get('gibsonos')
         self.assertRegex(value, r'^obfuscateduser\d+$')
         self.assertIn(f"ID={value}", cleaned['etc/os-release'])

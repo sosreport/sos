@@ -13,6 +13,13 @@ import re
 from sos.cleaner.mappings import SoSMap
 
 
+def bare_name(name):
+    """The login name alone of ``name``: 'dade' for both
+    'dade@ellingson.com' and 'ELLINGSON\\dade'.
+    """
+    return name.split('\\')[-1].split('@')[0]
+
+
 class SoSUsernameMap(SoSMap):
     """Mapping to store usernames matched from ``lastlog`` output.
 
@@ -31,9 +38,8 @@ class SoSUsernameMap(SoSMap):
     shown_width = 8
 
     _value_re = re.compile(r'^obfuscateduser(\d+)$')
-    # names, in lower case, never given a value: the accounts of the
-    # system and what the OS calls itself, which the cleaner sets
-    kept_names = frozenset()
+    # the names given with --usernames, in lower case, which are never kept
+    named = frozenset()
 
     def __init__(self, *args, **kwargs):
         self.name_count = 0
@@ -44,6 +50,12 @@ class SoSUsernameMap(SoSMap):
 
     def ignore_item(self, item):
         return item.lower() in self.kept_names or super().ignore_item(item)
+
+    def keep(self, items):
+        """Keep the accounts of the system and what the OS calls itself,
+        unless the user named one.
+        """
+        self.kept_names = self.kept_names | (frozenset(items) - self.named)
 
     def load_config(self, entries, section=None):
         """Continue the counter past the highest loaded value."""

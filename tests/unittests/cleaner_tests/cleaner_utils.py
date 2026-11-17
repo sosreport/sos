@@ -19,6 +19,7 @@ from sos.cleaner import SoSCleaner
 from sos.cleaner.mapfile import merge_section
 from sos.cleaner.archives import extract_archive
 from sos.cleaner.archives.generic import DataDirArchive
+from sos.cleaner.engine.pipeline import ArchiveRun
 from sos.options import SoSOptions
 
 
@@ -30,24 +31,32 @@ def _fold_in(_map, other):
 
 
 class _FakeCleaner:
-    """Just enough of SoSCleaner to run its renaming passes"""
+    """Just enough of SoSCleaner for an ArchiveRun to run its renaming
+    steps"""
 
     obfuscate_string = SoSCleaner.obfuscate_string
-    _obfuscate_name = SoSCleaner._obfuscate_name
-    obfuscate_directory_names = SoSCleaner.obfuscate_directory_names
-    obfuscate_symlinks = SoSCleaner.obfuscate_symlinks
+    obfuscate_name = SoSCleaner.obfuscate_name
+    dry_run = False
+    nested_archive = None
 
     def __init__(self, parsers):
         self.parsers = parsers
-
-    def late_round(self):
         # no other run shares these maps, so there is no lock to take
-        return mock.MagicMock()
+        self.rounds = mock.MagicMock()
 
     def log_info(self, *args, **kwargs):
         pass
 
     log_debug = log_info
+
+
+def _extracted_tops(top):
+    """The top directories of the tarballs extracted under ``top``, the
+    cleaner's own directory of its tmp dir."""
+    return [name for where in os.listdir(top)
+            if os.path.isdir(join(top, where))
+            for name in os.listdir(join(top, where))
+            if os.path.isdir(join(top, where, name))]
 
 
 def _write_tree(root, files):
@@ -155,11 +164,21 @@ class _ArchiveFixture():
 
     @staticmethod
     def _scan_with(cleaner, root):
+        """What pass one finds in ``root``, with no allocation round"""
         archive = DataDirArchive(root, cleaner.tmpdir, False, 'obfuscate')
         archive.set_parsers(cleaner.parsers)
+        cleaner.completed_reports = []
+        scanned = []
+
+        def scanned_alone(run):
+            scanned.append(run.result)
+            return False
+
         with mock.patch.object(DataDirArchive, 'certificate_text',
-                               return_value=_ArchiveFixture.CERT_TEXT):
-            return cleaner.scan_report(archive)
+                               return_value=_ArchiveFixture.CERT_TEXT), \
+                mock.patch.object(ArchiveRun, 'allocate', scanned_alone):
+            cleaner.clean_archives([archive], 1)
+        return scanned[0]
 
     @staticmethod
     def _clean_with(cleaner, root, keep_binary=False):
@@ -171,7 +190,7 @@ class _ArchiveFixture():
                                return_value=_ArchiveFixture.CERT_TEXT), \
                 mock.patch.object(DataDirArchive, 'certificate_to_text',
                                   _certificate_to_text):
-            cleaner.obfuscate_report(archive)
+            cleaner.clean_archives([archive], 1)
         return archive
 
     @staticmethod
@@ -180,6 +199,11 @@ class _ArchiveFixture():
         section = cleaner.cleaner_md.add_section.return_value
         return [call.args[1] for call in section.add_field.call_args_list
                 if call.args[0] == 'pass_two_misses']
+
+    @staticmethod
+    def _read(path):
+        with open(path, encoding='utf-8') as f:
+            return f.read()
 
     @staticmethod
     def _tree_of(root):

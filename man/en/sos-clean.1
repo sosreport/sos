@@ -329,9 +329,10 @@ is fixed.
 The run was canceled.
 .TP
 .B 143
-The run was stopped by a SIGTERM while it was obfuscating. As when it is canceled, its workers
-are stopped, nothing more is written to the mapping file, and the temporary directory is left in
-place and named; for \fBsos report\fR and \fBsos collect\fR, nothing is packaged.
+The run was stopped by a SIGTERM while it was reading, extracting or obfuscating archives. As
+when it is canceled, its workers, an extraction among them, are stopped at once, nothing more is
+written to the mapping file, and the temporary directory is left in place and named; for
+\fBsos report\fR and \fBsos collect\fR, nothing is packaged.
 .LP
 Any other failure, such as a target that does not exist or a dry run that could not scan an
 archive, exits with status 1.

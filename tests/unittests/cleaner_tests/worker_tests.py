@@ -6,6 +6,7 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import errno
 import logging
 import multiprocessing
 import os
@@ -19,10 +20,11 @@ import unittest
 from os.path import join
 from unittest import mock
 
-from sos.cleaner.exceptions import CleanerFatalError
+from sos.cleaner.exceptions import CleanerFatalError, CleanerTerminated
 from sos.cleaner.archives import extract_archive
 from sos.cleaner.archives.sos import SoSReportArchive, SoSReportDirectory
-from sos.cleaner.engine.workers import Step, WorkerPool, start_child
+from sos.cleaner.engine.workers import (Children, Step, StepFailed, WorkerPool,
+                                        start_child)
 from tests.unittests.cleaner_tests.cleaner_utils import _warn_then_return
 
 
@@ -203,6 +205,85 @@ def _crash_override(kind):
     if kind == 'full':
         raise OSError(28, 'No space left on device')
     raise PermissionError(13, 'Permission denied')
+
+
+def _sleep_then(seconds, value):
+    """A step's work: sleep, then give ``value``, or raise it if it is
+    an exception"""
+    time.sleep(seconds)
+    if isinstance(value, Exception):
+        raise value
+    return value
+
+
+class ChildrenTests(unittest.TestCase):
+    """One loop hears from every child process, and stops them all."""
+
+    def test_a_lone_step_gives_its_value_or_its_error(self):
+        self.assertEqual(Children().run(_sleep_then, (0, 'zerocool')),
+                         'zerocool')
+        with self.assertRaises(StepFailed) as err:
+            Children().run(_sleep_then, (0, ValueError('garbage file')))
+        self.assertEqual(str(err.exception), 'ValueError: garbage file')
+        with self.assertRaises(CleanerFatalError):
+            Children().run(_sleep_then,
+                           (0, OSError(errno.ENOSPC, 'No space left')))
+
+    def test_what_stops_the_wait_stops_the_step(self):
+        children = Children()
+        start = time.monotonic()
+
+        def hear(timeout=None):  # pylint: disable=unused-argument
+            raise CleanerTerminated
+
+        with mock.patch.object(children, 'hear', hear), \
+                self.assertRaises(CleanerTerminated):
+            children.run(_sleep_then, (60, None))
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertEqual(children.processes, [])
+
+    def test_a_child_gone_quiet_is_settled_on_the_second_tick(self):
+        children = Children()
+        self.assertFalse(children.settled('gibson', True))
+        self.assertFalse(children.settled('gibson', False))
+        self.assertFalse(children.settled('gibson', True))
+        self.assertTrue(children.settled('gibson', True))
+        children.heard_from('gibson')
+        self.assertFalse(children.settled('gibson', True))
+        # once settled, the key's next child has two ticks of its own, as
+        # the run of the next pipeline under the same index does
+        self.assertTrue(children.settled('gibson', True))
+        self.assertFalse(children.settled('gibson', True))
+        self.assertTrue(children.settled('gibson', True))
+        self.assertEqual(children._quiet, {})
+
+    def test_a_child_is_noted_before_a_held_signal_is_let_through(self):
+        # a SIGTERM that came during the fork raises its exception as the
+        # signals are let through, before the process is returned
+        class Stopped(Exception):
+            pass
+
+        def crash_override(signum, frame):  # pylint: disable=unused-argument
+            raise Stopped()
+
+        real_start = multiprocessing.Process.start
+
+        def start(process):
+            real_start(process)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        self.addCleanup(lambda: [child.kill() for child in
+                                 multiprocessing.active_children()])
+        self.addCleanup(signal.signal, signal.SIGTERM,
+                        signal.signal(signal.SIGTERM, crash_override))
+        children = Children()
+        with mock.patch.object(multiprocessing.Process, 'start', start), \
+                self.assertRaises(Stopped):
+            children.step(time.sleep, (30,), 'step')
+        self.assertEqual(len(children.processes), 1)
+        child = children.processes[0]
+        children.stop()
+        self.assertFalse(child.is_alive())
 
 
 class StepTests(unittest.TestCase):

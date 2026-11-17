@@ -20,16 +20,19 @@ from ipaddress import ip_address, ip_interface, ip_network
 from os.path import join
 from unittest import mock
 
-from sos.cleaner import SoSCleaner
 from sos.cleaner.mapfile import MapFile, FORMAT
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.mappings.ip_map import SoSIPMap
+from sos.cleaner.mappings.mac_map import SoSMacMap
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.mappings.username_map import SoSUsernameMap
+from sos.cleaner.mappings import SoSMap
 from sos.cleaner.engine.scan import ScanResult, allocation_order
+from sos.cleaner.preppers.ip import IPPrepper
 from sos.cleaner.archives.sos import SoSReportArchive
+from sos.cleaner.engine.rounds import AllocationRounds
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _in_place_cleaner,
                                                          _write_tree)
@@ -48,7 +51,7 @@ class AllocationRoundTests(_ArchiveFixture, unittest.TestCase):
                 result.add(key, item, (f"file{num:03}", 1, 0))
         cleaner = self._cleaner(tempfile.mkdtemp(), known=known, start=True)
         self.addCleanup(shutil.rmtree, os.path.dirname(cleaner.tmpdir))
-        summary = cleaner.allocate_round(result)
+        summary = cleaner.rounds.allocate(result)
         return summary, {p.map_file_key: p.mapping for p in cleaner.parsers}
 
     def test_order_puts_networks_first_and_names_before_longer_names(self):
@@ -63,10 +66,54 @@ class AllocationRoundTests(_ArchiveFixture, unittest.TestCase):
                 ('ipv6_map', 'fd12:3456:789a::/48'),
                 ('ip_map', '10.20.30.0/24'))):
             result.add(key, item, ('file', num, 0))
-        self.assertEqual([item for _, item in allocation_order(result)], [
+        maps = {'mac_map': SoSMacMap(), 'hostname_map': SoSHostnameMap(),
+                'ip_map': SoSIPMap(), 'ipv6_map': SoSIPv6Map(),
+                'keyword_map': SoSKeywordMap()}
+        ordered = allocation_order(result, maps)
+        self.assertEqual([item for _, item in ordered], [
             '10.20.30.0/24', 'fd12:3456:789a::/48', '10.20.30.5',
             'fd12:3456:789a::5', 'ellingson.com', 'gibson.example.com',
             'db-gibson.example.com', '52:54:00:12:34:56'])
+
+    def test_a_map_places_its_own_steps(self):
+        class EarlyKeywordMap(SoSKeywordMap):
+            allocation_steps = ((5, None, None),)
+
+        result = ScanResult()
+        result.add('username_map', 'zerocool', ('file', 0, 0))
+        result.add('ip_map', '10.20.30.5', ('file', 1, 0))
+        result.add('keyword_map', 'davinci', ('file', 2, 0))
+        maps = {'ip_map': SoSIPMap(), 'username_map': SoSUsernameMap()}
+        for keywords, first in ((SoSKeywordMap, 'ip_map'),
+                                (EarlyKeywordMap, 'keyword_map')):
+            with self.subTest(keywords=keywords.__name__):
+                maps['keyword_map'] = keywords()
+                ordered = allocation_order(result, maps)
+                self.assertEqual(ordered[0][0], first)
+                # a map with no steps of its own comes last, by key
+                self.assertEqual(ordered[-1], ('username_map', 'zerocool'))
+        # what is on disk wins for an entry both hold, unless the map
+        # merges its entries
+        self.assertEqual(SoSMap.merge_entry('theirs', 'ours'), 'theirs')
+
+    def test_an_item_no_step_takes_is_still_taken(self):
+        class PickyKeywordMap(SoSKeywordMap):
+            allocation_steps = ((5, lambda item, kind=None:
+                                 item.endswith('0'), None),
+                                (6, lambda item, kind=None:
+                                 item.startswith('t'), None))
+
+        result = ScanResult()
+        for num, item in enumerate(('tkt-100', 'tkt-123', 'case-77',
+                                    'case-80')):
+            result.add('keyword_map', item, ('file', num, 0))
+        result.add('username_map', 'zerocool', ('file', 9, 0))
+        ordered = allocation_order(result, {'keyword_map': PickyKeywordMap()})
+        # each once, those no step takes after every step, by position
+        self.assertEqual(ordered, [
+            ('keyword_map', 'tkt-100'), ('keyword_map', 'case-80'),
+            ('keyword_map', 'tkt-123'), ('keyword_map', 'case-77'),
+            ('username_map', 'zerocool')])
 
     def test_address_falls_in_its_network_in_either_order(self):
         for key, network, address in (
@@ -80,6 +127,20 @@ class AllocationRoundTests(_ArchiveFixture, unittest.TestCase):
                                   ip_network(dataset[network]))
                     self.assertEqual(set(summary[key]),
                                      {network, address})
+
+    def test_a_network_an_address_implies_is_placed_with_the_others(self):
+        # 10.0.5.7/16 names the /16 between the /8 and the /24
+        _, maps = self._round({'ip_map': ['10.0.5.7/16', '10.0.5.0/24',
+                                          '10.0.0.0/8']})
+        ip_map = maps['ip_map']
+        nets = [ip_network(ip_map.get(net))
+                for net in ('10.0.0.0/8', '10.0.0.0/16', '10.0.5.0/24')]
+        self.assertTrue(nets[1].subnet_of(nets[0]))
+        self.assertTrue(nets[2].subnet_of(nets[1]))
+        self.assertIn(ip_interface(ip_map.get('10.0.5.7/16')).ip, nets[2])
+        self.assertEqual(ip_map.implied_items('10.0.5.0/24'), ())
+        self.assertEqual(ip_map.implied_items('10.0.5.7'), ())
+        self.assertEqual(ip_map.implied_items('10.0.5.7/0'), ())
 
     def test_a_round_places_networks_inside_the_networks_holding_them(self):
         # as fib_trie lists them: a trie node inside the interface's
@@ -103,6 +164,41 @@ class AllocationRoundTests(_ArchiveFixture, unittest.TestCase):
         self.assertEqual(given['192.168.1.255'],
                          str(outer.broadcast_address))
 
+    def test_a_preload_leaves_addresses_to_pass_one(self):
+        # pass one scans 'ip -o addr' with every other file, so its
+        # networks nest with theirs: in a round of their own they were
+        # placed before chrony's /25, which took a block apart from eth0's
+        # network, and so did the default route through it
+        files = {'sos_commands/networking/ip_-o_addr':
+                 '2: eth0    inet 10.77.5.200/24 brd 10.77.5.255 scope '
+                 'global eth0\n',
+                 'etc/chrony.conf': 'allow 10.77.5.0/25\n',
+                 'sos_commands/networking/ip_route':
+                 'default via 10.77.5.1 dev eth0\n'}
+        archive = mock.Mock(
+            spec_set=('is_sos', 'is_insights', 'get_file_content',
+                      'set_parsers', 'ui_name', 'archive_name'),
+            is_sos=True, is_insights=False, ui_name='sosreport-gibson',
+            archive_name='sosreport-gibson',
+            get_file_content=lambda name: files.get(name, ''))
+        workdir, root = self._fixture(files)
+        cleaner = self._cleaner(workdir, start=True)
+        self.addCleanup(cleaner.finalize)
+        cleaner.prep.prepare_archive(archive, IPPrepper(options=cleaner.opts))
+        ip_map = {p.map_file_key: p.mapping
+                  for p in cleaner.parsers}['ip_map']
+        self.assertEqual(ip_map.dataset, {})
+        cleaner.generate_parser_item_regexes()
+        _ArchiveFixture._clean_with(cleaner, root)
+        eth0 = ip_interface(ip_map.get('10.77.5.200/24')).network
+        gateway = ip_map.get('10.77.5.1')
+        self.assertIn(ip_address(gateway), eth0)
+        self.assertTrue(ip_network(ip_map.get('10.77.5.0/25')).subnet_of(
+            eth0))
+        self.assertEqual(_ArchiveFixture._read(
+            join(root, 'sos_commands/networking/ip_route')),
+            f"default via {gateway} dev eth0\n")
+
     def test_a_subnet_takes_the_block_of_its_preloaded_hosts(self):
         cleaner = self._cleaner(tempfile.mkdtemp(), start=True)
         self.addCleanup(shutil.rmtree, os.path.dirname(cleaner.tmpdir))
@@ -116,7 +212,7 @@ class AllocationRoundTests(_ArchiveFixture, unittest.TestCase):
                                     '10.44.12.0', '10.44.12.5',
                                     '10.44.12.255')):
             result.add('ip_map', item, ('fib_trie', num, 0))
-        cleaner.allocate_round(result)
+        cleaner.rounds.allocate(result)
         outer = ip_network(names.get('10.44.12.0/24'))
         node = ip_network(names.get('10.44.12.0/28'))
         self.assertEqual(node.network_address, outer.network_address)
@@ -165,7 +261,7 @@ cleaner = SoSCleaner(in_place=True, hook_commons={
     'options': options, 'tmpdir': workdir, 'sys_tmp': workdir,
     'policy': policy, 'manifest': mock.MagicMock()})
 archive = DataDirArchive(sys.argv[1], workdir, False, 'obfuscate')
-cleaner._prepare_archive_with_prepper(
+cleaner.prep.prepare_archive(
     archive, UsernamePrepper(options=cleaner.opts))
 mapping = [p.mapping for p in cleaner.parsers
            if p.map_file_key == 'username_map'][0]
@@ -204,6 +300,46 @@ class LockedRoundTests(unittest.TestCase):
         return {key: content[key]['entries']
                 for key in ('hostname_map', 'ip_map', 'mac_map')}
 
+    @staticmethod
+    def _lock_free(path):
+        fd = os.open(f"{path}.lock", os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+        finally:
+            os.close(fd)
+
+    def test_nothing_is_written_once_the_rounds_stop(self):
+        cleaner, parsers = _in_place_cleaner(self, self._workdir())
+        addresses = parsers['ip_map'].mapping
+        path = cleaner.opts.map_file
+        with cleaner.rounds.locked():
+            addresses.get('10.1.1.1')
+        with open(path, encoding='utf-8') as mf:
+            written = mf.read()
+        # a round a call outside late() opened, open when they stop
+        addresses.get('10.2.2.2')
+        self.assertFalse(self._lock_free(path))
+        cleaner.rounds.stop()
+        self.assertTrue(self._lock_free(path))
+        with cleaner.rounds.late():
+            late = addresses.get('10.3.3.3')
+        outside = addresses.get('10.4.4.4')
+        self.assertFalse(cleaner.rounds.is_open)
+        self.assertTrue(self._lock_free(path))
+        with cleaner.rounds.locked():
+            joey = addresses.get('10.5.5.5')
+            self.assertTrue(self._lock_free(path))
+        # still given values, which are this run's alone
+        for item, value in (('10.3.3.3', late), ('10.4.4.4', outside),
+                            ('10.5.5.5', joey)):
+            self.assertNotEqual(value, item)
+        cleaner.rounds.close()
+        with open(path, encoding='utf-8') as mf:
+            self.assertEqual(mf.read(), written)
+
     def test_a_file_that_could_not_be_backed_up_is_never_rewritten(self):
         workdir = self._workdir()
         shared = join(workdir, 'shared_mapping')
@@ -215,7 +351,7 @@ class LockedRoundTests(unittest.TestCase):
             cleaner, parsers = _in_place_cleaner(self, workdir,
                                                  map_file=shared)
         with self.assertLogs('sos', level='ERROR') as logs:
-            with cleaner.locked_round():
+            with cleaner.rounds.locked():
                 value = parsers['ip_map'].mapping.get('10.0.0.8')
         # the run goes on, and writing the file would lose what it holds
         self.assertNotEqual(value, '10.0.0.8')
@@ -228,7 +364,7 @@ class LockedRoundTests(unittest.TestCase):
         workdir = self._workdir()
         shared = join(workdir, 'shared_mapping')
         cleaner, parsers = _in_place_cleaner(self, workdir, map_file=shared)
-        with cleaner.locked_round():
+        with cleaner.rounds.locked():
             mine = parsers['ip_map'].mapping.get('10.0.0.8')
             word = parsers['keyword_map'].mapping.get('ellingson')
         with open(shared, encoding='utf-8') as mf:
@@ -240,7 +376,7 @@ class LockedRoundTests(unittest.TestCase):
         with open(shared, 'w', encoding='utf-8') as mf:
             json.dump(content, mf)
         with self.assertLogs('sos', level='ERROR') as logs:
-            with cleaner.locked_round():
+            with cleaner.rounds.locked():
                 other = parsers['ip_map'].mapping.get('10.0.0.7')
         self.assertIn('cannot be loaded', logs.output[0])
         self.assertIn('ip_map', logs.output[0])
@@ -252,7 +388,7 @@ class LockedRoundTests(unittest.TestCase):
         # a section that could be read was still taken in
         self.assertEqual(parsers['keyword_map'].mapping.get('plague'),
                          'obfuscatedword9')
-        with cleaner.locked_round():
+        with cleaner.rounds.locked():
             parsers['ip_map'].mapping.get('10.0.0.6')
         with open(shared, encoding='utf-8') as mf:
             self.assertEqual(json.load(mf), content)
@@ -276,7 +412,7 @@ class LockedRoundTests(unittest.TestCase):
         cleaner, parsers = _in_place_cleaner(self, workdir, map_file=shared)
         self.assertTrue(parsers['ip_map'].mapping.section_discarded)
         with mock.patch.object(cleaner, 'log_error') as log_error:
-            with cleaner.locked_round():
+            with cleaner.rounds.locked():
                 mine = parsers['ip_map'].mapping.get('10.0.0.8')
         log_error.assert_not_called()
         with open(shared, encoding='utf-8') as mf:
@@ -297,7 +433,7 @@ class LockedRoundTests(unittest.TestCase):
                                              no_update=True)
         words = parsers['keyword_map'].mapping
         mine = words.get('ellingson')
-        cleaner.fold_in({'keyword_map': {
+        cleaner.rounds.fold_in({'keyword_map': {
             'version': SoSKeywordMap.version,
             'entries': {'ellingson': 'obfuscatedword7',
                         'plague': 'obfuscatedword3'}}})
@@ -315,14 +451,14 @@ class LockedRoundTests(unittest.TestCase):
         allocated, ready = events
         if delay:
             ready.wait(60)
-            allocate = SoSCleaner.allocate_round
+            allocate = AllocationRounds.allocate
 
             def slow(this, result):
                 summary = allocate(this, result)
                 allocated.set()
                 time.sleep(delay)
                 return summary
-            with mock.patch.object(SoSCleaner, 'allocate_round', slow):
+            with mock.patch.object(AllocationRounds, 'allocate', slow):
                 cleaner.execute()
         else:
             # this run has read the file; it starts once the other has
@@ -413,7 +549,7 @@ class LockedRoundTests(unittest.TestCase):
         # would raise if the lock were still held
         with open(lock_path, 'rb') as lockf:
             fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        self.assertIsNone(cleaner._round)  # pylint: disable=W0212
+        self.assertFalse(cleaner.rounds.is_open)
         cleaner.finalize()
         self.assertEqual(
             parsers['hostname_map'].mapping.get('gibson.example.com'),
@@ -461,8 +597,7 @@ class LockedRoundTests(unittest.TestCase):
         def reading(archive, path):
             content = get_content(archive, path)
             if content:
-                # pylint: disable=protected-access
-                read_in_round[path] = cleaner._round is not None
+                read_in_round[path] = cleaner.rounds.is_open
             return content
 
         # a directory holding sos_logs is a report
@@ -614,7 +749,7 @@ class RealItemValueTests(_ArchiveFixture, unittest.TestCase):
                 result.add(key, item, (f"file{num:03}", 1, 0))
         cleaner = self._cleaner(tempfile.mkdtemp(), start=True)
         self.addCleanup(shutil.rmtree, os.path.dirname(cleaner.tmpdir))
-        cleaner.allocate_round(result)
+        cleaner.rounds.allocate(result)
         maps = {p.map_file_key: p.mapping for p in cleaner.parsers}
         hosts = maps['hostname_map'].hosts
         self.assertEqual(hosts, {'host1': 'host2', 'host0': 'host3',

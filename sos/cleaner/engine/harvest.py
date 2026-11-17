@@ -13,15 +13,14 @@ cleans any of them. A host's short name is replaced only once the map
 knows the name in full, and a bare 'gibson' in the first node would stay
 as written if 'gibson.example.com' were first seen in a later one. So
 each node's tarball is read once, start to end, before prepping: for the
-names the hostname parser's pattern finds wherever pass one would look,
-and for the files the preppers read, which they would otherwise take from
-the compressed tarball one seek at a time.
+names the pattern of each parser that reads ahead, see
+``SoSCleanerParser.reads_ahead``, finds wherever pass one would look, and
+for the files the preppers read, which they would otherwise take from the
+compressed tarball one seek at a time.
 """
 
 import logging
-import multiprocessing
 import os
-import queue
 import shutil
 import tarfile
 
@@ -30,12 +29,10 @@ from pathlib import PurePosixPath
 from sos.cleaner.archives import text_encoding
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
 from sos.cleaner.engine.scan import (CERTIFICATE, CLEANED, REMOVE, SKIP,
-                                     SYMLINK, UNPARSED)
+                                     SYMLINK, UNPARSED, skipped_by_all)
 from sos.cleaner.engine.workers import Step
+from sos.utilities import CERTIFICATE_SUFFIXES
 
-# how long the parent waits for news from a child before it looks at
-# whether they are all still running
-TICK = 0.5
 # a file read ahead is kept in memory up to this size, in case a link the
 # preppers read points to it, as /etc/resolv.conf does, and a tarball may
 # hold the target first; and up to this much in all
@@ -44,7 +41,6 @@ LINKED_TOTAL = 32 * 1024 * 1024
 # a file larger than this is classified before it is read, rather than
 # only once it is found to hold a match
 READ_FIRST_SIZE = 1024 * 1024
-CERTIFICATE_SUFFIXES = (".csr", ".crt", ".pem", ".key")
 
 
 class Harvest():
@@ -52,10 +48,10 @@ class Harvest():
 
     ``prep_files`` holds the content of the files the preppers read, by
     path relative to the node's root, and ``members`` the paths of all its
-    files and links. ``names`` and ``in_names`` hold what the hostname
-    parser's pattern matched, as written, in the content and in the names
-    of the files that pass one would scan, each with the path of the file
-    it was first seen in.
+    files and links. ``names`` and ``in_names`` hold, by map key, what the
+    pattern of each parser that reads ahead matched, as written, in the
+    content and in the names of the files that pass one would scan, each
+    with the path of the file it was first seen in.
     """
 
     def __init__(self, source=''):
@@ -65,13 +61,19 @@ class Harvest():
         self.names = {}
         self.in_names = {}
 
-    def found(self, kind, matches, rel_name):
-        """Note ``matches`` as first seen in ``rel_name``, unless seen
-        before. ``kind`` is 'names' or 'in_names'.
+    def found(self, key, kind, matches, rel_name):
+        """Note ``matches`` of map ``key`` as first seen in ``rel_name``,
+        unless seen before. ``kind`` is 'names' or 'in_names'.
         """
-        seen = getattr(self, kind)
+        seen = getattr(self, kind).setdefault(key, {})
         for match in matches:
             seen.setdefault(match, rel_name)
+
+    def found_in_name(self, matches, rel_name):
+        """Note ``matches``, ``{map key: matches}`` in a file's or a
+        directory's name, as first seen in ``rel_name``."""
+        for key, found in matches.items():
+            self.found(key, 'in_names', found, rel_name)
 
 
 class PrepPaths():
@@ -108,13 +110,19 @@ class PrepPaths():
                    for pattern in self.patterns)
 
 
-def harvest_file(archive, parser, filename, harvest):
-    """Add to ``harvest`` what ``parser``'s pattern matches in the name and
-    the content of ``filename``, a file of ``archive`` on disk, where pass
-    one would scan them: the file is classified as pass one classifies it.
-    Nothing is asked of the map. Most files hold no match at all, and the
-    look at its content that classifying takes is spent only on one that
-    does, unless the file is large or may be a certificate.
+def _in_name(readers, name):
+    """What the pattern of each of ``readers`` matches in ``name``."""
+    return {p.map_file_key: p.matches_as_written(name) for p in readers}
+
+
+def harvest_file(archive, readers, filename, harvest):
+    """Add to ``harvest`` what the pattern of each of ``readers``, parsers
+    that read ahead, matches in the name and the content of ``filename``, a
+    file of ``archive`` on disk, where pass one would scan them: the file is
+    classified as pass one classifies it. Nothing is asked of the maps.
+    Most files hold no match at all, and the look at its content that
+    classifying takes is spent only on one that does, unless the file is
+    large or may be a certificate.
 
     :returns:   Whether pass one would scan the file's name
     :rtype:     ``bool``
@@ -131,36 +139,42 @@ def harvest_file(archive, parser, filename, harvest):
             return False
         if action.action == CERTIFICATE:
             name = f"{name}.text"
-    in_name = parser.matches_as_written(name)
-    if action is not None and not _scans(parser, action):
-        harvest.found('in_names', in_name, rel_name)
+    in_name = _in_name(readers, name)
+    scanning = [p for p in readers if action is None or _scans(p, action)]
+    if not scanning:
+        harvest.found_in_name(in_name, rel_name)
         return True
     if action is not None and action.action == CERTIFICATE:
         found = _matches_in(
-            parser, archive.certificate_text(filename).splitlines())
+            scanning, archive.certificate_text(filename).splitlines())
     else:
         with open(filename, 'r', encoding=text_encoding(filename),
                   errors='replace') as content:
-            found = _matches_in(parser, content)
+            found = _matches_in(scanning, content)
     if action is None:
-        if not in_name and not found:
-            # whatever pass one makes of it, it gives the parser nothing
+        if not any(in_name.values()) and not any(found.values()):
+            # whatever pass one makes of it, it gives the parsers nothing
             return True
         action = archive.classify_file(filename)
         if action.action in (SKIP, REMOVE, UNPARSED, SYMLINK):
             return False
-    harvest.found('in_names', in_name, rel_name)
-    if _scans(parser, action):
-        harvest.found('names', found, rel_name)
+    harvest.found_in_name(in_name, rel_name)
+    for parser in scanning:
+        if _scans(parser, action):
+            harvest.found(parser.map_file_key, 'names',
+                          found[parser.map_file_key], rel_name)
     return True
 
 
-def _matches_in(parser, lines):
-    """What ``parser``'s pattern matches in ``lines``, each match once"""
-    found = set()
+def _matches_in(readers, lines):
+    """What the pattern of each of ``readers`` matches in ``lines``, each
+    match once, by map key"""
+    found = {p.map_file_key: set() for p in readers}
     for line in lines:
         if line.strip():
-            found.update(parser.matches_as_written(line))
+            for parser in readers:
+                found[parser.map_file_key].update(
+                    parser.matches_as_written(line))
     return found
 
 
@@ -203,10 +217,7 @@ def harvest_node(archive, parsers, wanted, scratch):
     harvest = Harvest(archive.archive_name)
     # pass one logs what it makes of each file, once is enough
     logging.getLogger('sos').setLevel(logging.INFO)
-    hostname = None
-    for parser in parsers:
-        if parser.map_file_key == 'hostname_map':
-            hostname = parser
+    readers = [parser for parser in parsers if parser.reads_ahead]
     archive.set_parsers(parsers)
     archive.extracted_path = scratch
     # links, by path, to their targets: a link the preppers read gets its
@@ -232,8 +243,8 @@ def harvest_node(archive, parsers, wanted, scratch):
                     links[rel_name] = (target, member.islnk())
                     if target and wanted.wanted(rel_name):
                         also.add(target)
-                    if member.issym() and hostname is not None:
-                        _harvest_symlink(parsers, hostname, member, rel_name,
+                    if member.issym() and readers:
+                        _harvest_symlink(parsers, readers, member, rel_name,
                                          harvest)
                     continue
                 if not member.isfile():
@@ -245,7 +256,7 @@ def harvest_node(archive, parsers, wanted, scratch):
                         open(path, 'wb') as dest:
                     shutil.copyfileobj(source, dest)
                 try:
-                    _harvest_member(archive, hostname, path, rel_name,
+                    _harvest_member(archive, readers, path, rel_name,
                                     wanted.wanted(rel_name) or
                                     rel_name in also, harvest, named)
                     if member.size <= LINKED_SIZE and \
@@ -260,20 +271,19 @@ def harvest_node(archive, parsers, wanted, scratch):
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     linked.update(harvest.prep_files)
-    if hostname is not None:
+    if readers:
         # the names pass one scans besides the files': the archive's own
         # and every directory's
-        harvest.found('in_names', hostname.matches_as_written(
-            archive.archive_name), '')
+        harvest.found_in_name(_in_name(readers, archive.archive_name), '')
         for rel_name in sorted(dirs):
-            harvest.found('in_names', hostname.matches_as_written(
-                os.path.basename(rel_name)), rel_name)
+            harvest.found_in_name(
+                _in_name(readers, os.path.basename(rel_name)), rel_name)
     for rel_name, (target, hard) in links.items():
         if target in linked and wanted.wanted(rel_name):
             harvest.prep_files[rel_name] = linked[target]
-        if hard and hostname is not None and target in named:
-            harvest.found('in_names', hostname.matches_as_written(
-                os.path.basename(rel_name)), rel_name)
+        if hard and readers and target in named:
+            harvest.found_in_name(
+                _in_name(readers, os.path.basename(rel_name)), rel_name)
     return harvest
 
 
@@ -286,16 +296,14 @@ def _note_dirs(rel_name, is_dir, dirs):
         path = os.path.dirname(path)
 
 
-def _harvest_symlink(parsers, hostname, member, rel_name, harvest):
+def _harvest_symlink(parsers, readers, member, rel_name, harvest):
     """Harvest the path of the symlink ``member`` and its target for
-    ``hostname``, as pass one scans both, unless every parser skips it.
+    ``readers``, as pass one scans both, unless every parser skips it.
     """
-    if all(any(skip.match(rel_name) for skip in parser.skip_patterns)
-           for parser in parsers):
+    if skipped_by_all(parsers, rel_name):
         return
     for name in (rel_name, member.linkname):
-        harvest.found('in_names', hostname.matches_as_written(name),
-                      rel_name)
+        harvest.found_in_name(_in_name(readers, name), rel_name)
 
 
 def _link_target(member):
@@ -307,10 +315,10 @@ def _link_target(member):
     return _member_rel_name(target)
 
 
-def _harvest_member(archive, hostname, path, rel_name, kept, harvest,
+def _harvest_member(archive, readers, path, rel_name, kept, harvest,
                     named):
     """Keep the content of the file at ``path`` if ``kept``, and harvest
-    it for ``hostname``. A file that cannot be read is one pass one would
+    it for ``readers``. A file that cannot be read is one pass one would
     remove, unless the system is failing.
     """
     try:
@@ -318,8 +326,7 @@ def _harvest_member(archive, hostname, path, rel_name, kept, harvest,
             with open(path, 'r', encoding='utf-8',
                       errors='replace') as content:
                 harvest.prep_files[rel_name] = content.read()
-        if hostname is not None and \
-                harvest_file(archive, hostname, path, harvest):
+        if readers and harvest_file(archive, readers, path, harvest):
             named.add(rel_name)
     except CleanerFatalError:
         raise
@@ -354,10 +361,8 @@ class NodeHarvest():
                         in enumerate(archives)
                         if not archive.is_extracted and archive.is_tarfile]
         self.wanted = wanted
-        self.outbox = multiprocessing.Queue()
+        self.children = cleaner.children
         self.running = {}
-        # ticks for which a child has been gone without a word, by node
-        self.quiet = {}
         self.found = {}
 
     def run(self):
@@ -372,12 +377,11 @@ class NodeHarvest():
         try:
             while self.waiting or self.running:
                 self._start()
-                try:
-                    tag, sent = self.outbox.get(timeout=TICK)
-                except queue.Empty:
+                heard = self.children.hear()
+                if heard is None:
                     self._idle()
                 else:
-                    self._take(tag, sent)
+                    self._take(heard[0][1], heard[1])
         except BaseException:
             self.cleaner.stop_workers()
             raise
@@ -388,18 +392,14 @@ class NodeHarvest():
             index, archive = self.waiting.pop(0)
             scratch = os.path.join(self.cleaner.tmpdir, f"read-ahead-{index}")
             try:
-                step = Step(harvest_node, (archive, self.cleaner.parsers,
-                                           self.wanted, scratch),
-                            self.outbox, index)
+                step = self.children.step(
+                    harvest_node,
+                    (archive, self.cleaner.parsers, self.wanted, scratch),
+                    ('read-ahead', index))
             except OSError as err:
                 raise CleanerFatalError(
                     f"could not start a process to read "
                     f"{archive.archive_name}: {err}") from err
-            # pylint: disable=protected-access
-            self.cleaner._workers = [
-                proc for proc in self.cleaner._workers
-                if proc.exitcode is None
-            ] + [step.process]
             self.running[index] = (step, archive)
 
     def _take(self, index, sent):
@@ -409,6 +409,7 @@ class NodeHarvest():
             return
         step, archive = self.running.pop(index)
         step.process.join()
+        self.children.heard_from(step.tag)
         if outcome == Step.FATAL:
             raise CleanerFatalError(value)
         if outcome == Step.FAILED:
@@ -417,15 +418,12 @@ class NodeHarvest():
         self.found[index] = value
 
     def _idle(self):
-        """Nothing came for a tick: a child that exited had sent all it was
-        going to, so a second quiet tick settles it.
+        """Nothing came for a tick: settle a child gone without a word,
+        see ``Children.settled()``.
         """
         for index, (step, archive) in list(self.running.items()):
-            if step.process.exitcode is None:
-                self.quiet[index] = 0
-                continue
-            self.quiet[index] = self.quiet.get(index, 0) + 1
-            if self.quiet[index] >= 2:
+            if self.children.settled(step.tag,
+                                     step.process.exitcode is not None):
                 del self.running[index]
                 self._failed(archive, f"the process exited with code "
                                       f"{step.process.exitcode}")

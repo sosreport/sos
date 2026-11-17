@@ -12,7 +12,8 @@ import bisect
 import ipaddress
 import logging
 
-from sos.cleaner.mappings import OccupiedRanges, SoSMap
+from sos.cleaner.mappings import (OccupiedRanges, SoSMap, has_prefix_length,
+                                  no_prefix_length)
 
 # every fake global address lies under 534f::/16 and every fake unique local
 # (fc00::/7) address under fd53::/16. 534f::/16 is unassigned, so a real
@@ -71,6 +72,10 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
 
     compile_regexes = False
     version = 1
+    # networks after the IPv4 networks and before the IPv4 bare addresses,
+    # then bare addresses, see SoSIPMap.allocation_steps
+    allocation_steps = ((20, has_prefix_length, None),
+                        (40, no_prefix_length, None))
 
     def __init__(self, *args, **kwargs):
         # per-instance state, so two maps in one process share nothing
@@ -418,6 +423,33 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
         cursor = ((fake_int - net.prefix) >> (128 - net.prefixlen)) + 1
         self._net_cursor[key] = max(self._net_cursor.get(key, 1), cursor)
         return net
+
+    def new_entries(self, entries):
+        """Each network entry whose network or one of whose hosts the map
+        does not hold with the value the entry gives it."""
+        new = {}
+        for network, entry in entries.items():
+            if not isinstance(entry, dict) or \
+                    not isinstance(entry.get('hosts'), dict) or \
+                    network not in self.dataset or \
+                    self.dataset[network] != entry.get('obfuscated') or \
+                    any(host not in self.dataset or self.dataset[host] != fake
+                        for host, fake in entry['hosts'].items()):
+                new[network] = entry
+        return new
+
+    @staticmethod
+    def merge_entry(theirs, ours):
+        """A network both hold under the same obfuscated value merges its
+        hosts, theirs winning for a host both hold; one allocated
+        differently keeps theirs, the winning section's, whole.
+        """
+        if isinstance(theirs, dict) and isinstance(ours, dict) and \
+                theirs.get('obfuscated') == ours.get('obfuscated') and \
+                isinstance(theirs.get('hosts'), dict) and \
+                isinstance(ours.get('hosts'), dict):
+            return dict(theirs, hosts={**ours['hosts'], **theirs['hosts']})
+        return theirs
 
     def export_entries(self):
         """Each network with its obfuscated network and hosts, in the shape
