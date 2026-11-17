@@ -26,9 +26,6 @@ class DataDirArchive(SoSObfuscationArchive):
     def check_is_type(cls, arc_path):
         return os.path.isdir(arc_path)
 
-    def set_archive_root(self):
-        return os.path.abspath(self.archive_path)
-
 
 class TarballArchive(SoSObfuscationArchive):
     """A generic tar archive that is not associated with any known or supported
@@ -44,8 +41,3 @@ class TarballArchive(SoSObfuscationArchive):
             return tarfile.is_tarfile(arc_path)
         except Exception:
             return False
-
-    def set_archive_root(self):
-        if self.tarobj.firstmember.isdir():
-            return self.tarobj.firstmember.name
-        return ''

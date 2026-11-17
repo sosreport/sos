@@ -200,7 +200,9 @@ def _crash_override(kind):
         raise CleanerFatalError('the gibson is down')
     if kind == 'killed':
         os.kill(os.getpid(), signal.SIGKILL)
-    raise OSError(28, 'No space left on device')
+    if kind == 'full':
+        raise OSError(28, 'No space left on device')
+    raise PermissionError(13, 'Permission denied')
 
 
 class StepTests(unittest.TestCase):
@@ -225,14 +227,18 @@ class StepTests(unittest.TestCase):
         self.assertNotEqual(outbox.get(timeout=30)[1][1], os.getpid())
 
     def test_step_sends_how_the_work_failed(self):
-        _, outbox = self._step(_crash_override, 'full')
+        _, outbox = self._step(_crash_override, 'denied')
         self.assertEqual(
             outbox.get(timeout=30),
             ('step', (Step.FAILED,
-                      'OSError: [Errno 28] No space left on device')))
-        _, outbox = self._step(_crash_override, 'fatal')
-        self.assertEqual(outbox.get(timeout=30),
-                         ('step', (Step.FATAL, 'the gibson is down')))
+                      'PermissionError: [Errno 13] Permission denied')))
+        # a full disk is no fault of the work's
+        for kind, text in (
+                ('full', 'OSError: [Errno 28] No space left on device'),
+                ('fatal', 'the gibson is down')):
+            _, outbox = self._step(_crash_override, kind)
+            self.assertEqual(outbox.get(timeout=30),
+                             ('step', (Step.FATAL, text)))
 
     def test_step_sends_what_the_work_logs_and_does_not_log_it(self):
         soslog = logging.getLogger('sos')

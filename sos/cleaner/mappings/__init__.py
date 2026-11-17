@@ -675,7 +675,7 @@ class SoSMap():
         return self.get(key)
 
     def get_regex_escape(self, item):
-        return rf'{re.escape(item)}'
+        return re.escape(item)
 
     def _apply_word_boundaries(self, item):
         """Apply word boundary patterns based on match_full_words_only and
@@ -730,7 +730,7 @@ class SoSMap():
         :returns:       A compiled regex pattern for the item
         :rtype:         ``re.Pattern``
         """
-        item = self._apply_word_boundaries(re.escape(item))
+        item = self._apply_word_boundaries(self.get_regex_escape(item))
         return re.compile(item, re.I)
 
     def _string_key_pattern(self, key):

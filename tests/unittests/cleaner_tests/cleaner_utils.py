@@ -50,6 +50,14 @@ class _FakeCleaner:
     log_debug = log_info
 
 
+def _write_tree(root, files):
+    """Write ``files``, text by name, under ``root``"""
+    for name, content in files.items():
+        os.makedirs(os.path.dirname(join(root, name)), exist_ok=True)
+        with open(join(root, name), 'w', encoding='utf-8') as f:
+            f.write(content)
+
+
 def _in_place_cleaner(test, workdir, start=True, **opts):
     """A cleaner as report and collect run it, with its mapping file and
     tmp dir under ``workdir``, and its parsers by map key.

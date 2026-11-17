@@ -49,6 +49,10 @@ class SoSPrepper():
     priority = 100
     skip_list = []
     audit_logs_re = None
+    sssd_conf_patterns = [
+        'etc/sssd/sssd.conf*',
+        'etc/sssd/conf.d/*'
+    ]
 
     def __init__(self, options):
         self.regex_items = {
@@ -116,6 +120,34 @@ class SoSPrepper():
         if lister is None:
             return set()
         return {path for pattern in patterns for path in lister(pattern)}
+
+    def _get_conf_files(self, archive):
+        return self.glob_archive(archive, self.sssd_conf_patterns)
+
+    def _sssd_values(self, archive, keys):
+        """The value of each setting in the archive's sssd configuration
+        whose key, in any case, is one of ``keys``, in file and line order.
+        Settings that are commented out are read too.
+        """
+        for path in sorted(self._get_conf_files(archive)):
+            content = archive.get_file_content(path)
+            if not content:
+                continue
+            for line in content.splitlines():
+                line = line.lstrip()
+                # a setting commented out, such as
+                # "#ad_server = gibson.example.com", can still name hosts
+                # and users, so its comment markers are stripped
+                while line.startswith(('#', ';')):
+                    line = line[1:].lstrip()
+                # an inline comment after a setting is unlikely to hold
+                # sensitive data and may be unstructured, so it is dropped
+                line = line.split('#', 1)[0].split(';', 1)[0].strip()
+                if not line or line.startswith('[') or '=' not in line:
+                    continue
+                key, value = [x.strip() for x in line.split('=', 1)]
+                if key.lower() in keys:
+                    yield value
 
     def get_audit_items(self, line):
         """The items one line of the audit log gives this prepper's map:

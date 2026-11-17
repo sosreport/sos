@@ -32,7 +32,8 @@ from sos.cleaner.mappings.username_map import SoSUsernameMap
 from sos.cleaner.engine.scan import ScanResult, allocation_order
 from sos.cleaner.archives.sos import SoSReportArchive
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
-                                                         _in_place_cleaner)
+                                                         _in_place_cleaner,
+                                                         _write_tree)
 
 
 class AllocationRoundTests(_ArchiveFixture, unittest.TestCase):
@@ -148,12 +149,7 @@ class LockedRoundTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, workdir)
         return workdir
 
-    @staticmethod
-    def _write(root, files):
-        for name, content in files.items():
-            os.makedirs(os.path.dirname(join(root, name)), exist_ok=True)
-            with open(join(root, name), 'w', encoding='utf-8') as f:
-                f.write(content)
+    _write = staticmethod(_write_tree)
 
     @staticmethod
     def _entries(path):

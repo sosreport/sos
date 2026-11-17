@@ -12,7 +12,7 @@ import logging
 import multiprocessing
 import signal
 
-from sos.cleaner.exceptions import CleanerFatalError
+from sos.cleaner.exceptions import CleanerFatalError, system_failure
 
 # held from before a fork until the child is ready for them, see
 # start_child()
@@ -114,7 +114,9 @@ class Step():
         except CleanerFatalError as err:
             end = (cls.FATAL, str(err))
         except Exception as err:
-            end = (cls.FAILED, f"{err.__class__.__name__}: {err}")
+            # a full disk is no fault of the node's: the run cannot go on
+            end = (cls.FATAL if system_failure(err) else cls.FAILED,
+                   f"{err.__class__.__name__}: {err}")
         except KeyboardInterrupt:
             # the parent is told of the same interrupt
             return

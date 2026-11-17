@@ -23,7 +23,8 @@ from unittest import mock
 
 from sos.cleaner import SoSCleaner
 from sos.cleaner.mapfile import MapFile, FORMAT
-from sos.cleaner.exceptions import CleanerFatalError
+from sos.cleaner.exceptions import (CleanerFatalError, CleanerTerminated,
+                                    EXIT_TERMINATED)
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.mappings.ip_map import SoSIPMap
 from sos.cleaner.mappings.mac_map import SoSMacMap
@@ -572,14 +573,17 @@ class CleanerLifetimeTests(unittest.TestCase):
                 with open(cleaner.opts.map_file, encoding='utf-8') as mf:
                     self.assertNotIn('10.13.37.1', mf.read())
 
-    def _cancel_during(self, cleaner, workers):
+    def _cancel_during(self, cleaner, workers, signum=signal.SIGINT):
         """Run obfuscate_report_paths() with obfuscate_report() interrupted
-        while ``workers`` run, as a SIGINT to the cleaner's process alone
-        would. Returns the mocked os._exit and the captured UI log.
+        while ``workers`` run, as a SIGINT, or with ``signum`` a SIGTERM,
+        to the cleaner's process alone would. Returns the mocked os._exit
+        and the captured UI log.
         """
         def interrupted(_archive):
             # pylint: disable=protected-access
             cleaner._workers = workers
+            if signum == signal.SIGTERM:
+                raise CleanerTerminated
             raise KeyboardInterrupt
 
         cleaner.report_paths = [mock.Mock(archive_path='sosreport-zerocool')]
@@ -609,6 +613,62 @@ class CleanerLifetimeTests(unittest.TestCase):
             self.assertTrue(os.path.isdir(cleaner.tmpdir))
             self.assertIn(f"temporary directory {cleaner.tmpdir} was left "
                           "in place", logs.output[-1])
+
+    def test_sigterm_stops_workers_and_keeps_the_tmpdir(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            cleaner, _ = self._cleaner(workdir, quiet=True)
+            workers = [multiprocessing.Process(target=time.sleep, args=(60,))
+                       for _ in range(2)]
+            for proc in workers:
+                proc.start()
+                self.addCleanup(proc.kill)
+            _exit, logs = self._cancel_during(cleaner, workers,
+                                              signal.SIGTERM)
+            _exit.assert_called_once_with(EXIT_TERMINATED)
+            self.assertEqual([p.is_alive() for p in workers], [False, False])
+            self.assertTrue(os.path.isdir(cleaner.tmpdir))
+            self.assertIn('Exiting on SIGTERM', logs.output[-1])
+            self.assertIn(f"temporary directory {cleaner.tmpdir} was left "
+                          "in place", logs.output[-1])
+
+    def test_sigterm_is_a_cancel_only_while_cleaning(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            cleaner, _ = self._cleaner(workdir, quiet=True)
+            before = signal.getsignal(signal.SIGTERM)
+            with self.assertRaises(CleanerTerminated):
+                with cleaner.sigterm_cancels():
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    # the handler raises before the next line runs
+                    time.sleep(5)
+            self.assertIs(signal.getsignal(signal.SIGTERM), before)
+            cleaner.finalize()
+
+    def test_sigterm_outside_the_passes_exits_as_canceled(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            cleaner, _ = self._cleaner(workdir, quiet=True)
+            with mock.patch.object(cleaner, '_execute',
+                                   side_effect=CleanerTerminated), \
+                    mock.patch('sos.cleaner.os._exit',
+                               side_effect=SystemExit) as _exit, \
+                    self.assertLogs('sos_ui', level='ERROR'):
+                with self.assertRaises(SystemExit):
+                    cleaner.execute()
+            _exit.assert_called_once_with(EXIT_TERMINATED)
+            # as does one before it cleans
+            with mock.patch.object(cleaner, '_exit') as left:
+                cleaner.get_exit_handler()(signal.SIGTERM, None)
+            left.assert_called_once_with(EXIT_TERMINATED)
+
+    def test_sigterm_at_the_prompt_exits_terminated(self):
+        # the prompt's Ctrl-C arm must not take it for a cancel
+        cleaner = mock.Mock()
+        cleaner.opts.batch = False
+        for raised, status in ((CleanerTerminated, EXIT_TERMINATED),
+                               (KeyboardInterrupt, 130)):
+            cleaner.reset_mock()
+            with mock.patch('builtins.input', side_effect=raised):
+                SoSCleaner.print_disclaimer(cleaner)
+            cleaner._exit.assert_called_once_with(status)
 
     def test_cancel_kills_a_worker_that_ignores_sigterm(self):
         with tempfile.TemporaryDirectory() as workdir:

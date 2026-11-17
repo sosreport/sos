@@ -65,11 +65,6 @@ class HostnamePrepper(SoSPrepper):
 
     local_hostnames = []
 
-    sssd_conf_patterns = [
-        'etc/sssd/sssd.conf*',
-        'etc/sssd/conf.d/*'
-    ]
-
     sssd_config_keys = {
         'domains',
         'krb5_realm',
@@ -86,9 +81,6 @@ class HostnamePrepper(SoSPrepper):
         'ldap_backup_uri',
         'dyndns_server'
     }
-
-    def _get_conf_files(self, archive):
-        return self.glob_archive(archive, self.sssd_conf_patterns)
 
     def _sssd_value_to_name(self, value):
         """Reduce one sssd configuration value to the DNS name it holds.
@@ -115,36 +107,12 @@ class HostnamePrepper(SoSPrepper):
 
     def _get_items_from_sssd_conf(self, archive):
         items = []
-
-        paths = self._get_conf_files(archive)
-
-        for path in sorted(paths):
-            content = archive.get_file_content(path)
-            if not content:
-                continue
-            for line in content.splitlines():
-                line = line.lstrip()
-
-                # Commented lines may contain sensitive data, so we should
-                # still process them to extract any domains or hostnames
-                # but we need to strip the comment character first.
-                while line.startswith('#') or line.startswith(';'):
-                    line = line[1:].lstrip()
-
-                # Inline comment after directives are not likely to contain
-                # sensitive data and may be unstructured, so we can ignore them
-                line = line.split('#', 1)[0].split(';', 1)[0].strip()
-
-                if not line or line.startswith('[') or '=' not in line:
-                    continue
-                key, value = [x.strip() for x in line.split('=', 1)]
-                key = key.lower()
-                if key in self.sssd_config_keys:
-                    for domain in value.split(','):
-                        domain = self._sssd_value_to_name(domain)
-                        if domain and not self.is_vendor_domain(domain):
-                            items.append(domain)
-                            self.regex_items['hostname'].add(domain)
+        for value in self._sssd_values(archive, self.sssd_config_keys):
+            for domain in value.split(','):
+                domain = self._sssd_value_to_name(domain)
+                if domain and not self.is_vendor_domain(domain):
+                    items.append(domain)
+                    self.regex_items['hostname'].add(domain)
         return items
 
     def is_vendor_domain(self, name):

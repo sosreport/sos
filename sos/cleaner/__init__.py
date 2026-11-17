@@ -17,8 +17,10 @@ import shutil
 import fnmatch
 import multiprocessing
 import queue
+import signal
 import sys
 import tempfile
+import threading
 import time
 
 from argparse import ArgumentTypeError
@@ -32,8 +34,9 @@ from sos.component import SoSComponent
 from sos.cleaner.mapfile import MapFile, merge_section
 from sos.cleaner.archives.members import MemberLedger
 from sos.cleaner.engine.scan import Proposal, ScanResult, allocation_order
-from sos.cleaner.exceptions import (CleanerFatalError, EXIT_FAILED,
-                                    EXIT_INCOMPLETE)
+from sos.cleaner.exceptions import (CleanerFatalError, CleanerTerminated,
+                                    EXIT_FAILED, EXIT_INCOMPLETE,
+                                    EXIT_TERMINATED, system_failure)
 from sos.cleaner.engine.pipeline import NodePipeline
 from sos.cleaner.engine.workers import WorkerPool
 from sos.cleaner.parsers.ip_parser import SoSIPParser
@@ -294,7 +297,8 @@ class SoSCleaner(SoSComponent):
     exit the same way. Status 3 means that something was written, with
     items left as collected in it or a node's report left out of it. A run
     canceled during obfuscation stops its workers and exits with status
-    130, leaving its temporary directory in place and naming it.
+    130, leaving its temporary directory in place and naming it. A SIGTERM
+    at any point of the cleaning does the same, with status 143.
 
     A mapping file written by an earlier release of sos, one without a
     top-level 'format' marker, is not loaded. It is kept beside itself as
@@ -594,6 +598,10 @@ third party.
         if not self.opts.batch:
             try:
                 input("\nPress ENTER to continue, or CTRL-C to quit.\n")
+            except CleanerTerminated:
+                # what sigterm_cancels() raises, a KeyboardInterrupt
+                self.ui_log.info("\nExiting on SIGTERM")
+                self._exit(EXIT_TERMINATED)
             except KeyboardInterrupt:
                 self.ui_log.info("\nExiting on user cancel")
                 self._exit(130)
@@ -769,9 +777,14 @@ third party.
         Report and collect do not package after any other error either, nor
         when no report could be obfuscated, which is raised to them as the
         same error.
+
+        A SIGTERM while this runs cancels the run, see ``exit_canceled()``.
         """
         try:
-            return self._execute()
+            with self.sigterm_cancels():
+                return self._execute()
+        except CleanerTerminated as err:
+            self.exit_canceled(err)
         except CleanerFatalError as err:
             self.stop_allocation()
             if self.in_place:
@@ -784,6 +797,51 @@ third party.
             self.cleanup()
             self._exit(EXIT_FAILED)
         return None
+
+    def get_exit_handler(self):
+        """sos clean exits with EXIT_TERMINATED on a SIGTERM, from the
+        start of the run, where sos exits with status 0; while it cleans,
+        see ``sigterm_cancels()``.
+        """
+        def exit_handler(signum, frame):  # pylint: disable=unused-argument
+            self.exit_process = True
+            self._exit(EXIT_TERMINATED)
+        return exit_handler
+
+    @contextlib.contextmanager
+    def sigterm_cancels(self):
+        """Turn a SIGTERM into ``CleanerTerminated`` around the block, so
+        the run stops its workers as it does on Ctrl-C. A signal handler can
+        only be set from the main thread; elsewhere this does nothing.
+        """
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+
+        def crash_override(signum, frame):  # pylint: disable=W0613
+            raise CleanerTerminated()
+
+        previous = signal.signal(signal.SIGTERM, crash_override)
+        try:
+            yield
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+    def exit_canceled(self, err):
+        """Stop every worker, write nothing more, and exit with status 130
+        for a cancel, or EXIT_TERMINATED for a SIGTERM, naming the tmp dir,
+        which is left in place.
+        """
+        # a signal sent to this process alone does not reach the workers
+        self.stop_workers()
+        self.stop_allocation()
+        terminated = isinstance(err, CleanerTerminated)
+        self.ui_error(
+            f"\nExiting on {'SIGTERM' if terminated else 'user cancel'}. "
+            f"The temporary directory {self.tmpdir} was left in place and "
+            f"may hold data that has not been obfuscated."
+        )
+        os._exit(EXIT_TERMINATED if terminated else 130)
 
     def _execute(self):
         """The body of execute(), which handles fatal errors."""
@@ -868,6 +926,11 @@ third party.
             self.sys_tmp,
             self.obfuscate_string(arc_path.split('/')[-1])
         )
+        if os.path.isdir(arc_path) or os.path.isdir(final_path):
+            # never into a directory there already, as an earlier clean of
+            # the same directory leaves one, which would hold this one's
+            final_path = _free_path(self.sys_tmp,
+                                    os.path.basename(final_path))
         # commits what was obfuscated after the maps were written, the
         # archive names included
         self.finalize()
@@ -958,17 +1021,36 @@ third party.
             if checksum is not None:
                 dname = f"checksums/{arc_dest}.{self.hash_name}"
                 self.archive.add_string(checksum, dest=dname)
+        # the collect's own files, as a directory target, stay where they
+        # are; an extraction of ours goes as it is copied
+        ours = self.nested_archive.is_tarfile
         for dirn, _, files in os.walk(self.nested_archive.extracted_path):
             for filename in files:
                 fname = os.path.join(dirn, filename)
                 dname = fname.split(self.nested_archive.extracted_path)[-1]
                 dname = dname.lstrip('/')
-                self.archive.add_file(fname, dest=dname)
-                # remove it now so we don't balloon our fs space needs
-                os.remove(fname)
+                try:
+                    self.archive.add_file(fname, dest=dname, strict=True)
+                except OSError as err:
+                    # the archive would be written without it, as complete
+                    raise CleanerFatalError(
+                        f"could not copy {dname} into the obfuscated "
+                        f"archive: {err.strerror or type(err).__name__}"
+                    ) from err
+                if ours:
+                    # remove it now so we don't balloon our fs space needs
+                    os.remove(fname)
         self.write_cleaner_log(archive=True)
         self.archive.xz_threads = max(self.opts.jobs, 1)
-        return self.archive.finalize(self.opts.compression_type)
+        try:
+            return self.archive.finalize(self.opts.compression_type,
+                                         strict=True)
+        except Exception as err:
+            if os.path.exists(self.archive.name()):
+                os.remove(self.archive.name())
+            raise CleanerFatalError(
+                f"could not write {os.path.basename(self.archive.name())}: "
+                f"{err}") from err
 
     def compile_mapping_dict(self):
         """Build a dict that contains each parser's map as a key, with the
@@ -1314,16 +1396,8 @@ third party.
                     self._drop_failed_archives()
                     self._replace_obfuscated_archives()
                 clean(self.nested_archive)
-        except KeyboardInterrupt:
-            # a SIGINT sent to this process alone does not reach the workers
-            self.stop_workers()
-            self.stop_allocation()
-            self.ui_error(
-                f"\nExiting on user cancel. The temporary directory "
-                f"{self.tmpdir} was left in place and may hold data that "
-                f"has not been obfuscated."
-            )
-            os._exit(130)
+        except KeyboardInterrupt as err:
+            self.exit_canceled(err)
 
     def _drop_failed_archives(self):
         """Take out of a nested archive every report that could not be
@@ -1711,8 +1785,14 @@ third party.
 
     def _repack_failed(self, archive, err):
         """Say that ``archive`` was cleaned but could not be repacked,
-        which leaves it out of what is written.
+        which leaves it out of what is written. An error of the system,
+        as a full disk, fails the run instead, as no other node would fare
+        better.
         """
+        if system_failure(err):
+            raise CleanerFatalError(
+                f"{archive.archive_name}: failed to re-compress: {err}"
+            ) from err
         self.log_debug(f"Archive {archive.archive_name} failed"
                        f" to compress: {err}")
         archive.report_msg(f"Failed to re-compress archive: {err}")
