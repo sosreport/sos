@@ -177,7 +177,8 @@ class CleanerHookFatalTests(unittest.TestCase):
     def test_exit_statuses_tell_incomplete_from_failed(self):
         self.assertEqual((EXIT_INCOMPLETE, EXIT_FAILED), (3, 4))
         cleaner = mock.Mock(missed=0, left_out=[], unrenamed=0,
-                            failed_files=['garbage'], unreadable_nodes=[])
+                            failed_files=['garbage'], unreadable_nodes=[],
+                            late_names=set())
         incomplete = SoSCleaner.incomplete.fget
         # a file removed because it could not be obfuscated is not one
         self.assertFalse(incomplete(cleaner))
@@ -189,6 +190,10 @@ class CleanerHookFatalTests(unittest.TestCase):
         self.assertTrue(incomplete(cleaner))
         self.assertIn('1 directories or symlinks could not be renamed',
                       SoSCleaner.incomplete_msg(cleaner))
+        cleaner.unrenamed, cleaner.late_names = 0, {'gibson'}
+        self.assertTrue(incomplete(cleaner))
+        self.assertIn('1 short host names were first found after a report '
+                      'was obfuscated', SoSCleaner.incomplete_msg(cleaner))
 
     def test_clean_exits_failed_when_no_report_is_obfuscated(self):
         with tempfile.TemporaryDirectory() as workdir:
