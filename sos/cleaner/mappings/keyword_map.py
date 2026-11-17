@@ -41,10 +41,8 @@ class SoSKeywordMap(SoSMap):
                 self.word_count = max(self.word_count, int(match.group(1)) + 1)
 
     def sanitize_item(self, item):
-        if item in self.dataset:
-            return self.dataset[item]
-        _ob_item = f"obfuscatedword{self.word_count}"
-        self.word_count += 1
-        if self.value_known(_ob_item):
-            return self.sanitize_item(item)
-        return _ob_item
+        while True:
+            _ob_item = f"obfuscatedword{self.word_count}"
+            self.word_count += 1
+            if self.value_free(_ob_item):
+                return _ob_item

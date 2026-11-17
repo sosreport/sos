@@ -9,12 +9,30 @@
 # See the LICENSE file in the source distribution for further information.
 
 
+import errno
+
+
 # exit statuses of sos clean, and of sos report and sos collect when they
 # clean, that say what became of the obfuscation. Something was written,
 # with items left in it as collected or a node's report left out of it:
 EXIT_INCOMPLETE = 3
 # obfuscation failed, and nothing was written or packaged:
 EXIT_FAILED = 4
+
+
+# errors of the system rather than of a file: a full, failing or
+# read-only disk, a quota or file size limit reached, or no memory
+SYSTEM_ERRNOS = frozenset((errno.ENOSPC, errno.EDQUOT, errno.EFBIG,
+                           errno.EIO, errno.EROFS, errno.ENOMEM))
+
+
+def system_failure(err):
+    """Whether ``err`` is an error of the system the cleaner runs on
+    rather than of the file it was cleaning. A file it stops is not at
+    fault, and is not removed: the run cannot go on.
+    """
+    return isinstance(err, MemoryError) or (
+        isinstance(err, OSError) and err.errno in SYSTEM_ERRNOS)
 
 
 class CleanerFatalError(Exception):

@@ -6,7 +6,13 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import os
+import shutil
+import tarfile
+import tempfile
 import unittest
+from os.path import join
+from unittest import mock
 
 from sos.cleaner import SoSCleaner
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
@@ -14,9 +20,11 @@ from sos.cleaner.parsers.username_parser import SoSUsernameParser
 from sos.cleaner.preppers import SoSPrepper
 from sos.cleaner.preppers.hostname import HostnamePrepper
 from sos.cleaner.preppers.ip import IPPrepper
+from sos.cleaner.preppers.keywords import KeywordPrepper
 from sos.cleaner.preppers.usernames import UsernamePrepper
 from sos.cleaner.archives.sos import SoSReportArchive
 from sos.options import SoSOptions
+from tests.unittests.cleaner_tests.cleaner_utils import _in_place_cleaner
 
 
 class PrepperTests(unittest.TestCase):
@@ -71,6 +79,94 @@ class PrepperTests(unittest.TestCase):
                       'Short hostname from /etc/hosts must be in items')
         self.assertIn('shortonly', items,
                       'Short-name-only /etc/hosts entry must be in items')
+
+    @staticmethod
+    def _report(files, is_sos=True, is_insights=False):
+        """A stand-in for a report archive holding ``files``."""
+        return mock.Mock(spec_set=('is_sos', 'is_insights',
+                                   'get_file_content'),
+                         is_sos=is_sos, is_insights=is_insights,
+                         get_file_content=lambda path: files.get(path, ''))
+
+    def _host_items(self, files, **kwargs):
+        prepper = HostnamePrepper(SoSOptions(domains=[]))
+        return prepper, prepper.get_items_for_map(
+            'hostname', self._report(files, **kwargs))
+
+    def test_own_name_is_not_what_a_failed_command_printed(self):
+        prepper, items = self._host_items({
+            'sos_commands/host/hostname_-f':
+                'hostname: Name or service not known\n',
+            'sos_commands/host/hostname': 'plague01\n',
+            'etc/hostname': 'plague01.ellingson.example\n',
+        })
+        self.assertEqual(prepper.local_hostnames,
+                         ['plague01', 'plague01.ellingson.example'])
+        self.assertEqual(items, prepper.local_hostnames)
+        # the first to be seeded, so the first to be numbered
+        self.assertEqual(prepper.sort_items('hostname', items + ['acid']),
+                         ['plague01', 'plague01.ellingson.example', 'acid'])
+
+    def test_own_name_sources_are_read_as_one_name(self):
+        for content, names in (
+                ('gibson.ellingson.example\n',
+                 ['gibson', 'gibson.ellingson.example']),
+                ('gibson.ellingson.example.', ['gibson',
+                                               'gibson.ellingson.example']),
+                ('gibson\n', ['gibson']),
+                ('localhost\n', []),
+                ('localhost.localdomain\n', []),
+                ('10.0.0.5\n', []),
+                ('', [])):
+            with self.subTest(content=content):
+                prepper, items = self._host_items(
+                    {'sos_commands/host/hostname_-f': content})
+                self.assertEqual(items, names)
+                self.assertEqual(prepper.local_hostnames, names)
+
+    def test_own_domain_under_a_country_second_level(self):
+        for name, domain in (
+                ('web01.lon.acme.co.uk', 'acme.co.uk'),
+                ('db.ellingson.com.au', 'ellingson.com.au'),
+                ('web01.lon.gibson.example', 'gibson.example'),
+                ('a.b.c.razor.de', 'razor.de')):
+            with self.subTest(name=name):
+                _, items = self._host_items(
+                    {'sos_commands/host/hostname_-f': name})
+                self.assertEqual(items,
+                                 [name.split('.', maxsplit=1)[0], domain,
+                                  name])
+
+    def test_hosts_file_gives_the_names_of_real_hosts(self):
+        _, items = self._host_items({'etc/hosts': (
+            # a host's own name beside the loopback names
+            '127.0.0.1 plague01.ellingson.example plague01 localhost '
+            'localhost.localdomain localhost4\n'
+            '127.0.1.1 nikon\n'
+            '::1 ip6-localhost ip6-loopback cereal\n'
+            'ff02::1 ip6-allnodes\n'
+            # a comment that names localhost drops nothing
+            '10.0.0.7 joey.ellingson.example joey # not localhost\n'
+            'fe80::1%eth0 phreak\n'
+            # a block list of other people's names
+            '0.0.0.0 static.adnet.example update.adnet.example\n'
+            ':: metrics.adnet.example\n'
+            # the name first, and no address at all
+            'acidburn 10.0.0.5\n'
+            'just some words\n'
+            '# 10.0.0.9 commented.ellingson.example\n'
+            '10.0.0.8 10.0.0.9 razor\n'
+            # a name of two labels, which the map takes for a domain
+            '10.0.0.10 crashpad.lan\n'
+            # the services an OpenShift node's resolver names
+            '172.30.12.34 image-registry.openshift-image-registry.svc '
+            'image-registry.openshift-image-registry.svc.cluster.local '
+            '# openshift-generated-node-resolver\n'
+        )})
+        self.assertEqual(items, [
+            'plague01.ellingson.example', 'plague01', 'nikon', 'cereal',
+            'joey.ellingson.example', 'joey', 'phreak', 'razor',
+            'crashpad.lan', 'crashpad'])
 
     def test_hostname_prepper_etc_hosts_short_name_obfuscated(self):
         """Verify that short hostnames added from /etc/hosts are actually
@@ -145,6 +241,7 @@ class PrepperTests(unittest.TestCase):
         class StubCleaner:
             def __init__(self, parser):
                 self.parsers = [parser]
+                self.short_names = set()
 
             def log_debug(self, msg, caller=None):
                 pass
@@ -199,6 +296,7 @@ class PrepperTests(unittest.TestCase):
         class StubCleaner:
             def __init__(self, parser):
                 self.parsers = [parser]
+                self.short_names = set()
 
             def log_debug(self, msg, caller=None):
                 pass
@@ -459,6 +557,18 @@ class PrepperTests(unittest.TestCase):
             self.host_prepper.audit_logs_re,
             "audit_logs_re must contain hostname_re.pattern verbatim"
         )
+
+    def test_audit_names_under_a_vendor_domain_are_not_seeded(self):
+        line = ("type=USER_LOGIN msg=audit(1.379:101): pid=1 uid=0 msg='op="
+                'login acct="root" exe="/usr/sbin/sshd" hostname=%s '
+                "addr=10.1.2.3 terminal=ssh res=failed'")
+        for name, items in (('access.redhat.com', []),
+                            ('metadata.google.internal', []),
+                            ('gibson.ellingson.com',
+                             ['gibson.ellingson.com'])):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    self.host_prepper.get_audit_items(line % name), items)
 
     def test_hostname_prepper_resolv_conf_no_ip_addresses(self):
         """IP addresses that appear in search/domain directives must not be
@@ -784,6 +894,81 @@ class PrepperTests(unittest.TestCase):
         self.assertNotIn('0', items,
                          "Numeric UID must not be collected as a username")
 
+    def test_audit_records_give_the_names_of_people_only(self):
+        prepper = UsernamePrepper(SoSOptions(usernames=[]))
+        for record, names in (
+                # an enriched record: the names follow the numeric ids
+                ('type=USER_LOGIN msg=audit(1.2:3): pid=9 uid=0 auid=1000 '
+                 'ses=3 msg=\'op=login acct="zerocool"\'\x1dUID="root" '
+                 'AUID="zerocool"', ['zerocool']),
+                # the whole name, dots and hyphens included
+                ('type=SYSCALL auid=1001 uid=1002 gid=1002 AUID="crash.'
+                 'override" UID="svc-backup" GID="svc-backup"',
+                 ['crash.override', 'svc-backup']),
+                # system accounts, and a session nobody has logged in to
+                ('type=SERVICE_START uid=0 auid=4294967295 UID="root" '
+                 'AUID="unset"', []),
+                ('type=SYSCALL auid=4294967295 uid=81 euid=81 UID="dbus" '
+                 'AUID="unset" EUID="dbus"', []),
+                ('type=USER_ACCT uid=193 auid=4294967295 '
+                 'UID="systemd-resolve" AUID="unset"', []),
+                # skip-listed however it logged in, and no ids at all
+                ('type=USER_START uid=1000 auid=1000 UID="ubuntu" '
+                 'AUID="ubuntu"', []),
+                ('type=PROCTITLE proctitle="UID=joey"', []),
+                # the login alone of a directory user's name
+                ('type=USER_LOGIN uid=0 auid=1500001 '
+                 'AUID="acidburn@ellingson.example.com"', ['acidburn']),
+                ('type=USER_START uid=0 auid=1003 AUID="ELLINGSON\\plague"',
+                 ['plague']),
+                # a login's old id, which was never set
+                ('type=LOGIN pid=9 uid=0 old-auid=4294967295 auid=1000 '
+                 'ses=3 OLD-AUID="unset" AUID="zerocool"', ['zerocool'])):
+            with self.subTest(record=record[:30]):
+                self.assertEqual(prepper.get_audit_items(record), names)
+
+    def test_an_audit_log_gives_the_names_of_its_enriched_records(self):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        cleaner, parsers = _in_place_cleaner(self, workdir, quiet=True)
+        prepper = [prepper for prepper in cleaner.get_preppers()
+                   if prepper.name == 'username'][0]
+        content = (
+            'type=USER_START msg=audit(1.2:3): pid=1 uid=0 auid=1002 '
+            'msg=\'op=PAM:session_open acct="zerocool"\'\x1dUID="root" '
+            'AUID="zerocool"\n'
+            'type=USER_LOGIN msg=audit(1.2:4): pid=1 uid=0 auid=1500001 '
+            'msg=\'op=login id=1500001\'\x1dUID="root" '
+            'AUID="acidburn@ellingson.example.com"\n'
+            'type=SERVICE_START msg=audit(1.2:5): pid=1 uid=0 '
+            'auid=4294967295\x1dUID="root" AUID="unset"\n')
+        with cleaner.late_round():
+            # pylint: disable=protected-access
+            cleaner._prep_audit_content(
+                content, [(prepper, parsers['username_map'])],
+                'var/log/audit/audit.log')
+        self.assertEqual(sorted(parsers['username_map'].mapping.dataset),
+                         ['acidburn', 'zerocool'])
+
+    def test_names_asked_for_are_taken_and_qualified_names_split(self):
+        files = {
+            'sos_commands/login/lastlog_-u_1000-60000':
+                'Username         Port     From             Latest\n'
+                'joey@ellingson.example pts/0 10.0.0.1 Mon\n'
+                'ELLINGSON\\cereal pts/1 10.0.0.2 Tue\n',
+        }
+        archive = mock.Mock(spec_set=('get_file_content',),
+                            get_file_content=lambda path: files.get(path,
+                                                                    ''))
+        prepper = UsernamePrepper(SoSOptions(usernames=['test', 'ubuntu',
+                                                        'razor']))
+        items = prepper.get_items_for_map('username', archive)
+        # what the option names is not held against the skip list
+        self.assertTrue({'test', 'ubuntu', 'razor'}.issubset(items))
+        self.assertTrue({'joey@ellingson.example', 'joey',
+                         'ellingson\\cereal', 'cereal'}.issubset(items))
+        self.assertNotIn('username', items)
+
     def test_username_prepper_sssd_conf_values_are_obfuscated(self):
         """Login names sourced from SSSD config must actually be obfuscated
         by the username parser."""
@@ -813,3 +998,77 @@ class PrepperTests(unittest.TestCase):
         result = parser.parse_line(line)[0]
         self.assertNotIn('goldberl', result,
                          'SSSD login name was not obfuscated')
+
+
+class PrepSourceReadingTests(unittest.TestCase):
+    """What the preppers read is read leniently, and what the user points
+    them at must be readable."""
+
+    HOSTS = (b'# le r\xe9seau\n'
+             b'10.0.0.1 gibson.ellingson.example gibson\n')
+
+    def _report(self, workdir):
+        root = join(workdir, 'sosreport-gibson')
+        os.makedirs(join(root, 'etc/sssd'))
+        with open(join(root, 'etc/hosts'), 'wb') as f:
+            f.write(self.HOSTS)
+        return root
+
+    def test_stray_byte_does_not_empty_a_prep_file(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            root = self._report(workdir)
+            tarball = join(workdir, 'sosreport-gibson.tar')
+            with tarfile.open(tarball, 'w') as tar:
+                tar.add(root, arcname='sosreport-gibson')
+            extracted = SoSReportArchive(tarball, workdir, False, 'keep')
+            extracted.extracted_path = root
+            extracted.is_extracted = True
+            # a node of a collect archive is read from its tarball
+            packed = SoSReportArchive(tarball, workdir, False, 'keep')
+            for archive in (extracted, packed):
+                with self.subTest(extracted=archive.is_extracted):
+                    content = archive.get_file_content('etc/hosts')
+                    self.assertIn('gibson.ellingson.example', content)
+                    self.assertIn('\ufffd', content)
+                    # a directory where a file is expected, and no file
+                    self.assertEqual(archive.get_file_content('etc/sssd'),
+                                     '')
+                    self.assertEqual(archive.get_file_content('etc/motd'),
+                                     '')
+
+    def test_tarball_cut_short_gives_no_content(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            root = self._report(workdir)
+            with open(join(root, 'etc/garbage'), 'wb') as f:
+                f.write(os.urandom(200000))
+            tarball = join(workdir, 'sosreport-gibson.tar.xz')
+            with tarfile.open(tarball, 'w:xz') as tar:
+                tar.add(join(root, 'etc/hosts'),
+                        arcname='sosreport-gibson/etc/hosts')
+                tar.add(join(root, 'etc/garbage'),
+                        arcname='sosreport-gibson/etc/garbage')
+            with open(tarball, 'r+b') as f:
+                f.truncate(os.path.getsize(tarball) // 2)
+            archive = SoSReportArchive(tarball, workdir, False, 'keep')
+            self.assertEqual(archive.get_file_content('etc/garbage'), '')
+
+    def test_keyword_file_lines_are_keywords(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = join(workdir, 'keywords')
+            with open(path, 'wb') as f:
+                # with the byte order mark an editor may write first
+                f.write(b'\xef\xbb\xbfacidburn \n\n  zero cool\ncl\xe9\n')
+            prepper = KeywordPrepper(SoSOptions(
+                keywords=['gibson'], keyword_file=path))
+            self.assertEqual(prepper.get_items_for_map('keyword', None),
+                             ['gibson', 'acidburn', 'zero cool', 'cl\ufffd'])
+
+    def test_keyword_file_that_cannot_be_read_is_an_error(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            for number, path in enumerate((join(workdir, 'nothing'),
+                                           workdir)):
+                with self.subTest(path=path):
+                    with self.assertRaises(Exception) as err:
+                        _in_place_cleaner(self, join(workdir, str(number)),
+                                          start=False, keyword_file=path)
+                    self.assertIn('--keyword-file', str(err.exception))

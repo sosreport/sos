@@ -9,6 +9,7 @@
 # See the LICENSE file in the source distribution for further information.
 
 import logging
+import re
 
 
 class SoSPrepper():
@@ -101,6 +102,20 @@ class SoSPrepper():
         if hasattr(self, _check):
             return getattr(self, _check)(archive)
         return []
+
+    def get_audit_items(self, line):
+        """The items one line of the audit log gives this prepper's map:
+        every match of ``audit_logs_re`` that ``skip_list`` does not name.
+        Preppers that need more of the line than a match override this.
+
+        :param line:    A record of var/log/audit/audit.log
+        :type line:     ``str``
+
+        :returns:       The items, in the order found
+        :rtype:         ``list``
+        """
+        return [item for item in re.findall(self.audit_logs_re, line)
+                if item not in self.skip_list]
 
     def sort_items(self, mapping, items):  # pylint: disable=unused-argument
         """

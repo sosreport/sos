@@ -59,8 +59,28 @@ class SoSHostnameMap(SoSMap):
         'messages',
     ]
 
-    strip_exts = ('.yaml', '.yml', '.crt', '.key', '.pem', '.log', '.repo',
-                  '.rules', '.conf', '.cfg')
+    # Ordinary words that hosts are often named after. The short name of
+    # a host is replaced wherever it stands alone, as in a log line or a
+    # shell prompt, so a 'time.example.com' found in a file would have the
+    # word 'time' replaced in every 'real-time' and 'time_t' of the report.
+    # For a name on this list only the full name is replaced, unless the
+    # preppers found it to be a host of the report itself, see
+    # mark_known(): where the reporting host is called 'mail', that word
+    # at the start of its log lines is its name. A word missing here is
+    # replaced as any other short name is; one of three characters or
+    # fewer is left alone already.
+    common_words = frozenset((
+        'admin', 'ansible', 'apps', 'auth', 'backup', 'build', 'cache',
+        'client', 'cluster', 'console', 'data', 'database', 'demo',
+        'directory', 'docker', 'files', 'firewall', 'gateway', 'gitlab',
+        'grafana', 'home', 'host', 'imap', 'jenkins', 'kerberos', 'kernel',
+        'kibana', 'login', 'logs', 'mail', 'master', 'metadata', 'mirror',
+        'monitor', 'nagios', 'nexus', 'node', 'office', 'portal', 'print',
+        'printer', 'prod', 'proxy', 'puppet', 'registry', 'repo', 'router',
+        'satellite', 'server', 'services', 'share', 'smtp', 'stage',
+        'staging', 'storage', 'syslog', 'test', 'time', 'user', 'vault',
+        'wiki', 'zabbix',
+    ))
 
     ignore_short_items = True
     match_full_words_only = True
@@ -70,6 +90,7 @@ class SoSHostnameMap(SoSMap):
     # wall-clock on archives with thousands of them
     use_token_lookup = True
     strict_token_lookup = True
+    kept_in_fold = SoSMap.kept_in_fold + ('_known_names',)
 
     def __init__(self, *args, **kwargs):
         # per-instance state; as class attributes these were shared by
@@ -80,7 +101,23 @@ class SoSHostnameMap(SoSMap):
         # top-level domains each loaded domain has been seen with
         self._domain_tlds = {}
         self.hosts = {}
+        # short names the preppers found to be hosts of the report itself
+        self._known_names = set()
         super().__init__(*args, **kwargs)
+
+    def mark_known(self, items):
+        for item in items:
+            self._known_names.add(item.lower())
+
+    def add_regex_item(self, item):
+        """A common word is not replaced wherever it stands for having
+        been the first label of a name, see ``common_words``.
+        """
+        zerocool = item.lower()
+        if zerocool in self.common_words and \
+                zerocool not in self._known_names:
+            return
+        super().add_regex_item(item)
 
     def get_regex_result(self, item):
         """Override the base get_regex_result() to provide a regex that, if
@@ -188,30 +225,26 @@ class SoSHostnameMap(SoSMap):
         """
         if domain in self._domains:
             return True
-        host = domain.split('.')
-        no_tld = '.'.join(host[0:-1])
-        tld = host[-1]
-        if len(host) == 1:
+        if '.' not in domain:
             # don't block on host's shortname
-            return host[0] in self.hosts
-        # peel one dot-segment at a time from the right until a known domain
-        # matches on a label boundary or no segments remain, so that a name
-        # such as 'us-acentos.map.gz' does not match a loaded 'centos.org'.
-        # The candidate must also carry a top-level domain the loaded domain
-        # was seen with: 'chrony.conf.centos.tmpl' is a file name, not a host
-        # in 'centos.org', and 'org.fedoraproject.Anaconda.Boss' is a D-Bus
-        # name, not a host in 'fedoraproject.org'
-        while no_tld:
-            if any((no_tld == _d or no_tld.endswith(f'.{_d}'))
-                   and tld in self._domain_tlds.get(_d, ())
-                   for _d in self._domains):
-                return True
-            dot = no_tld.rfind('.')
-            if dot < 0:
-                break
-            no_tld = no_tld[:dot]
+            return domain in self.hosts
+        return self._under_loaded_domain(domain)
 
-        return False
+    def _under_loaded_domain(self, name):
+        """Check if ``name``, in lower case, is a loaded domain or a name
+        under one.
+
+        The labels before the last must end, on a label boundary, with a
+        loaded domain, so that 'us-acentos.map.gz' does not match a loaded
+        'centos.org'. The last label must be a top-level domain that
+        domain was seen with: 'chrony.conf.centos.tmpl' is a file name, not
+        a host in 'centos.org', and 'org.fedoraproject.Anaconda.Boss' is a
+        D-Bus name, not a host in 'fedoraproject.org'.
+        """
+        labels = name.split('.')
+        tld = labels.pop()
+        return any(tld in self._domain_tlds.get('.'.join(labels[start:]), ())
+                   for start in range(len(labels)))
 
     @staticmethod
     def _strip_edges(item):
@@ -227,33 +260,40 @@ class SoSHostnameMap(SoSMap):
             return item, '', ''
         return item[:start], item[start:end], item[end:]
 
-    def _split_ext(self, item):
-        """Split the file extension ``get()`` keeps as written, one of
-        ``strip_exts``, off ``item``. A name such as
-        'myhost.example.com.crt' fails the loaded domain check, since
-        'crt' is not a top-level domain, so the name is checked again
-        without it.
+    def _split_name(self, item):
+        """Split ``item`` into the name in a loaded domain it starts with,
+        and whatever follows that name, which ``get()`` keeps as written.
 
-        :returns:   ``(name, extension)``, or None when ``item`` is not a
-                    name in a loaded domain with or without the extension
+        What follows starts with a '.' or a '-'. It is a file extension, as
+        in 'gibson.example.com.crt' and 'gibson.example.com.log.gz', or the
+        rest of a file or package name, as in 'gibson.example.com-key.pem'
+        and 'katello-ca-consumer-gibson.example.com-1.0-3.noarch'. None of
+        these ends with a top-level domain, so the loaded domain check
+        fails for them as a whole. The longest name that passes it is the
+        one taken.
+
+        :returns:   ``(name, rest)``, or None when ``item`` does not start
+                    with a name in a loaded domain
         :rtype:     ``tuple``
         """
-        ext = ''
-        if item.endswith(self.strip_exts):
-            ext = item[item.rindex('.'):]
-        name = item[:len(item) - len(ext)]
-        if self.domain_name_in_loaded_domains(item.lower()):
-            return name, ext
-        if ext and '.' in name and \
-                self.domain_name_in_loaded_domains(name.lower()):
-            return name, ext
-        return None
+        lowered = item.lower()
+        if self.domain_name_in_loaded_domains(lowered):
+            return item, ''
+        # a name under a domain has a dot in it, so it ends after the first
+        first_dot = lowered.find('.')
+        cut = len(lowered)
+        while True:
+            cut = max(lowered.rfind('.', 0, cut), lowered.rfind('-', 0, cut))
+            if cut <= first_dot:
+                return None
+            if self._under_loaded_domain(lowered[:cut]):
+                return item[:cut], item[cut:]
 
     def candidate(self, item):
         _, item, _ = self._strip_edges(item)
         if item in self.dataset:
             return None
-        split = self._split_ext(item)
+        split = self._split_name(item)
         if split is None or split[0] in self.dataset:
             return None
         return split[0]
@@ -293,16 +333,21 @@ class SoSHostnameMap(SoSMap):
         prefix, item, suffix = self._strip_edges(item)
         if item in self.dataset:
             return prefix + self.dataset[item] + suffix
-        split = self._split_ext(item)
+        split = self._split_name(item)
         if split is None:
             # no match => return the original string with optional
             # leading/trailing '.' or '_' characters
             return ''.join([prefix, item, suffix])
-        item, ext = split
+        item, rest = split
         # a name that contains a known name, such as 'db-myhost.example.com'
         # or 'www.myhost.example.com', is a name of its own: deriving it from
         # 'myhost.example.com' would leave the rest of it as written
-        return prefix + super().get(item) + ext + suffix
+        return prefix + super().get(item) + rest + suffix
+
+    def real_forms(self, item):
+        # the name, and the short name it makes a key of
+        item = item.lower()
+        return (item, item.split('.')[0])
 
     def sanitize_item(self, item):
         host = item.split('.')
@@ -350,6 +395,9 @@ class SoSHostnameMap(SoSMap):
         if not hostname or hostname in self.skip_keys:
             return hostname
         if hostname not in self.dataset:
+            while not self.value_free(f"host{self.host_count}"):
+                # a real host has this very name
+                self.host_count += 1
             ob_host = f"host{self.host_count}"
             self.hosts[hostname] = ob_host
             self.host_count += 1

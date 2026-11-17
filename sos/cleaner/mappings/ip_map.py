@@ -197,9 +197,9 @@ class SoSIPMap(OccupiedRanges, SoSMap):
         if '/' not in item:
             return self._sanitize_host(addr.ip)
         network = addr.network
-        if network.prefixlen == 32:
+        if network.prefixlen == 32 or self._starts_at_zero(network):
             # a /32 names one host, never a network of its own
-            return self._sanitize_host(addr.ip, prefix=32)
+            return self._sanitize_host(addr.ip, prefix=network.prefixlen)
         fake_net = self._ensure_network(network)
         if addr.ip == network.network_address:
             # the fake network, or the fallback single with the prefix kept
@@ -214,6 +214,22 @@ class SoSIPMap(OccupiedRanges, SoSMap):
                                                     network))
         self._bare_to_cidr[str(addr.ip)] = fake_host
         return f"{fake_host}/{network.prefixlen}"
+
+    @staticmethod
+    def _starts_at_zero(network):
+        """Whether ``network`` starts at 0.0.0.0, which is never
+        obfuscated with or without a prefix length: the default route is
+        written 0.0.0.0/0. Such a network is given no fake, and an address
+        written with its prefix length is placed as a host on its own.
+        """
+        return int(network.network_address) == 0
+
+    def real_forms(self, item):
+        # the address as found, and without its prefix length
+        return (item, item.partition('/')[0])
+
+    def is_real(self, value):
+        return super().is_real(value) or value in self._bare_to_cidr
 
     def _known_bare(self, ip):
         """The bare fake already given to ``ip`` under another form, so one
@@ -288,7 +304,7 @@ class SoSIPMap(OccupiedRanges, SoSMap):
         while offset < last:
             candidate = fake_net.network_address + offset
             offset += 1
-            if not self.value_known(str(candidate)):
+            if self.value_free(str(candidate)):
                 self._host_cursor[fake_net] = offset
                 return candidate
         self._host_cursor[fake_net] = offset
@@ -320,7 +336,7 @@ class SoSIPMap(OccupiedRanges, SoSMap):
             if cursor % 256 in (0, 255):
                 continue
             _addr = str(ipaddress.IPv4Address(cursor))
-            if not self.value_known(_addr):
+            if self.value_free(_addr):
                 self._single_cursor = cursor
                 return _addr
 
@@ -413,8 +429,12 @@ class SoSIPMap(OccupiedRanges, SoSMap):
         shape has one rule, so the result does not depend on the order the
         entries are read in.
         """
+        # 0.0.0.0 is never obfuscated, whatever a file holds for it
+        entries = {item: value for item, value in entries.items()
+                   if item.split('/', maxsplit=1)[0] != '0.0.0.0'}
         super().load_config(entries, section)
-        self.fallback = list((section or {}).get('fallback', []))
+        self.fallback = [net for net in (section or {}).get('fallback', [])
+                         if net.split('/', maxsplit=1)[0] != '0.0.0.0']
         fallen = set(self.fallback)
         highest_host = {}     # fake IPv4Network -> highest fake host int
         highest_net = {}      # prefixlen -> highest fake network end int
@@ -434,7 +454,8 @@ class SoSIPMap(OccupiedRanges, SoSMap):
                 bare_fakes.append(fake.ip)
                 if real.ip != real.network.network_address:
                     self._bare_to_cidr[str(real.ip)] = str(fake.ip)
-            elif real.network.prefixlen == 32:
+            elif real.network.prefixlen == 32 or \
+                    self._starts_at_zero(real.network):
                 self._bare_to_cidr[str(real.ip)] = str(fake.ip)
                 bare_fakes.append(fake.ip)
             elif real.ip == real.network.network_address:

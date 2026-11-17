@@ -24,26 +24,36 @@ class SoSIPv6Parser(SoSCleanerParser):
     _quick_check = re.compile(
         r'::|[0-9a-f]{1,4}:[0-9a-f]{1,4}:', re.I
     )
-    regex_pattern = re.compile(
-        # Attention: note that this is a single long regex, not several entries
-        # This is initially based off of two regexes from the Java library
-        # for validating an IPv6 string. However, this is modified to begin and
-        # end with a negative lookbehind to ensure that a substring of 'ed::'
-        # is not extracted from a log message such as 'SomeFuncUsed::ADiffFunc'
-        # that some components may log with. Further, we optionally try to grab
-        # a trailing prefix for the network bits.
-        r"(?<![:.\-\w])"
+    # Attention: note that this is a single long regex, not several entries
+    # This is initially based off of two regexes from the Java library
+    # for validating an IPv6 string. Further, we optionally try to grab a
+    # trailing prefix for the network bits, which is 0 to 128 and ends
+    # there: in 'fd00::1/443' the slash starts something else, and the
+    # address is taken on its own.
+    _address = (
         r"((([0-9a-fA-F]{1,4})(:[0-9a-fA-F]{1,4}){7})|"
         r"(([0-9a-fA-F]{1,4}(:[0-9a-fA-F]{0,4}){0,5}))"
         r"([^.])::(([0-9a-fA-F]{1,4}"
-        r"(:[0-9a-fA-F]{1,4}){0,5})?)(\/\d{1,3})?)"
+        r"(:[0-9a-fA-F]{1,4}){0,5})?)"
+        r"(\/(?:12[0-8]|1[01][0-9]|[1-9]?[0-9])(?!\d))?)"
         r"(?!([a-zA-Z0-9]|:[a-zA-Z0-9]))"
     )
+    regex_pattern = re.compile(
+        # However, this is modified to begin and end with a negative
+        # lookbehind to ensure that a substring of 'ed::' is not extracted
+        # from a log message such as 'SomeFuncUsed::ADiffFunc' that some
+        # components may log with.
+        rf"(?<![:.\-\w]){_address}"
+    )
+    _range_end = re.compile(rf"-{_address}")
     parser_skip_files = [
         'etc/dnsmasq.conf.*',
         '.*modinfo.*',
     ]
     compile_regexes = False
+
+    def _matches(self, line):
+        return self._matches_with_range_ends(line, self._range_end)
 
     def _parse_line(self, line):
         if not self._quick_check.search(line):

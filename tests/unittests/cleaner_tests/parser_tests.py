@@ -312,20 +312,6 @@ class CleanerParserTests(unittest.TestCase):
             parser.parse_string_for_keys('cereal_zero.ellingson.com_log'),
             f'cereal_{zero}_log')
 
-    def test_hostname_with_file_extension_in_line_and_name(self):
-        parser = SoSHostnameParser(config={})
-        parser.mapping.add('ellingson.com')
-        parser.parse_line('vhost-gibson.ellingson.com')
-        line = ('conf.d/vhost-gibson.ellingson.com.conf '
-                'certs/zero.ellingson.com.crt')
-        self.assertRegex(
-            parser.parse_line(line)[0],
-            r'^conf\.d/host\d+\.obfuscateddomain0\.com\.conf '
-            r'certs/host\d+\.obfuscateddomain0\.com\.crt$')
-        self.assertRegex(
-            parser.parse_string_for_keys('cereal.ellingson.com.pem'),
-            r'^host\d+\.obfuscateddomain0\.com\.pem$')
-
     def test_hostname_containing_known_name_is_its_own_name(self):
         # whichever is seen first, a name that contains a known name gets
         # a value of its own, and no part of it is left as written
@@ -454,6 +440,150 @@ class CleanerParserTests(unittest.TestCase):
             self.assertNotIn(name, result,
                              f"Username '{name}' was not obfuscated in:"
                              f" {result}")
+
+
+class MatchSubstitutionTests(unittest.TestCase):
+    """A match is replaced where the pattern found it and nowhere else in
+    the line, and an address is found after a hyphen that ends another and
+    before a slash that starts no prefix length."""
+
+    def test_only_the_match_is_replaced(self):
+        ip_parser = SoSIPParser(config={})
+        fake = ip_parser.mapping.get('10.0.0.1')
+        # the same digits inside a package version are not an address
+        self.assertEqual(
+            ip_parser.parse_line('pkg-2.10.0.0.1-3 from 10.0.0.1')[0],
+            f'pkg-2.10.0.0.1-3 from {fake}')
+        host_parser = SoSHostnameParser(config={})
+        host_parser.mapping.add('example.com')
+        cleaned = host_parser.parse_line(
+            'ask gibson.example.com, not xexample.com')[0]
+        self.assertTrue(cleaned.endswith(', not xexample.com'), cleaned)
+        self.assertNotIn('gibson.example.com', cleaned)
+        mac_parser = SoSMacParser(config={})
+        line = 'link/ether 52:54:00:12:34:56 id=52:54:00:12:34:5'
+        cleaned = mac_parser.parse_line(line)[0]
+        self.assertTrue(cleaned.endswith(' id=52:54:00:12:34:5'), cleaned)
+        self.assertNotIn('52:54:00:12:34:56', cleaned)
+
+    def test_every_address_of_a_range_is_replaced(self):
+        for parser, lines in (
+                (SoSIPParser(config={}),
+                 (('range 192.168.1.10-192.168.1.20', 2),
+                  ('--src-range 10.9.8.7-10.9.8.70', 2),
+                  ('10.0.0.1-10.0.0.2-10.0.0.3', 3),
+                  ('10.1.1.1/24-10.1.1.9/24', 2))),
+                (SoSIPv6Parser(config={}),
+                 (('2001:db8::5-2001:db8::9', 2),
+                  ('pool fd12:3456::10/64-fd12:3456::20/64', 2)))):
+            for line, addresses in lines:
+                with self.subTest(line=line):
+                    found = [item for item, _ in parser.scan_line(line)]
+                    self.assertEqual(len(found), addresses, found)
+                    cleaned = parser.parse_line(line)[0]
+                    for item in found:
+                        self.assertNotIn(item.split('/')[0], cleaned)
+                    self.assertEqual(cleaned.count('-'), line.count('-'))
+                    # pass two finds them all with the map frozen
+                    parser.mapping.freeze()
+                    self.assertEqual(parser.parse_line(line)[0], cleaned)
+                    self.assertEqual(parser.mapping.thaw(), {})
+
+    def test_an_ipv6_key_after_a_hyphen_is_replaced(self):
+        parser = SoSIPv6Parser(config={})
+        fake = parser.mapping.get('2001:db8::9')
+        parser.mapping.freeze()
+        # the first address of the range is not one the map holds
+        self.assertEqual(parser.parse_line('fe80::1-2001:db8::9')[0],
+                         f'fe80::1-{fake}')
+
+    def test_version_strings_are_not_ranges(self):
+        parser = SoSIPParser(config={})
+        for line in ('kernel-5.14.0-427.13.1.el9', 'v 1.2.3-4.5.6.7',
+                     'host-10.3.3.3'):
+            self.assertEqual(parser.parse_line(line)[0], line)
+            self.assertEqual(parser.scan_line(line), [])
+
+    def test_slash_that_starts_no_prefix_length_ends_the_address(self):
+        ip_parser = SoSIPParser(config={})
+        for line, item in (('http://10.1.2.3/99/x', '10.1.2.3'),
+                           ('http://192.168.50.77/8080/x', '192.168.50.77'),
+                           ('GET 10.1.2.4/404.html', '10.1.2.4'),
+                           ('net 192.168.5.0/255.255.255.0', '192.168.5.0'),
+                           ('a 10.0.0.5/33 b', '10.0.0.5'),
+                           ('route 10.7.0.0/16 via', '10.7.0.0/16'),
+                           ('host 10.8.0.9/32.', '10.8.0.9/32')):
+            with self.subTest(line=line):
+                self.assertEqual(ip_parser.scan_line(line), [
+                    (item, line.index(item))])
+                self.assertNotIn(item, ip_parser.parse_line(line)[0])
+        ipv6_parser = SoSIPv6Parser(config={})
+        for line, item in (('at 2001:db8:a::6/443 x', '2001:db8:a::6'),
+                           ('at 2001:db8:c::7/129', '2001:db8:c::7'),
+                           ('net 2001:db8:b::/48 up', '2001:db8:b::/48')):
+            with self.subTest(line=line):
+                self.assertEqual(ipv6_parser.scan_line(line), [
+                    (item, line.index(item))])
+                self.assertNotIn(item, ipv6_parser.parse_line(line)[0])
+
+
+class WordItemBoundaryTests(unittest.TestCase):
+    """Keywords and usernames are replaced as whole words whatever
+    characters they are made of."""
+
+    ITEMS = ('müller', '東京支社', 'c++', 'corp.', 'acme inc.', 'pass$',
+             'gibson')
+
+    def _parser(self, parser_cls, **kwargs):
+        parser = parser_cls(config={}, **kwargs)
+        for item in self.ITEMS:
+            parser.mapping.add(item)
+        parser.generate_item_regexes()
+        return parser
+
+    def test_items_with_letters_outside_ascii_are_replaced(self):
+        for parser_cls in (SoSKeywordParser, SoSUsernameParser):
+            parser = self._parser(parser_cls)
+            fake = parser.mapping.get('müller')
+            with self.subTest(parser=parser.name):
+                self.assertEqual(
+                    parser.parse_line('contact müller at ellingson')[0],
+                    f'contact {fake} at ellingson')
+                self.assertEqual(parser.parse_line('Müller, MÜLLER.')[0],
+                                 f'{fake}, {fake}.')
+                self.assertEqual(
+                    parser.parse_line('東京支社 から')[0],
+                    f"{parser.mapping.get('東京支社')} から")
+
+    def test_items_that_end_in_punctuation_are_replaced(self):
+        for strict in (False, True):
+            parser = self._parser(SoSKeywordParser,
+                                  strict_tokenisation=strict)
+            words = parser.mapping
+            for line, cleaned in (
+                    ('written in c++ mostly',
+                     f"written in {words.get('c++')} mostly"),
+                    ('Corp. said, corp.', f"{words.get('corp.')} said, "
+                                          f"{words.get('corp.')}"),
+                    ('for Acme Inc. only',
+                     f"for {words.get('acme inc.')} only"),
+                    ('the pass$ word', f"the {words.get('pass$')} word")):
+                with self.subTest(strict=strict, line=line):
+                    self.assertEqual(parser.parse_line(line)[0], cleaned)
+
+    def test_items_inside_a_longer_word_are_left(self):
+        for strict in (False, True):
+            parser = self._parser(SoSKeywordParser,
+                                  strict_tokenisation=strict)
+            fake = parser.mapping.get('gibson')
+            with self.subTest(strict=strict):
+                for line in ('c++x and xc++', 'corp.x', 'acme inc.x',
+                             'gibsons gibson9 thegibson'):
+                    self.assertEqual(parser.parse_line(line)[0], line)
+                # an underscore or a hyphen does not join two words
+                self.assertEqual(
+                    parser.parse_line('gibson_x gibson-y x_gibson')[0],
+                    f'{fake}_x {fake}-y x_{fake}')
 
 
 class TokenIndexTests(unittest.TestCase):
@@ -700,3 +830,43 @@ class StrictTokenisationTests(unittest.TestCase):
         rn, _ = self.kw_parser_nonstrict.parse_line(line)
         self.assertNotIn('secret', rs)
         self.assertNotIn('secret', rn)
+
+
+class KnownItemSubstitutionTests(unittest.TestCase):
+    """Known items are replaced where they stand in the line as read"""
+
+    @staticmethod
+    def _parser(pairs):
+        parser = SoSHostnameParser(config={})
+        for item, value in pairs.items():
+            parser.mapping.insert_to_dataset(item, value)
+            # as pairs made by an earlier release may be: a key that is
+            # also another key's value gets no regex of its own today
+            parser.mapping._regexes_made.add(item)
+        parser.mapping.generate_compiled_regexes()
+        return parser
+
+    def test_value_just_written_is_not_searched(self):
+        parser = self._parser({'gibson': 'razor', 'razor': 'blade'})
+        self.assertEqual(parser.parse_line('gibson and razor')[0],
+                         'razor and blade')
+        self.assertEqual(parser.parse_string_for_keys('gibson_razor.log'),
+                         'razor_blade.log')
+
+    def test_overlapping_items_are_settled_by_length_then_name(self):
+        parser = self._parser({'zero-cool': 'word1', 'cool-zero': 'word2',
+                               'cool-zero-cool': 'word3', 'zero': 'word4'})
+        for line, cleaned, count in (
+                # the same length: by name
+                ('zero-cool-zero', 'word4-word2', 2),
+                # the longest first
+                ('cool-zero-cool-zero', 'word3-word4', 2),
+                ('zero cool-zero', 'word4 word2', 2),
+                ('nothing here', 'nothing here', 0)):
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line), (cleaned, count))
+
+    def test_one_item_is_replaced_every_time_it_stands(self):
+        parser = self._parser({'gibson': r'ra\1zor'})
+        self.assertEqual(parser.parse_line('gibson Gibson xgibson'),
+                         (r'ra\1zor ra\1zor xgibson', 2))

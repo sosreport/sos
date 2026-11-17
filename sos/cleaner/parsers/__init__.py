@@ -124,22 +124,73 @@ class SoSCleanerParser():
         :returns:   The obfuscated line and the number of changes made
         :rtype:     ``str``, ``int``
         """
+        matched = self.mapping.get_matched_items(line, tokens)
+        if not matched:
+            return line, 0
+        if self.mapping.use_token_lookup:
+            return self._replace_known(line, matched)
         count = 0
-        for item, reg in self.mapping.get_matched_items(line, tokens):
-            if self.mapping.use_token_lookup or reg.search(line):
+        for item, reg in matched:
+            if reg.search(line):
                 value = self.mapping.get_known(item)
                 if value.lower() == item:
                     # no value: leave every case of it as written
                     continue
                 line, _count = reg.subn(value, line)
                 count += _count
-                # break the cycle if no further search can apply;
-                # token-lookup parsers don't maintain compiled_search so
-                # we rely on get_matched_items() exhausting its results
-                if not self.mapping.use_token_lookup and \
-                        not self.mapping.compiled_search.search(line):
+                # break the cycle if no further search can apply
+                if not self.mapping.compiled_search.search(line):
                     break
         return line, count
+
+    def _replace_known(self, line, matched):
+        """Replace the known items ``matched`` found in ``line`` with
+        their values, each where it stands in the line as read. No item is
+        then looked for in a value just written, and two items that
+        overlap, as 'zero-cool' and 'cool-zero' do in 'zero-cool-zero',
+        are settled the same way on every run rather than by the order
+        the items happen to come in.
+
+        :param line:    The line or name
+        :type line:     ``str``
+
+        :param matched: ``(item, regex)`` pairs from ``get_matched_items()``
+        :type matched:  ``list``
+
+        :returns:   The obfuscated line and the number of changes made
+        :rtype:     ``str``, ``int``
+        """
+        if not matched:
+            return line, 0
+        if len(matched) == 1:
+            item, reg = matched[0]
+            value = self.mapping.get_known(item)
+            if value.lower() == item:
+                # no value: leave every case of it as written
+                return line, 0
+            return reg.subn(lambda _: value, line)
+        # the longest item has first claim on the text; items of one
+        # length go by name, so the result never depends on their order
+        spans = []
+        for item, reg in sorted(matched, key=lambda m: (-len(m[0]), m[0])):
+            value = self.mapping.get_known(item)
+            if value.lower() == item:
+                continue
+            for match in reg.finditer(line):
+                start, end = match.span()
+                if all(end <= taken[0] or start >= taken[1]
+                       for taken in spans):
+                    spans.append((start, end, value))
+        if not spans:
+            return line, 0
+        pieces = []
+        done = 0
+        for start, end, value in sorted(spans):
+            pieces.append(line[done:start])
+            pieces.append(value)
+            done = end
+        pieces.append(line[done:])
+        return ''.join(pieces), len(spans)
 
     def _parse_line(self, line):
         """Check the provided line against the parser regex patterns to try
@@ -165,9 +216,19 @@ class SoSCleanerParser():
         """
         return self._parse_line(name)
 
+    def _matches(self, line):
+        """The matches of the parser's pattern in ``line``, in order. The
+        item is group 1 of each. Parsers whose items can stand where the
+        pattern alone does not look override this.
+        """
+        return self.regex_pattern.finditer(line)
+
     def _replace_matches(self, line, lookup):
-        """Replace each match of the parser's pattern in ``line``, longest
-        first, with what ``lookup`` gives for it.
+        """Replace each match of the parser's pattern in ``line`` with what
+        ``lookup`` gives for it. A match is replaced where it stands: the
+        same text elsewhere in the line, inside a longer word or a version
+        string, is not one, and is left alone, as 'xgibson.example.com' is
+        beside 'gibson.example.com'.
 
         :param line:    The line or name
         :type line:     ``str``
@@ -179,18 +240,42 @@ class SoSCleanerParser():
         :rtype: ``tuple``, ``(str, int))``
         """
         count = 0
-        matches = [m[0] for m in self.regex_pattern.findall(line)]
-        if matches:
-            matches.sort(reverse=True, key=len)
-            count += len(matches)
-            for match in matches:
-                match = match.strip()
-                if self.mapping.value_known(match):
-                    continue
-                new_match = lookup(match)
-                if new_match != match:
-                    line = line.replace(match, new_match)
-        return line, count
+        pieces = []
+        done = 0
+        for match in self._matches(line):
+            count += 1
+            item = match.group(1).strip()
+            if not item or self.mapping.value_known(item):
+                continue
+            new_item = lookup(item)
+            if new_item == item:
+                continue
+            start = line.index(item, match.start(1))
+            pieces.append(line[done:start])
+            pieces.append(new_item)
+            done = start + len(item)
+        if not pieces:
+            return line, count
+        pieces.append(line[done:])
+        return ''.join(pieces), count
+
+    def _matches_with_range_ends(self, line, range_end):
+        """``_matches()`` for addresses: after each match, also the
+        matches of ``range_end`` that start right where it stops, which
+        are the further addresses of a range such as 10.0.0.1-10.0.0.9. An
+        address pattern does not take anything after a hyphen, as package
+        versions look like that.
+
+        :param range_end:   A pattern for a hyphen and an address, the
+                            address being group 1
+        :type range_end:    ``re.Pattern``
+        """
+        for match in self.regex_pattern.finditer(line):
+            yield match
+            end = range_end.match(line, match.end(1))
+            while end:
+                yield end
+                end = range_end.match(line, end.end(1))
 
     def scan_line(self, line):
         """The items in ``line`` that ``_parse_line()`` would hand to the
@@ -229,7 +314,7 @@ class SoSCleanerParser():
         if quick is not None and not quick.search(line):
             return []
         found = []
-        for match in self.regex_pattern.finditer(line):
+        for match in self._matches(line):
             text = match.group(1).strip()
             if self.mapping.value_known(text):
                 continue
@@ -259,8 +344,11 @@ class SoSCleanerParser():
             # never get a compiled regex, so give the static pattern its
             # chance first exactly as _parse_line() does for file content
             string_data = self._parse_name(string_data)[0]
-            for item, reg in self.mapping.get_matched_items(string_data):
-                if self.mapping.use_token_lookup or reg.search(string_data):
+            matched = self.mapping.get_matched_items(string_data)
+            if self.mapping.use_token_lookup:
+                return self._replace_known(string_data, matched)[0]
+            for item, reg in matched:
+                if reg.search(string_data):
                     value = self.mapping.get_known(item)
                     if value.lower() != item:
                         string_data = reg.sub(value, string_data)

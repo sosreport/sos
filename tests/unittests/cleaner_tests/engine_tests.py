@@ -7,15 +7,20 @@
 # See the LICENSE file in the source distribution for further information.
 
 import ast
+import errno
 import os
+import shlex
 import shutil
 import sys
+import tarfile
 import tempfile
 import unittest
 from os.path import join
 from unittest import mock
 
+import sos.utilities
 from sos.cleaner import SoSCleaner
+from sos.cleaner.exceptions import CleanerFatalError
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.mappings.ip_map import SoSIPMap
@@ -264,6 +269,333 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
             for line in logs.output))
         # the maps allocate again after pass two
         self.assertNotEqual(maps['ip_map'].get('10.0.0.1'), '10.0.0.1')
+
+    FAILING = {
+        'etc/hosts': '10.0.0.1 crash-override.example.com\n',
+        'var/log/garbage': 'first line\ncookie monster at 10.0.0.9\n',
+        'var/log/messages': 'link up on 10.0.0.1\n',
+    }
+
+    def _clean_failing(self, files=None):
+        """Clean a fixture in which the IPv4 parser fails on one line of
+        var/log/garbage; return the root, the cleaner and the UI log."""
+        workdir, root = self._fixture(files or self.FAILING)
+        parse = SoSIPParser.parse_line
+
+        def cookie(parser, line, tokens=None):
+            if 'cookie' in line:
+                raise RuntimeError('hack the planet')
+            return parse(parser, line, tokens)
+
+        with mock.patch.object(SoSIPParser, 'parse_line', cookie), \
+                self.assertLogs('sos_ui', level='WARNING') as logs:
+            cleaner, _ = self._clean(workdir, root, jobs=2)
+        return root, cleaner, logs.output
+
+    KERNEL_FILES = {
+        # obfuscated: anything under /sys that is not on the skip list
+        'sys/fs/pstore/dmesg-efi-1':
+            'systemd[1]: Hostname set to <crash-override.example.com>.\n'
+            'e1000 eth0: 52:54:00:12:34:56 up, 10.0.0.5\n',
+        'sys/module/netconsole/parameters/netconsole':
+            '6666@10.0.0.5/eth0,514@10.0.0.9/52:54:00:12:34:56\n',
+        'sys/kernel/debug/sunrpc/rpc_xprt/1/info': 'addr: 10.0.0.7\n',
+        'sys/kernel/debug/tracing/trace': 'bash-1 connect 10.0.0.8\n',
+        'sys/kernel/debug/tracing/instances/joey/trace':
+            'bash-2 connect 10.0.0.8\n',
+        'sys/firmware/opal/msglog': 'netboot from 10.0.0.9\n',
+        # skipped: the bulk of what the kernel generates
+        'sys/kernel/debug/tracing/available_filter_functions':
+            'ip_rcv 10.0.0.5\n',
+        'sys/kernel/debug/tracing/trace_options': 'at 10.0.0.5\n',
+        'sys/fs/cgroup/system.slice/memory.stat': 'anon 10.0.0.5\n',
+        'proc/kallsyms': 'ffffffff81000000 T crash-override 10.0.0.5\n',
+        # kept as they are: the kernel's own data that cannot be read
+        'sys/firmware/acpi/tables/DSDT': 'DSDT\x00\x01\x02 10.0.0.5',
+        'sys/firmware/efi/garbage.bin': '10.0.0.5\n',
+    }
+
+    def test_sys_trees_are_obfuscated_but_for_the_skip_list(self):
+        for keep_binary in (False, True):
+            with self.subTest(keep_binary=keep_binary):
+                workdir, root = self._fixture(dict(self.FILES,
+                                                   **self.KERNEL_FILES))
+                before = {name: self._read(join(root, name))
+                          for name in self.KERNEL_FILES}
+                self._clean(workdir, root, keep_binary=keep_binary)
+                for num, name in enumerate(self.KERNEL_FILES):
+                    after = self._read(join(root, name))
+                    if num < 6:
+                        self.assertNotEqual(after, before[name], name)
+                        for real in ('10.0.0.', 'crash-override',
+                                     '52:54:00'):
+                            self.assertNotIn(real, after, name)
+                    else:
+                        self.assertEqual(after, before[name], name)
+                # elsewhere such a file is removed unless asked for
+                self.assertEqual(os.path.exists(join(root, 'boot/blob.bin')),
+                                 keep_binary)
+
+    def test_file_that_cannot_be_cleaned_is_removed_and_reported(self):
+        root, cleaner, said = self._clean_failing()
+        # not shipped as it was, nor with the line dropped
+        self.assertFalse(os.path.exists(join(root, 'var/log/garbage')))
+        self.assertNotIn('10.0.0.1',
+                         self._read(join(root, 'var/log/messages')))
+        self.assertEqual(cleaner.failed_files, ['var/log/garbage'])
+        # warned of below; removing a file does not change the exit status
+        self.assertFalse(cleaner.incomplete)
+        self.assertEqual(cleaner.incomplete_msg(), '')
+        self.assertTrue(any(
+            '1 files could not be obfuscated and were removed: '
+            'var/log/garbage' in line for line in said), said)
+        section = cleaner.cleaner_md.add_section.return_value
+        self.assertIn(mock.call('files_not_obfuscated', 1),
+                      section.add_field.call_args_list)
+        # the archive itself completed
+        self.assertEqual(len(cleaner.completed_reports), 1)
+
+    def test_file_that_cannot_be_classified_is_removed(self):
+        workdir, root = self._fixture(dict(self.FILES))
+        with open(join(root, 'etc/pki/tls/certs/davinci.pem'), 'w',
+                  encoding='utf-8') as f:
+            f.write('virus\n')
+        kind = sos.utilities.file_is_certificate
+
+        def unreadable(fname):
+            if fname.endswith('davinci.pem'):
+                raise PermissionError(13, 'Permission denied')
+            return kind(fname)
+
+        # in both passes
+        with mock.patch('sos.cleaner.archives.file_is_certificate',
+                        unreadable), \
+                self.assertLogs('sos_ui', level='WARNING'):
+            cleaner, _ = self._clean(workdir, root, jobs=2)
+        self.assertEqual(cleaner.failed_files,
+                         ['etc/pki/tls/certs/davinci.pem'])
+        self.assertFalse(os.path.exists(
+            join(root, 'etc/pki/tls/certs/davinci.pem')))
+
+    PEM = {
+        'pkcs8.pem': '-----BEGIN PRIVATE KEY-----\nMIIE\n',
+        'encrypted.key': '-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIE\n',
+        'rsa.pem': '-----BEGIN RSA PRIVATE KEY-----\nMIIE\n',
+        'openssh.key': '-----BEGIN OPENSSH PRIVATE KEY-----\nb3Bl\n',
+        # a certificate with its key after it
+        'bundle.pem': (_ArchiveFixture.CERT +
+                       '-----BEGIN PRIVATE KEY-----\nMIIE\n'),
+        'site.crt': _ArchiveFixture.CERT,
+        'trusted.pem': '-----BEGIN TRUSTED CERTIFICATE-----\nMIIB\n',
+        'request.csr': '-----BEGIN CERTIFICATE REQUEST-----\nMIIB\n',
+        'new.csr': '-----BEGIN NEW CERTIFICATE REQUEST-----\nMIIB\n',
+        'notes.pem': 'no blocks here\n',
+    }
+
+    def test_private_keys_are_keys_in_every_form(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            kinds = {}
+            for name, content in self.PEM.items():
+                with open(join(workdir, name), 'w', encoding='utf-8') as f:
+                    f.write(content)
+                kinds[name] = sos.utilities.file_is_certificate(
+                    join(workdir, name))
+            self.assertEqual(kinds, {
+                'pkcs8.pem': 'certificatekey',
+                'encrypted.key': 'certificatekey',
+                'rsa.pem': 'certificatekey',
+                'openssh.key': 'certificatekey',
+                'bundle.pem': 'certificatekey',
+                'site.crt': 'certificate',
+                'trusted.pem': 'certificate',
+                'request.csr': 'certificaterequest',
+                'new.csr': 'certificaterequest',
+                'notes.pem': None,
+            })
+            # a byte that is not UTF-8 does not hide a key
+            with open(join(workdir, 'latin1.pem'), 'wb') as f:
+                f.write(b'# cl\xe9\n-----BEGIN PRIVATE KEY-----\nMIIE\n')
+            self.assertEqual(sos.utilities.file_is_certificate(
+                join(workdir, 'latin1.pem')), 'certificatekey')
+
+    def test_keys_and_requests_never_stay_as_collected(self):
+        removed = {'obfuscate', 'keep', 'remove'}
+        expected = {
+            # a key goes whatever is asked for certificates
+            'pkcs8.pem': removed, 'encrypted.key': removed,
+            'bundle.pem': removed,
+            # a request cannot be converted to text
+            'request.csr': {'obfuscate', 'remove'},
+        }
+        for treat in ('obfuscate', 'keep', 'remove'):
+            with tempfile.TemporaryDirectory() as workdir:
+                for name, content in self.PEM.items():
+                    with open(join(workdir, name), 'w',
+                              encoding='utf-8') as f:
+                        f.write(content)
+                archive = DataDirArchive(workdir, workdir, False, treat)
+                archive.set_parsers([])
+                archive.extract()
+                for name, treats in expected.items():
+                    with self.subTest(treat=treat, name=name):
+                        action = archive.classify_file(
+                            join(workdir, name)).action
+                        self.assertEqual(action == 'remove',
+                                         treat in treats, action)
+
+    def test_certificate_conversion_quotes_the_path_and_checks(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            cert = join(workdir, 'web server.crt')
+            with open(cert, 'w', encoding='utf-8') as f:
+                f.write(self.CERT)
+            archive = DataDirArchive(workdir, workdir, False, 'obfuscate')
+            ran = []
+
+            def openssl(command):
+                ran.append(shlex.split(command))
+                return {'status': 1, 'output': 'unable to load\n'}
+
+            with mock.patch('sos.cleaner.archives.sos_get_command_output',
+                            openssl):
+                with self.assertRaises(OSError) as err:
+                    archive.certificate_to_text(cert)
+            self.assertIn('unable to load', str(err.exception))
+            # each path is one argument, and the certificate is not
+            # removed with nothing in its place
+            self.assertIn(cert, ran[0])
+            self.assertIn(f'{cert}.text', ran[0])
+            self.assertTrue(os.path.exists(cert))
+
+    def test_file_that_can_be_neither_cleaned_nor_removed_is_fatal(self):
+        workdir, root = self._fixture(self.FAILING)
+        remove = os.remove
+
+        def stuck(path, *args, **kwargs):
+            if path.endswith('garbage'):
+                raise PermissionError(1, 'Operation not permitted')
+            return remove(path, *args, **kwargs)
+
+        with mock.patch.object(SoSIPParser, 'parse_line',
+                               side_effect=RuntimeError('gone')), \
+                mock.patch('sos.cleaner.archives.os.remove', stuck):
+            with self.assertRaises(CleanerFatalError) as err:
+                self._clean(workdir, root, jobs=2)
+        self.assertIn('workers failed', str(err.exception))
+
+    def test_a_failing_system_stops_the_run_and_keeps_the_file(self):
+        # the file is not at fault: a full disk would otherwise take the
+        # collected data with it, one file after another
+        for err in (OSError(errno.ENOSPC, 'No space left on device'),
+                    OSError(errno.EIO, 'Input/output error'),
+                    OSError(errno.EFBIG, 'File too large'),
+                    MemoryError()):
+            with self.subTest(err=err):
+                workdir, root = self._fixture(self.FAILING)
+                with open(join(root, 'var/log/garbage'), 'rb') as f:
+                    before = f.read()
+                with mock.patch.object(SoSIPParser, 'parse_line',
+                                       side_effect=err), \
+                        self.assertRaises(CleanerFatalError):
+                    self._clean(workdir, root, jobs=1)
+                with open(join(root, 'var/log/garbage'), 'rb') as f:
+                    self.assertEqual(f.read(), before)
+
+    def test_a_file_pass_one_fails_on_is_removed_and_reported(self):
+        # pass two would clean it with no values for what pass one did
+        # not record
+        workdir, root = self._fixture(self.FAILING)
+        scan = SoSIPParser.scan_line
+
+        def cookie(parser, line):
+            if 'cookie' in line:
+                raise RuntimeError('hack the planet')
+            return scan(parser, line)
+
+        with mock.patch.object(SoSIPParser, 'scan_line', cookie), \
+                self.assertLogs('sos_ui', level='WARNING') as logs:
+            cleaner, maps = self._clean(workdir, root, jobs=2)
+        self.assertFalse(os.path.exists(join(root, 'var/log/garbage')))
+        self.assertEqual(cleaner.failed_files, ['var/log/garbage'])
+        self.assertTrue(any('1 files could not be obfuscated' in line
+                            for line in logs.output), logs.output)
+        self.assertNotIn('10.0.0.9', maps['ip_map'].dataset)
+        self.assertNotIn('10.0.0.1',
+                         self._read(join(root, 'var/log/messages')))
+        # a failing system stops the run, and the file is kept
+        workdir, root = self._fixture(self.FAILING)
+        with mock.patch.object(SoSIPParser, 'scan_line',
+                               side_effect=OSError(errno.ENOSPC, 'full')), \
+                self.assertRaises(CleanerFatalError):
+            self._clean(workdir, root, jobs=1)
+        self.assertIn('cookie', self._read(join(root, 'var/log/garbage')))
+
+    def test_late_file_that_cannot_be_cleaned_is_removed_and_reported(self):
+        workdir, root = self._fixture(self.FILES)
+        cleaner, _ = self._clean(workdir, root)
+        cleaner.main_archive = self._clean_with(cleaner, root)
+        self.assertEqual(cleaner.failed_files, [])
+        late = join(root, 'sos_logs/sos.log')
+        os.makedirs(os.path.dirname(late))
+        with open(late, 'w', encoding='utf-8') as f:
+            f.write('ran on 10.0.0.1\n')
+        with mock.patch.object(SoSIPParser, 'parse_line',
+                               side_effect=RuntimeError('gone')), \
+                self.assertLogs('sos_ui', level='WARNING') as logs:
+            cleaner.obfuscate_file(late)
+        self.assertFalse(os.path.exists(late))
+        self.assertEqual(cleaner.failed_files, ['sos_logs/sos.log'])
+        self.assertIn('sos_logs/sos.log', logs.output[0])
+
+    def test_repacked_archive_names_no_owner(self):
+        workdir, root = self._fixture(self.FILES)
+        archive = DataDirArchive(root, workdir, False, 'keep')
+        archive.extract()
+        tarball = archive.build_tar_file('gz')
+        with tarfile.open(tarball) as tar:
+            members = tar.getmembers()
+        self.assertGreater(len(members), len(self.FILES))
+        # not the login name of whoever cleans the archive
+        self.assertEqual({(m.uname, m.gname) for m in members}, {('', '')})
+        self.assertEqual({m.uid for m in members}, {os.getuid()})
+
+    def test_rewrite_keeps_bytes_endings_and_other_names(self):
+        workdir, root = self._fixture({'etc/hosts': '10.0.0.1 gibson\n'})
+        files = {
+            # a Latin-1 line, DOS and old Mac line endings
+            'var/log/latin1': b'd\xe9but 10.0.0.1\r\nfin \xe9\rlast 10.0.0.1',
+            # nothing to replace: not rewritten at all
+            'var/log/quiet': b'caf\xe9\r\nnotes.txt\r\n',
+        }
+        for name, content in files.items():
+            os.makedirs(os.path.dirname(join(root, name)), exist_ok=True)
+            with open(join(root, name), 'wb') as f:
+                f.write(content)
+        os.chmod(join(root, 'var/log/latin1'), 0o640)
+        # another name for the same file outside the archive, as a
+        # 'cp -al' copy of a tree has
+        outside = join(workdir, 'outside')
+        os.link(join(root, 'var/log/latin1'), outside)
+        quiet = os.stat(join(root, 'var/log/quiet'))
+        # a locale that cannot encode every character of the file
+        with mock.patch('locale.getpreferredencoding', return_value='ascii'):
+            _, maps = self._clean(workdir, root, jobs=2)
+        fake = maps['ip_map'].get('10.0.0.1').encode()
+        with open(join(root, 'var/log/latin1'), 'rb') as f:
+            self.assertEqual(f.read(), b'd\xe9but ' + fake + b'\r\nfin \xe9'
+                             b'\rlast ' + fake)
+        # the permission bits alone
+        self.assertEqual(
+            os.stat(join(root, 'var/log/latin1')).st_mode & 0o777, 0o640)
+        with open(outside, 'rb') as f:
+            self.assertEqual(f.read(), files['var/log/latin1'])
+        after = os.stat(join(root, 'var/log/quiet'))
+        self.assertEqual((after.st_ino, after.st_mtime_ns),
+                         (quiet.st_ino, quiet.st_mtime_ns))
+        with open(join(root, 'var/log/quiet'), 'rb') as f:
+            self.assertEqual(f.read(), files['var/log/quiet'])
+        # nothing of the rewrite is left beside the files
+        self.assertEqual(sorted(os.listdir(join(root, 'var/log'))),
+                         ['latin1', 'quiet'])
 
     def test_collector_files_use_the_last_node_values(self):
         workdir = tempfile.mkdtemp()

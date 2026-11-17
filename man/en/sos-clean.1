@@ -41,8 +41,14 @@ entry in the cleaner section of the manifest when cleaning is done by \fBsos rep
 written, and the command, \fBsos report\fR and \fBsos collect\fR included, then exits with
 status 3.
 .LP
-In a report collected by \fBsos collect\fR, a node's report that cannot be obfuscated is left out
-and named in a warning, the rest is still written, and the command then exits with status 3.
+A file that cannot be obfuscated, because it cannot be read as its type requires or because a
+parser fails on it, is removed from the archive and named in a warning, as files that cannot be
+obfuscated are by default; this does not change the exit status. In a report collected by
+\fBsos collect\fR, a node's report that cannot be obfuscated is left out and named in a warning,
+the rest is still written, and the command then exits with status 3. When that report is given to
+\fBsos clean\fR as a directory, which may hold the only copy of the node's report, the node's report
+is not deleted: it is moved, as collected, to a new sos-left-out-* directory in the temporary
+directory, such as /var/tmp, and the warning names where it now is.
 .LP
 This utility may also be used in-line with \fBsos report\fR and \fB sos collect\fR by specifying the
 \fB\-\-clean\fR or \fB\-\-mask\fR option.
@@ -70,6 +76,14 @@ match a domain given via this option will also be obfuscated.
 
 For example, if \fB\-\-domains redhat.com\fR is specified, then 'redhat.com' will
 be obfuscated, as will 'www.redhat.com' and subdomains such as 'foo.redhat.com'.
+
+The short name of a host that is found under such a domain, 'foo' for 'foo.redhat.com',
+is also obfuscated wherever it stands alone. A short name that is a common word, such as
+the 'time' of 'time.redhat.com' or the 'mail' of 'mail.redhat.com', is left as written
+where it stands alone, since it would otherwise be replaced in ordinary text throughout
+the report; the full name is still obfuscated. This does not apply to the name of the
+host that generated the report or to names in its /etc/hosts, which are always
+obfuscated.
 .TP
 .B \-\-disable-parsers PARSERS
 Provide a comma-delimited list of parsers to disable when cleaning an archive. By
@@ -105,12 +119,22 @@ be specified on a newline within the file.
 .B \-\-usernames USERNAMES
 Provide a comma-delimited list of usernames to obfuscate in addition to those
 discovered by the username parser.
+
+A host or user name of three characters or fewer that sos finds on its own is
+left as written, since so short a name is usually also an ordinary word, and a
+warning says how many there are. The names themselves are printed on the
+console only, since the logs ship in the archive, where the names stay as
+written. A username of two or three characters given with this option is
+obfuscated, and any such name can be given with \fB\-\-keywords\fR.
 .TP
 .B \-\-treat-certificates {obfuscate|keep|remove}
-How to treat certificate files (.csr, .crt, .pem) found in the archive.
-\fBobfuscate\fR converts the file to text and then obfuscates it, \fBkeep\fR
-leaves it in place unmodified, and \fBremove\fR deletes it. Files identified as
-private keys are always removed regardless of this setting.
+How to treat certificate files (.csr, .crt, .pem, .key) found in the archive.
+\fBobfuscate\fR converts a certificate to text and then obfuscates it, and
+removes a certificate request, which cannot be converted. \fBkeep\fR leaves the
+file in place unmodified, and \fBremove\fR deletes it. A file so named that
+holds a private key, in any PEM form and whatever else it holds, is always
+removed regardless of this setting. A private key in a file named otherwise is
+not looked for.
 
 Default: obfuscate
 .TP
@@ -197,6 +221,12 @@ Note that uncompressed tarballs produced by the report \fB\-\-pack-dir\fR option
 kept in place regardless of this option, so that the collected data they hold is
 not silently dropped from the cleaned archive. Their contents are not obfuscated,
 so the same review caution applies.
+
+Files under /sys/firmware, /sys/fs, /sys/kernel/debug and /sys/module that cannot be
+obfuscated, such as ACPI tables, are the kernel's own data and are kept with or without
+this option. The readable files there are obfuscated like any others, apart from
+/sys/fs/cgroup and the function and event lists under /sys/kernel/debug/tracing, which
+are left as they are along with /proc/kallsyms.
 .TP
 .B \-\-archive-type TYPE
 Specify the type of archive that TARGET was generated as.

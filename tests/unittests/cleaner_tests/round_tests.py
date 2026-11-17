@@ -27,6 +27,8 @@ from sos.cleaner.mappings.ip_map import SoSIPMap
 from sos.cleaner.mappings.mac_map import SoSMacMap
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
+from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
+from sos.cleaner.mappings.username_map import SoSUsernameMap
 from sos.cleaner.engine.scan import ScanResult, allocation_order
 from sos.cleaner.archives.sos import SoSReportArchive
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
@@ -514,3 +516,113 @@ class LockedRoundTests(unittest.TestCase):
         with open(map_path, encoding='utf-8') as mf:
             self.assertIn('10.0.0.1',
                           json.load(mf)['maps']['ip_map']['entries'])
+
+
+class RealItemValueTests(_ArchiveFixture, unittest.TestCase):
+    """No obfuscated value given is itself a real item of the run, so two
+    different items never read as one in what is written"""
+
+    def test_real_hosts_named_like_values_keep_apart(self):
+        _map = SoSHostnameMap()
+        _map.add('ellingson.com')
+        names = [f'{name}.ellingson.com' for name in
+                 ('host1', 'host2', 'host0', 'gibson')]
+        _map.reserve(names)
+        given = [_map.get(name).split('.')[0] for name in names]
+        self.assertEqual(given, ['host3', 'host4', 'host5', 'host6'])
+        self.assertFalse(set(given) & set(_map.hosts))
+
+    def test_item_is_never_given_itself(self):
+        # without being told of anything ahead
+        self.assertEqual(SoSIPMap().get('98.0.0.1'), '98.0.0.2')
+        hosts = SoSHostnameMap()
+        hosts.add('ellingson.com')
+        self.assertEqual(hosts.get('host0.ellingson.com'),
+                         'host1.obfuscateddomain0.com')
+        self.assertEqual(SoSKeywordMap().get('obfuscatedword0'),
+                         'obfuscatedword1')
+
+    def test_counter_maps_skip_reserved_items(self):
+        users = SoSUsernameMap()
+        users.reserve(['obfuscateduser0', 'obfuscateduser2', 'zerocool'])
+        self.assertEqual(users.get('zerocool'), 'obfuscateduser1')
+        self.assertEqual(users.get('crashoverride'), 'obfuscateduser3')
+        words = SoSKeywordMap()
+        words.reserve(['obfuscatedword0'])
+        self.assertEqual(words.get('davinci'), 'obfuscatedword1')
+        # and more in a row than Python's recursion limit: the item still
+        # gets a value and is not left as written
+        for _map, prefix in ((users, 'obfuscateduser'),
+                             (words, 'obfuscatedword')):
+            _map.reserve([f'{prefix}{n}' for n in range(5000)])
+            self.assertEqual(_map.get('cereal'), f'{prefix}5000')
+
+    def test_addresses_skip_reserved_items(self):
+        ip_map = SoSIPMap()
+        ip_map.reserve(['98.0.0.1', '98.0.0.3/24', '10.1.1.1'])
+        self.assertEqual(ip_map.get('10.1.1.1'), '98.0.0.2')
+        self.assertEqual(ip_map.get('10.1.1.2'), '98.0.0.4')
+        # a host placed in a fake network skips a real address there too
+        net = SoSIPMap()
+        fake_net = ip_network(net.get('10.20.30.0/24'))
+        first = str(fake_net.network_address + 1)
+        net.reserve([first])
+        self.assertEqual(net.get('10.20.30.7'),
+                         str(fake_net.network_address + 2))
+        ipv6 = SoSIPv6Map()
+        plain = SoSIPv6Map().get('2001:db8:1::5')
+        ipv6.reserve([plain.upper()])
+        self.assertNotEqual(ipv6.get('2001:db8:1::5'), plain)
+
+    def test_reserved_items_survive_a_rebuilt_map(self):
+        _map = SoSUsernameMap()
+        _map.reserve(['obfuscateduser0'])
+        fresh = _map.rebuilt({'version': 1, 'entries': {}})
+        self.assertEqual(fresh.get('zerocool'), 'obfuscateduser1')
+
+    def test_round_gives_no_value_that_is_an_item_of_the_round(self):
+        result = ScanResult()
+        found = {
+            'hostname_map': ['host1.example.com', 'host0.example.com',
+                             'gibson.example.com'],
+            'ip_map': ['10.9.8.7', '98.0.0.2', '98.0.0.1'],
+        }
+        for key, items in found.items():
+            for num, item in enumerate(items):
+                result.add(key, item, (f"file{num:03}", 1, 0))
+        cleaner = self._cleaner(tempfile.mkdtemp(), start=True)
+        self.addCleanup(shutil.rmtree, os.path.dirname(cleaner.tmpdir))
+        cleaner.allocate_round(result)
+        maps = {p.map_file_key: p.mapping for p in cleaner.parsers}
+        hosts = maps['hostname_map'].hosts
+        self.assertEqual(hosts, {'host1': 'host2', 'host0': 'host3',
+                                 'gibson': 'host4'})
+        addresses = maps['ip_map'].dataset
+        self.assertEqual(sorted(addresses.values()),
+                         ['98.0.0.3', '98.0.0.4', '98.0.0.5'])
+        self.assertFalse(set(addresses) & set(addresses.values()))
+
+    def test_prep_items_of_every_archive_are_reserved_first(self):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir, ignore_errors=True)
+        target = join(workdir, 'sosreport-host1')
+        files = {
+            'sos_logs/sos.log': '',
+            'sos_commands/host/hostname_-f': 'host1.ellingson.com\n',
+            'etc/hosts': '10.1.1.1 host1.ellingson.com host1\n'
+                         '10.1.1.2 host0.ellingson.com host0\n',
+            'var/log/messages': 'host1 pinged host0 and gibson\n',
+        }
+        for name, content in files.items():
+            os.makedirs(os.path.dirname(join(target, name)), exist_ok=True)
+            with open(join(target, name), 'w', encoding='utf-8') as f:
+                f.write(content)
+        cleaner, parsers = _in_place_cleaner(self, workdir, start=False,
+                                             jobs=1, quiet=True)
+        cleaner.set_target_path(target)
+        cleaner.execute()
+        cleaner.finalize()
+        hosts = parsers['hostname_map'].mapping.hosts
+        self.assertEqual(hosts, {'host1': 'host2', 'host0': 'host3'})
+        with open(join(target, 'var/log/messages'), encoding='utf-8') as f:
+            self.assertEqual(f.read(), 'host2 pinged host3 and gibson\n')
