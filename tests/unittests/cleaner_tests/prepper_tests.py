@@ -6,11 +6,8 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
-import tempfile
 import unittest
-from os.path import join
 
-import sos.policies
 from sos.cleaner import SoSCleaner
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
 from sos.cleaner.parsers.username_parser import SoSUsernameParser
@@ -78,8 +75,6 @@ class PrepperTests(unittest.TestCase):
     def test_hostname_prepper_etc_hosts_short_name_obfuscated(self):
         """Verify that short hostnames added from /etc/hosts are actually
         obfuscated during file parsing."""
-        workdir = join(sos.policies.load().get_tmp_dir(None),
-                       'sos_avocado_testing')
 
         class MockArchive:
             is_sos = True
@@ -94,7 +89,7 @@ class PrepperTests(unittest.TestCase):
 
         prepper = HostnamePrepper(SoSOptions(domains=[]))
         items = prepper.get_items_for_map('hostname', MockArchive())
-        parser = SoSHostnameParser(config={}, workdir=workdir)
+        parser = SoSHostnameParser(config={})
         for item in items:
             parser.mapping.add(item)
         for ritem in prepper.regex_items['hostname']:
@@ -167,13 +162,12 @@ class PrepperTests(unittest.TestCase):
         names = ['zerocool', 'acidburn', 'crashoverride']
         results = []
         for order in (names, list(reversed(names))):
-            with tempfile.TemporaryDirectory() as workdir:
-                parser = SoSUsernameParser(config={}, workdir=workdir)
-                SoSCleaner._prepare_archive_with_prepper(
-                    StubCleaner(parser), StubArchive(),
-                    OrderedPrepper(SoSOptions(), order)
-                )
-                results.append(dict(parser.mapping.dataset))
+            parser = SoSUsernameParser(config={})
+            SoSCleaner._prepare_archive_with_prepper(
+                StubCleaner(parser), StubArchive(),
+                OrderedPrepper(SoSOptions(), order)
+            )
+            results.append(dict(parser.mapping.dataset))
         self.assertEqual(results[0], results[1])
         self.assertEqual(results[0]['acidburn'], 'obfuscateduser0')
         self.assertEqual(results[0]['zerocool'], 'obfuscateduser2')
@@ -206,13 +200,12 @@ class PrepperTests(unittest.TestCase):
             def log_debug(self, msg, caller=None):
                 pass
 
-        with tempfile.TemporaryDirectory() as workdir:
-            parser = SoSHostnameParser(config={}, workdir=workdir)
-            SoSCleaner._prepare_archive_with_prepper(
-                StubCleaner(parser), StubArchive(),
-                HostnamePrepper(SoSOptions(domains=[]))
-            )
-            ds = parser.mapping.dataset
+        parser = SoSHostnameParser(config={})
+        SoSCleaner._prepare_archive_with_prepper(
+            StubCleaner(parser), StubArchive(),
+            HostnamePrepper(SoSOptions(domains=[]))
+        )
+        ds = parser.mapping.dataset
         self.assertEqual(ds['zerocool'], 'host0')
         self.assertEqual(ds['zerocool.gibson.net'],
                          'host0.obfuscateddomain0.net')
@@ -297,8 +290,6 @@ class PrepperTests(unittest.TestCase):
         )
 
     def test_hostname_prepper_sssd_conf_values_are_obfuscated(self):
-        workdir = join(sos.policies.load().get_tmp_dir(None),
-                       'sos_avocado_testing')
 
         class MockArchive:
             is_sos = True
@@ -320,7 +311,7 @@ class PrepperTests(unittest.TestCase):
             }
 
         items = self.host_prepper.get_items_for_map('hostname', MockArchive())
-        parser = SoSHostnameParser(config={}, workdir=workdir)
+        parser = SoSHostnameParser(config={})
         for item in items:
             parser.mapping.add(item)
         for ritem in self.host_prepper.regex_items['hostname']:
@@ -338,8 +329,6 @@ class PrepperTests(unittest.TestCase):
     def test_hostname_prepper_sssd_fqdn_fully_obfuscated(self):
         """Verify that an FQDN from sssd.conf domains= is fully obfuscated,
         not just its hostname part."""
-        workdir = join(sos.policies.load().get_tmp_dir(None),
-                       'sos_avocado_testing')
 
         class MockArchive:
             is_sos = True
@@ -364,7 +353,7 @@ class PrepperTests(unittest.TestCase):
             }
 
         items = self.host_prepper.get_items_for_map('hostname', MockArchive())
-        parser = SoSHostnameParser(config={}, workdir=workdir)
+        parser = SoSHostnameParser(config={})
         for item in items:
             parser.mapping.add(item)
         for ritem in self.host_prepper.regex_items['hostname']:
@@ -792,8 +781,6 @@ class PrepperTests(unittest.TestCase):
     def test_username_prepper_sssd_conf_values_are_obfuscated(self):
         """Login names sourced from SSSD config must actually be obfuscated
         by the username parser."""
-        workdir = join(sos.policies.load().get_tmp_dir(None),
-                       'sos_avocado_testing')
 
         class MockArchive:
             is_sos = True
@@ -812,7 +799,7 @@ class PrepperTests(unittest.TestCase):
             }
 
         items = username_prepper.get_items_for_map('username', MockArchive())
-        parser = SoSUsernameParser(config={}, workdir=workdir)
+        parser = SoSUsernameParser(config={})
         for item in items:
             parser.mapping.add(item)
 

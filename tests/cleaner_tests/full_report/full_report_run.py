@@ -29,7 +29,7 @@ class FullCleanTest(StageTwoReportTest):
     physical_or_vm_only = True
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
         # ensure that case-insensitive matching of FQDNs and shortnames work
         from systemd import journal

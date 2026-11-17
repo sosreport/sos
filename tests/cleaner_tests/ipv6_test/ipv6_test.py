@@ -30,7 +30,7 @@ class IPv6Test(StageTwoReportTest):
     files = [('sos-test-ipv6.txt', MOCK_FILE)]
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     def test_valid_ipv6(self):
         self.assertFileCollected(MOCK_FILE)

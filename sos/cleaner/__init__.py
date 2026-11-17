@@ -15,6 +15,9 @@ import os
 import shutil
 import fnmatch
 import multiprocessing
+import queue
+import sys
+import tempfile
 import time
 
 from datetime import datetime
@@ -25,6 +28,10 @@ import sos.cleaner.preppers
 from sos import __version__
 from sos.component import SoSComponent
 from sos.cleaner.mapfile import MapFile
+from sos.cleaner.engine.scan import Proposal, ScanResult, allocation_order
+from sos.cleaner.exceptions import (CleanerFatalError, EXIT_FAILED,
+                                    EXIT_INCOMPLETE)
+from sos.cleaner.engine.workers import WorkerPool
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
@@ -48,25 +55,83 @@ except RuntimeError:
     # Start method already set, which is fine
     pass
 
+# seconds a worker gets to exit on SIGTERM before it is killed
+WORKER_STOP_TIMEOUT = 5
 
-# an auxiliary method to kick off child processes over its instances
-def _obfuscate_arc_files(arc, input_queue, output_queue, bytes_done=None):
+
+def _add_misses(misses, found):
+    """Fold ``found`` into ``misses``, both ``{map key: {item: path}}``,
+    keeping the least path for an item, so the result does not depend on
+    which worker saw it.
+    """
+    for key, items in found.items():
+        known = misses.setdefault(key, {})
+        for item, path in items.items():
+            if item not in known or path < known[item]:
+                known[item] = path
+
+
+def _link_name(archive, symlink):
+    """The path of ``symlink`` in ``archive``, from the archive's root."""
+    return symlink.split(archive.extracted_path)[1].lstrip('/')
+
+
+def _skipped_by_all(parsers, path):
+    """Whether ``path`` matches a skip pattern of every one of
+    ``parsers``. Pass two leaves the name of such a symlink alone, so pass
+    one does not scan it either.
+    """
+    return all(any(_skip.match(path) for _skip in _p.skip_patterns)
+               for _p in parsers)
+
+
+def _prep_material(parsers, archive, prepper):
+    """Read what ``prepper`` gives each of ``parsers`` for ``archive``,
+    ahead of the allocation round that feeds it to the maps.
+
+    :returns:   ``{parser name: (files, items, regex_items)}``: the files
+                to parse as ``[(path, content), ...]``, the items in
+                seeding order, and the regex items
+    :rtype:     ``dict``
+    """
+    material = {}
+    for parser in parsers:
+        pname = parser.name.lower().split()[0].strip()
+        files = []
+        for _file in prepper.get_parser_file_list(pname, archive):
+            content = archive.get_file_content(_file)
+            if content:
+                files.append((_file, content))
+        items = prepper.sort_items(
+            pname, prepper.get_items_for_map(pname, archive))
+        material[pname] = (files, items, sorted(prepper.regex_items[pname]))
+    return material
+
+
+def _arc_worker(pool):
+    """Body of one worker process of ``pool``, a ``WorkerPool``: take the
+    pool's files one after another until none is left, and do its task to
+    each. 'scan' runs pass one over the file and sends back one
+    ``ScanResult``. 'obfuscate' is pass two: it cleans the file with the
+    maps frozen, as the allocation round left them, and sends back the
+    archive's counts and the misses, ``{map key: {item: path}}``.
+    """
+    arc = pool.archive
+    result = ScanResult() if pool.task == 'scan' else None
+    if pool.task == 'obfuscate':
+        for parser in arc.parsers:
+            parser.mapping.freeze()
     try:
         while True:
-            try:
-                item = input_queue.get()
-            except (EOFError, OSError) as e:
-                print(
-                    f"Child process exception when reading input "
-                    f"queue: '{e}'"
-                )
-                break
-            if item is None:  # Sentinel value to stop the process
+            item = pool.next_file()
+            if item is None:
+                if result is None:
+                    result = (arc.files_obfuscated_count,
+                              arc.total_sub_count, arc.removed_file_count,
+                              {p.map_file_key: p.mapping.misses
+                               for p in arc.parsers if p.mapping.misses})
                 try:
-                    output_queue.put((
-                        arc.files_obfuscated_count,
-                        arc.total_sub_count,
-                        arc.removed_file_count))
+                    pool.send(result)
                 except OSError as e:
                     print(
                         f"Child process exception when writing to output "
@@ -74,13 +139,18 @@ def _obfuscate_arc_files(arc, input_queue, output_queue, bytes_done=None):
                     )
                 break
             file, size = item
-            arc.obfuscate_arc_file(file)
-            if bytes_done is not None:
-                with bytes_done.get_lock():
-                    bytes_done.value += size
+            if pool.task == 'scan':
+                arc.scan_arc_file(file, result)
+            else:
+                arc.obfuscate_arc_file(file)
+            pool.file_done(size)
     except KeyboardInterrupt:
         # catch user's interruption cleanly in the child process
         pass
+    except CleanerFatalError as err:
+        # the parent sees the exit code and fails the archive
+        arc.log_error(f"Worker {os.getpid()} stopping: {err}")
+        sys.exit(1)
 
 
 class SoSCleaner(SoSComponent):
@@ -96,18 +166,31 @@ class SoSCleaner(SoSComponent):
     hostnames, usernames, and also keywords provided by users via the
     --keywords and/or --keyword-file options.
 
-    For every collection made in a report the collection is parsed for such
-    items, and when items are found SoS will generate an obfuscated replacement
-    for it, and in all places that item is found replace the text with the
-    obfuscated replacement mapped to it. These mappings are saved locally so
-    that future iterations will maintain the same consistent obfuscation
-    pairing.
+    Each archive is cleaned in two passes. The first reads every file, and
+    every file's name, and collects the items found. The items that have no
+    obfuscated value yet are then given one, all at once, and the second pass
+    replaces every item with its value from that fixed mapping, so the
+    cleaned archive does not depend on the order its files are read in. These
+    mappings are saved locally so that future iterations will maintain the
+    same consistent obfuscation pairing.
 
+    An item the second pass matches that the first did not collect is left as
+    written and counted as a miss. The number of misses per map is printed
+    as a warning, logged, and recorded in the archive's entry in the cleaner
+    section of the manifest, which is part of the report when cleaning is
+    done by 'sos report --clean' or 'sos collect --clean'. The missed items
+    are logged at debug level. The archive is still written, and the command
+    then exits with status 3.
+
+    A node's report that cannot be obfuscated is left out of an archive from
+    'sos collect' and named in a warning; the rest is still written, and
+    the command then exits with status 3.
     In the case of IP addresses, support is for IPv4 and IPv6 - effort is made
     to keep network topology intact so that later analysis is as accurate and
-    easily understandable as possible. If an IP address is encountered that we
-    cannot determine the netmask for, a private IP address from 172.17.0.0/22
-    range is used instead.
+    easily understandable as possible. Obfuscated IPv4 networks are taken from
+    100.0.0.0 through 223.255.255.255, keeping their prefix length. If an IPv4
+    address is encountered that lies in no known network, a single address
+    from 98.0.0.0/7 is used instead.
 
     For IPv6, note that IPv4-mapped addresses, e.g. ::ffff:10.11.12.13, are
     NOT supported currently, and will remain unobfuscated.
@@ -121,6 +204,25 @@ class SoSCleaner(SoSComponent):
     Users will be notified of a 'mapping' file that records all items and the
     obfuscated counterpart mapped to them for ease of reference later on. This
     file should be kept private.
+
+    If obfuscation cannot be completed, because a worker fails, no
+    obfuscated archive is written and the command exits with status 4. 'sos
+    report --clean' and 'sos collect --clean' do not package the report in
+    that case either, and exit the same way. Status 3 means that something
+    was written, with items left as collected in it or a node's report left
+    out of it. A run canceled during obfuscation stops its workers and
+    exits with status 130, leaving its temporary directory in place and
+    naming it.
+
+    A mapping file written by an earlier release of sos, one without a
+    top-level 'format' marker, is not loaded. It is kept beside itself as
+    FILE.<timestamp>.format1.bak, together with its cleaner_cache directory,
+    a fresh mapping file is started, and a notice is logged, or printed
+    when the file was named with --map-file. A file that cannot be parsed
+    is kept as FILE.<timestamp>.malformed.bak in the same way. A run that
+    does not write the mapping file, with --no-update, makes no backup. A
+    file from a later release of sos is not loaded either, and is left as
+    it is: the run goes on without updating it.
     """
 
     desc = "Obfuscate sensitive networking information in a report"
@@ -172,20 +274,30 @@ class SoSCleaner(SoSComponent):
 
         self.map_file = self.load_map_file()
         self.cleaner_mapping = self.map_file.sections
+        # set by start_allocation() until finalize() or a fatal error
+        self._started = False
+        # worker processes of the archive being obfuscated
+        self._workers = []
+        # the private map as execute() wrote it, (path, sections)
+        self.private_map = None
+        # how many items pass two found, in any archive, that pass one had
+        # not: report and collect read this for their exit status
+        self.missed = 0
+        # the reports of a nested target that could not be obfuscated and
+        # were left out of what was written
+        self.left_out = []
+        # why each report that could not be obfuscated could not be
+        self.report_errors = []
         os.umask(0o77)
         self.in_place = in_place
         self.hash_name = self.policy.get_preferred_hash_name()
 
         self.cleaner_md = self.manifest.components.add_section('cleaner')
 
-        cleaner_dir = os.path.dirname(self.opts.map_file) \
-            if self.opts.map_file else '/etc/sos/cleaner'
         parser_args = [
             self.cleaner_mapping,
-            cleaner_dir,
             self.opts.skip_cleaning_files,
             self.opts.strict_tokenisation,
-            self.opts.no_update,
         ]
 
         parser_classes = [
@@ -252,6 +364,15 @@ class SoSCleaner(SoSComponent):
     def log_error(self, msg, caller=None):
         self.soslog.error(self._fmt_log_msg(msg, caller))
 
+    def ui_error(self, msg):
+        """Print an error the user must see. ``--quiet`` leaves the UI log
+        without a console handler, and the sos log then prints its errors
+        to stderr, so under it the message goes there as well.
+        """
+        self.ui_log.error(msg)
+        if self.opts.quiet:
+            self.soslog.error(msg)
+
     @classmethod
     def display_help(cls, section):
         section.set_title("SoS Cleaner Detailed Help")
@@ -261,21 +382,23 @@ class SoSCleaner(SoSComponent):
         """Read the mapping file into a ``MapFile``.
 
         A missing or empty file starts a fresh mapping. A file written by a
-        release before mapping format 2 is backed up beside itself and not
-        loaded, and the notice names both paths.
+        release before mapping format 2, or one that cannot be parsed, is
+        backed up beside itself and not loaded, and the notice names both
+        paths; a run that never writes the file leaves it as it is.
         """
-        default_map = '/etc/sos/cleaner/default_mapping'
+        explicit = self.opts.map_file != '/etc/sos/cleaner/default_mapping'
         if os.path.isdir(self.opts.map_file):
             raise Exception(f"Requested map file {self.opts.map_file} is a "
                             "directory")
         if not os.path.exists(self.opts.map_file):
-            if self.opts.map_file != default_map:
+            if explicit:
                 self.log_info(
                     f"Default map file {self.opts.map_file} does not exist, "
                     "will not\nload any obfuscation mapping.")
 
         map_file = MapFile(self.opts.map_file, log=self._map_file_log,
-                           explicit=self.opts.map_file != default_map)
+                           explicit=explicit,
+                           read_only=self.opts.no_update)
         map_file.read()
         return map_file
 
@@ -298,6 +421,14 @@ class SoSCleaner(SoSComponent):
         detail = '; '.join(
             f"{p.map_file_key}: {p.mapping.section_error}" for p in discarded
         )
+        if backup is None:
+            self._map_file_log(
+                self.map_file.notice_level,
+                f"These sections of mapping file {self.map_file.path} could "
+                f"not be loaded and start fresh in this run, which leaves "
+                f"the file as it is: {detail}"
+            )
+            return
         self._map_file_log(
             self.map_file.notice_level,
             f"Mapping file {self.map_file.path} was backed up to {backup} "
@@ -361,7 +492,8 @@ third party.
                                help=('List of files to skip/ignore during '
                                      'cleaning. Globs are supported.'))
         clean_grp.add_argument('-j', '--jobs', default=4, type=int,
-                               help='Number of concurrent archives to clean')
+                               help='Number of worker processes cleaning '
+                                    'each archive')
         clean_grp.add_argument('--keywords', action='extend', default=[],
                                dest='keywords',
                                help='List of keywords to obfuscate')
@@ -468,21 +600,47 @@ third party.
         archive of archives, such as one from SoSCollector, each archive will
         be unpacked, cleaned, and repacked and the final top-level archive will
         then be repacked as well.
+
+        If obfuscation can no longer be trusted, because a worker failed,
+        nothing more is written to the mapping file and the error is raised to
+        report or collect, which must not package what they have; `sos clean`
+        exits with ``EXIT_FAILED`` without producing an archive.
+
+        Report and collect do not package after any other error either, nor
+        when no report could be obfuscated, which is raised to them as the
+        same error.
         """
+        try:
+            return self._execute()
+        except CleanerFatalError as err:
+            self.stop_allocation()
+            if self.in_place:
+                raise
+            self.ui_error(
+                f"\nUnable to obfuscate {self.opts.target}: {err}\n"
+                "The target was not fully obfuscated and no obfuscated "
+                "archive was written.\n"
+            )
+            self.cleanup()
+            self._exit(EXIT_FAILED)
+        return None
+
+    def _execute(self):
+        """The body of execute(), which handles fatal errors."""
         self.opts.target = self.opts.target.rstrip('/')
         self.arc_name = self.opts.target.split('/')[-1].split('.tar')[0]
         if self.from_cmdline:
             self.print_disclaimer()
         self.report_paths = []
         if not os.path.exists(self.opts.target):
-            self.ui_log.error("Invalid target: no such file or directory "
-                              f"{self.opts.target}")
+            self.ui_error("Invalid target: no such file or directory "
+                          f"{self.opts.target}")
             self._exit(1)
 
         self.inspect_target_archive()
 
         if not self.report_paths:
-            self.ui_log.error("No valid archives or directories found\n")
+            self.ui_error("No valid archives or directories found\n")
             self._exit(1)
 
         # we have at least one valid target to obfuscate
@@ -500,34 +658,35 @@ third party.
             self.log_debug("Single tarball detected, extracting before prep.")
             self.report_paths[0].extract()
 
+        self.start_allocation()
         self.preload_all_archives_into_maps()
         self.generate_parser_item_regexes()
         self.obfuscate_report_paths()
 
         if not self.completed_reports:
             if self.in_place:
-                return None
-            self.ui_log.info("No reports obfuscated, aborting...\n")
-            self._exit(1)
+                # report and collect have nothing they may package
+                raise CleanerFatalError(
+                    "no report could be obfuscated"
+                    + ''.join(f"\n\t{crash}" for crash in self.report_errors))
+            self.ui_error("No reports obfuscated, aborting...\n")
+            # with whatever was extracted, which is not obfuscated
+            self.cleanup()
+            self._exit(EXIT_FAILED)
 
         self.ui_log.info("\nSuccessfully obfuscated "
                          f"{len(self.completed_reports)} report(s)\n")
 
         _map = self.compile_mapping_dict()
         map_path = self.write_map_for_archive(_map)
-        self.write_map_for_config(_map)
         self.write_stats_to_manifest()
-
-        if self.opts.no_update:
-            for parser in self.parsers:
-                parser.mapping.cleanup_no_update_cache()
 
         if self.in_place:
             arc_paths = [a.final_archive_path for a in self.completed_reports]
             return map_path, arc_paths
 
         final_path = None
-        if len(self.completed_reports) > 1:
+        if self.nested_archive:
             arc_path = self.rebuild_nested_archive()
         else:
             arc = self.completed_reports[0]
@@ -546,6 +705,9 @@ third party.
             self.sys_tmp,
             self.obfuscate_string(arc_path.split('/')[-1])
         )
+        # commits what was obfuscated after the maps were written, the
+        # archive names included
+        self.finalize()
         shutil.move(arc_path, final_path)
         arcstat = os.stat(final_path)
 
@@ -570,8 +732,38 @@ third party.
             "representative and keep the mapping file private."
         )
 
+        if self.incomplete:
+            # said before cleanup() closes the logs
+            self.ui_error(f"\n{self.incomplete_msg()}")
         self.cleanup()
+        if self.incomplete:
+            self._exit(EXIT_INCOMPLETE)
         return None
+
+    @property
+    def incomplete(self):
+        """Whether what was written falls short of the target obfuscated in
+        full: pass two left items as written, or a report of a nested
+        target was left out. The command then exits with
+        ``EXIT_INCOMPLETE``.
+        """
+        return bool(self.missed or self.left_out)
+
+    def incomplete_msg(self):
+        """What to say on exit about what ``incomplete`` found."""
+        said = []
+        if self.left_out:
+            said.append(
+                f"{len(self.left_out)} of {len(self.report_paths)} reports "
+                f"could not be obfuscated and were left out of what was "
+                f"written: {', '.join(self.left_out)}.")
+        if self.missed:
+            said.append(
+                f"{self.missed} items were found only by the second pass "
+                f"and left as written in what was obfuscated. They are "
+                f"counted per map in the warnings above and listed in the "
+                f"log at debug level (-v).")
+        return '\n'.join(said)
 
     def rebuild_nested_archive(self):
         """Handles repacking the nested tarball, now containing only obfuscated
@@ -605,11 +797,101 @@ third party.
         """
         return {p.map_file_key: p.get_map_contents() for p in self.parsers}
 
+    def start_allocation(self):
+        """From here on this run gives out values, in the parent process
+        only, and until ``finalize()``.
+        """
+        self._started = True
+
+    def stop_allocation(self):
+        """Write nothing more to the mapping file or the private map: for
+        a run that failed or was canceled. ``finalize()`` then does
+        nothing.
+        """
+        self._started = False
+
+    @staticmethod
+    def _pump(output_queue):
+        """Pump out what is left on a queue whose writers have exited."""
+        left = []
+        while True:
+            try:
+                left.append(output_queue.get(timeout=0.5))
+            except queue.Empty:
+                return left
+
+    def stop_workers(self):
+        """Stop any worker still running: SIGTERM first, then SIGKILL for
+        one that has not exited within WORKER_STOP_TIMEOUT seconds.
+        """
+        for proc in self._workers:
+            if proc.is_alive():
+                proc.terminate()
+        deadline = time.monotonic() + WORKER_STOP_TIMEOUT
+        for proc in self._workers:
+            proc.join(max(0, deadline - time.monotonic()))
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
+        self._workers = []
+
+    def finalize(self):
+        """Write the mapping file, and rewrite the private map if anything
+        was allocated after execute() wrote it, such as names first seen in
+        sos.log, the manifest or an archive name. Report, collect and clean
+        call this last; calling it again does nothing, and neither does
+        calling it after a fatal error or a cancel.
+        """
+        if not self._started:
+            return
+        try:
+            _map = self.compile_mapping_dict()
+            if self.private_map and self.private_map[1] != _map:
+                self.rewrite_private_map(_map)
+            self.write_map_for_config(_map)
+        finally:
+            self.stop_allocation()
+
+    def rewrite_private_map(self, _map):
+        """Write the private map again with what was allocated after
+        execute() wrote it. The archive is written by now, so a failure is
+        logged as write_map_for_archive() logs one, and the archive stands:
+        the earlier private map is left as it was.
+        """
+        try:
+            self.write_map_to_file(_map, self.private_map[0])
+            self.private_map = (self.private_map[0], _map)
+        except CleanerFatalError:
+            raise
+        except Exception as err:
+            self.log_error(f"Could not rewrite private map file "
+                           f"{self.private_map[0]}: {err}")
+
     def write_map_to_file(self, _map, path):
         """Write the mapping to a file on disk that is in the same location as
         the final archive(s).
         """
         return self.map_file.write(_map, path)
+
+    def write_map_for_config(self, _map):
+        """Write the mapping to the config file so that subsequent runs are
+        able to provide the same consistent mapping
+        """
+        if not self.opts.map_file or self.opts.no_update:
+            return
+        try:
+            if self.map_file.newer_format is not None:
+                raise OSError(
+                    f"{self.map_file.path} has mapping format "
+                    f"{self.map_file.newer_format}, newer than this release "
+                    f"writes")
+            os.makedirs(os.path.dirname(self.map_file.path) or '.',
+                        exist_ok=True)
+            self.write_map_to_file(_map, self.map_file.path)
+            self.log_debug(f"Wrote mapping to {self.map_file.path}")
+        except OSError as err:
+            self.log_error(f"Could not update mapping config file "
+                           f"{self.map_file.path}: {err}")
 
     def write_map_for_archive(self, _map):
         try:
@@ -617,25 +899,14 @@ third party.
                 self.sys_tmp,
                 self.obfuscate_string(f"{self.arc_name}-private_map")
             )
-            return self.write_map_to_file(_map, map_path)
+            path = self.write_map_to_file(_map, map_path)
+            self.private_map = (path, _map)
+            return path
+        except CleanerFatalError:
+            raise
         except Exception as err:
             self.log_error(f"Could not write private map file: {err}")
             return None
-
-    def write_map_for_config(self, _map):
-        """Write the mapping to the config file so that subsequent runs are
-        able to provide the same consistent mapping
-        """
-        if self.opts.map_file and not self.opts.no_update:
-            cleaner_dir = os.path.dirname(self.opts.map_file)
-            # Attempt to create the directory /etc/sos/cleaner
-            # just in case it didn't exist previously
-            try:
-                os.makedirs(cleaner_dir, exist_ok=True)
-                self.write_map_to_file(_map, self.opts.map_file)
-                self.log_debug(f"Wrote mapping to {self.opts.map_file}")
-            except Exception as err:
-                self.log_error(f"Could not update mapping config file: {err}")
 
     def write_cleaner_log(self, archive=False):
         """When invoked via the command line, the logging from SoSCleaner will
@@ -676,8 +947,8 @@ third party.
         """Perform the obfuscation for each archive or sos directory discovered
         during setup.
 
-        Each archive is handled in a separate thread, up to self.opts.jobs will
-        be obfuscated concurrently.
+        Archives are handled one at a time, the files of each by
+        self.opts.jobs worker processes.
         """
         try:
             msg = (
@@ -723,16 +994,60 @@ third party.
                 self.obfuscate_report(report_path)
             # finally, obfuscate the nested archive if one exists
             if self.nested_archive:
+                if not self.completed_reports:
+                    # nothing is moved, removed or cleaned: execute()
+                    # fails the run with each report where it was
+                    return
+                self._drop_failed_archives()
                 self._replace_obfuscated_archives()
                 self.obfuscate_report(self.nested_archive)
         except KeyboardInterrupt:
-            self.ui_log.info("Exiting on user cancel")
+            # a SIGINT sent to this process alone does not reach the workers
+            self.stop_workers()
+            self.stop_allocation()
+            self.ui_error(
+                f"\nExiting on user cancel. The temporary directory "
+                f"{self.tmpdir} was left in place and may hold data that "
+                f"has not been obfuscated."
+            )
             os._exit(130)
+
+    def _drop_failed_archives(self):
+        """Take out of a nested archive every report that could not be
+        obfuscated, so that it is not repacked as collected beside the
+        obfuscated ones, and say which were left out. A report is moved,
+        as collected, beside what is written: a directory that sos clean
+        was given is the user's own, and the tmp dir of collect is removed
+        when it ends, so either may hold its only copy. Only the copy
+        extracted from a tarball sos clean was given is removed.
+        """
+        kept_dir = None
+        for archive in self.report_paths:
+            if archive in self.completed_reports:
+                continue
+            # by the name it was given under, which the user can find
+            name = os.path.basename(archive.archive_path)
+            self.left_out.append(name)
+            msg = (f"{name} could not be obfuscated and is left out of "
+                   f"what is written")
+            if os.path.exists(archive.archive_path):
+                if self.nested_archive.is_extracted:
+                    os.remove(archive.archive_path)
+                else:
+                    if kept_dir is None:
+                        kept_dir = tempfile.mkdtemp(prefix='sos-left-out-',
+                                                    dir=self.sys_tmp)
+                    shutil.move(archive.archive_path, kept_dir)
+                    msg += (f"; it was moved, as collected, to "
+                            f"{os.path.join(kept_dir, name)}")
+            self.ui_log.warning(f"WARNING: {msg}")
+            self.log_info(msg)
 
     def _replace_obfuscated_archives(self):
         """When we have a nested archive, we need to rebuild the original
         archive, which entails replacing the existing archives with their
-        obfuscated counterparts
+        obfuscated counterparts. The nested archive is told their names, as
+        they are not to be cleaned again with its own files.
         """
         for archive in self.completed_reports:
             os.remove(archive.archive_path)
@@ -741,6 +1056,7 @@ third party.
             dest_name = os.path.join(dest, tarball)
             shutil.move(archive.final_archive_path, dest)
             archive.final_archive_path = dest_name
+            self.nested_archive.cleaned_archives.add(tarball)
 
     def generate_parser_item_regexes(self):
         """For the parsers that use prebuilt lists of items, generate those
@@ -750,15 +1066,14 @@ third party.
         for parser in self.parsers:
             parser.generate_item_regexes()
 
-    def _prepare_archive_with_prepper(self, archive, prepper):
+    def _prepare_archive_with_prepper(self, archive, prepper, found=None):
         """
-        For each archive we've determined we need to operate on, pass it to
-        each prepper so that we can extract necessary files and/or items for
-        direct regex replacement. Preppers define these methods per parser,
-        so it is possible that a single prepper will read the same file for
-        different parsers/mappings. This is preferable to the alternative of
-        building up monolithic lists of file paths, as we'd still need to
-        manipulate these on a per-archive basis.
+        Feed the maps what one prepper gives each parser for one archive:
+        files to parse, and items for direct regex replacement. Preppers
+        define these per parser, so a single prepper may read the same file
+        for different parsers/mappings. This is preferable to the
+        alternative of building up monolithic lists of file paths, as we'd
+        still need to manipulate these on a per-archive basis.
 
         :param archive: The archive we are currently using to prepare our
                         mappings with
@@ -766,35 +1081,39 @@ third party.
 
         :param prepper: The individual prepper we're using to source items
         :type prepper:  ``SoSPrepper`` subclass
+
+        :param found:   What ``_prep_material()`` read for the two; read
+                        now if not given
+        :type found:    ``dict``
         """
+        if found is None:
+            found = _prep_material(self.parsers, archive, prepper)
         for _parser in self.parsers:
             _parser.mapping.initializing = True
             pname = _parser.name.lower().split()[0].strip()
-            for _file in prepper.get_parser_file_list(pname, archive):
-                content = archive.get_file_content(_file)
-                if not content:
-                    continue
+            files, map_items, regex_items = found[pname]
+            for _file, content in files:
                 self.log_debug(f"Prepping {pname} parser with file {_file} "
                                f"from {archive.ui_name}")
                 for line in content.splitlines():
                     try:
                         _parser.parse_line(line)
+                    except CleanerFatalError:
+                        raise
                     except Exception as err:
                         self.log_debug(
                             f"Failed to prep {pname} map from {_file}: {err}"
                         )
-            map_items = prepper.get_items_for_map(pname, archive)
             if map_items:
                 self.log_debug(f"Prepping {pname} mapping with items from "
                                f"{archive.ui_name}")
-                for item in prepper.sort_items(pname, map_items):
+                for item in map_items:
                     _parser.mapping.add(item)
 
-            for ritem in sorted(prepper.regex_items[pname]):
+            for ritem in regex_items:
                 _parser.mapping.add_regex_item(ritem)
             _parser.mapping.initializing = False
             _parser.mapping.generate_compiled_regexes()
-        # we must initialize stuff inside (cloned processes') archive - REALLY?
         archive.set_parsers(self.parsers)
 
     def get_preppers(self):
@@ -837,20 +1156,24 @@ third party.
                 content = archive.get_file_content(_file)
                 if not content:
                     break
-                for line in content.splitlines():
-                    try:
-                        for reg, prepper, parser in parser_audits_map:
-                            matches = re.findall(reg, line)
-                            if matches:
-                                for item in matches:
-                                    if item not in prepper.skip_list:
-                                        parser.mapping.add(item)
-                    except Exception as err:
-                        self.log_debug(
-                            f"Failed to prep content from {_file}: {err}"
-                        )
+                self._prep_audit_content(content, parser_audits_map,
+                                         _file)
                 n += 1
                 _file = f'var/log/audit/audit.log.{n}'
+
+    def _prep_audit_content(self, content, parser_audits_map, _file):
+        for line in content.splitlines():
+            try:
+                for reg, prepper, parser in parser_audits_map:
+                    for item in re.findall(reg, line):
+                        if item not in prepper.skip_list:
+                            parser.mapping.add(item)
+            except CleanerFatalError:
+                raise
+            except Exception as err:
+                self.log_debug(
+                    f"Failed to prep content from {_file}: {err}"
+                )
 
     def preload_all_archives_into_maps(self):
         """Before doing the actual obfuscation, if we have multiple archives
@@ -859,120 +1182,57 @@ third party.
         obfuscated in node1's archive.
         """
         self.log_info("Pre-loading all archives into obfuscation maps")
-        for prepper in self.get_preppers():
-            for archive in self.report_paths:
-                self._prepare_archive_with_prepper(archive, prepper)
+        # read first: fetching a file from a node's compressed tarball is
+        # slow
+        prepped = [
+            (prepper, archive,
+             _prep_material(self.parsers, archive, prepper))
+            for prepper in self.get_preppers()
+            for archive in self.report_paths
+        ]
+        # then pump it into the maps
+        for prepper, archive, found in prepped:
+            self._prepare_archive_with_prepper(archive, prepper, found)
         self._prep_load_auditlogs()
         self.main_archive.set_parsers(self.parsers)
 
-    def obfuscate_report(self, archive):  # pylint: disable=too-many-branches
-        """Individually handle each archive or directory we've discovered by
-        running through each file therein.
+    def obfuscate_report(self, archive):
+        """Clean one archive or directory in two passes. Pass one reads
+        every file and name and finds every item that needs a value; an
+        allocation round gives them their values in the order they are
+        first seen; pass two then rewrites the files, and renames the files,
+        directories and symlinks, with the maps frozen, so it only
+        substitutes. An item pass two finds that pass one did not is left
+        as written and counted as a miss.
 
         Positional arguments:
 
             :param archive str:      Filepath to the directory or archive
         """
 
-        def _order_files_by_size(file_list, base_path):
-            """ Order files per their sizes, if they are provided relatively
-            to base_path. Returns list of (file, size) tuples, largest first.
-            """
-            files_with_sizes = [
-                (f, os.path.getsize(os.path.join(base_path, f)))
-                for f in file_list
-            ]
-            return sorted(files_with_sizes, key=lambda x: x[1], reverse=True)
-
         try:
             arc_md = self.cleaner_md.add_section(archive.archive_name)
             start_time = datetime.now()
             arc_md.add_field('start_time', start_time)
-            # don't double extract nested archives
-            if not archive.is_extracted:
-                archive.extract()
+            result = self.scan_report(archive)
+            self.allocate_round(result)
             archive.report_msg("Beginning obfuscation...")
 
-            # we will spawn multiprocessing.Process instances that will get
-            # individual (file, size) pairs to obfuscate via `input_queue`.
-            # Once all pairs are sent there, `None` items are pushed to the
-            # queue as a sentinel mark. That triggers the child processes to
-            # report back
-            # to output_queue some stats, and finish.
             files_obfuscated_count = total_sub_count = removed_file_count = 0
-            input_queue = multiprocessing.Queue()
-            output_queue = multiprocessing.Queue()
-            bytes_done = multiprocessing.Value('L', 0)
-
-            # Create and start processes
-            processes = []
-            for _ in range(self.opts.jobs):
-                p = multiprocessing.Process(
-                    target=_obfuscate_arc_files,
-                    args=(archive, input_queue, output_queue, bytes_done)
-                )
-                p.start()
-                processes.append(p)
-            # Distribute (file, size) pairs to the input queue, after
-            # reordering them by size. Since files can be both relative and
-            # absolute paths,
-            # depending on input tarball or directory, we must pass the
-            # relative base_path to call os.path.getsize properly
-            ordered_files = _order_files_by_size(
-                list(archive.get_files()),
-                os.path.dirname(os.path.abspath(archive.extracted_path))
-            )
-            total_bytes = sum(size for _, size in ordered_files)
-            for item in ordered_files:
-                input_queue.put(item)
-            # Stop processes by sending a sentinel value
-            for _ in range(self.opts.jobs):
-                input_queue.put(None)
-            # Display progress bar while child processes obfuscate files
-            if not self.opts.quiet and total_bytes > 0:
-                prefix = f"{archive.ui_name + ' :':<50} "
-                progress = ProgressBar(prefix, total_bytes,
-                                       format_fn=get_human_readable)
-                while bytes_done.value < total_bytes:
-                    progress.update(bytes_done.value)
-                    time.sleep(0.5)
-                progress.finish()
-            # Wait for all processes to finish
-            for p in processes:
-                p.join()
-            # Collect stats from the output queue
-            while not output_queue.empty():
-                try:
-                    (foc, tsc, rfc) = output_queue.get()
-                except OSError as e:
-                    self.log_info(
-                        f"Failed to receive obfuscation stats from child; "
-                        f"statistics might be incomplete. Error: '{e}'"
-                    )
-                    break
-                files_obfuscated_count += foc
-                total_sub_count += tsc
-                removed_file_count += rfc
-
-            # As there is no easy way to get dataset dicts from child
-            # processes' mappings, we can reload our own parent-process
-            # archive from the disk files. The trick is that sequence of
-            # files/entries is the source of truth of *sequence* of calling
-            # *all* mapping.all(item) methods - so replaying this will
-            # generate the right datasets!
-            archive.load_parser_entries()
-
+            misses = {}
+            archive.file_actions = result.files
             try:
-                self.obfuscate_directory_names(archive)
-            except Exception as err:
-                self.log_info(f"Failed to obfuscate directories: {err}",
-                              caller=archive.archive_name)
+                for foc, tsc, rfc, found in self._run_pool(archive,
+                                                           'obfuscate'):
+                    files_obfuscated_count += foc
+                    total_sub_count += tsc
+                    removed_file_count += rfc
+                    _add_misses(misses, found)
+            finally:
+                archive.file_actions = None
 
-            try:
-                self.obfuscate_symlinks(archive)
-            except Exception as err:
-                self.log_info(f"Failed to obfuscate symlinks: {err}",
-                              caller=archive.archive_name)
+            top_name = self.rename_nodes(archive, misses)
+            self.report_misses(archive, arc_md, misses)
 
             # if the archive was already a tarball, repack it
             if not archive.is_nested:
@@ -980,15 +1240,18 @@ third party.
                 if method:
                     archive.report_msg("Re-compressing...")
                     try:
-                        archive.rename_top_dir(
-                            self.obfuscate_string(archive.archive_name)
-                        )
+                        archive.rename_top_dir(top_name)
                         archive.compress(method)
+                    except CleanerFatalError:
+                        raise
                     except Exception as err:
                         self.log_debug(f"Archive {archive.archive_name} failed"
                                        f" to compress: {err}")
                         archive.report_msg(
                             f"Failed to re-compress archive: {err}")
+                        self.report_errors.append(
+                            f"{archive.archive_name}: failed to "
+                            f"re-compress: {err}")
                         return
                 self.completed_reports.append(archive)
 
@@ -1003,9 +1266,242 @@ third party.
                 rmsg = rmsg % removed_file_count
             archive.report_msg(f"Obfuscation completed{rmsg}")
 
+        except CleanerFatalError:
+            archive.report_msg("Obfuscation failed")
+            raise
         except Exception as err:
+            if archive is self.nested_archive:
+                # its own files, the collector's logs and the names of its
+                # nodes among them, would be written as they are beside
+                # the cleaned nodes
+                archive.report_msg("Obfuscation failed")
+                raise CleanerFatalError(
+                    f"{archive.archive_name}: {err.__class__.__name__}: "
+                    f"{err}") from err
             self.ui_log.info("Exception while processing "
                              f"{archive.archive_name}: {err}")
+            self.report_errors.append(
+                f"{archive.archive_name}: {err.__class__.__name__}: {err}")
+
+    def rename_nodes(self, archive, misses):
+        """The renames pass two leaves to the parent: directory names and
+        symlinks, and the name the archive is repacked under. They run with
+        the maps frozen, as the workers' renames did, so a name pass one
+        did not see is added to ``misses`` rather than given a value.
+
+        :param archive:     The archive cleaned
+        :type archive:      ``SoSObfuscationArchive``
+
+        :param misses:      The workers' misses, ``{key: {item: path}}``
+        :type misses:       ``dict``
+
+        :returns:   The archive's obfuscated name
+        :rtype:     ``str``
+        """
+        for parser in self.parsers:
+            parser.mapping.freeze()
+        try:
+            try:
+                self.obfuscate_directory_names(archive)
+            except CleanerFatalError:
+                raise
+            except Exception as err:
+                self.log_info(f"Failed to obfuscate directories: {err}",
+                              caller=archive.archive_name)
+
+            try:
+                self.obfuscate_symlinks(archive)
+            except CleanerFatalError:
+                raise
+            except Exception as err:
+                self.log_info(f"Failed to obfuscate symlinks: {err}",
+                              caller=archive.archive_name)
+
+            archive.set_miss_context('')
+            return self.obfuscate_string(archive.archive_name)
+        finally:
+            _add_misses(misses, {p.map_file_key: p.mapping.thaw()
+                                 for p in self.parsers})
+
+    def report_misses(self, archive, arc_md, misses):
+        """Report the items pass two found that pass one did not, which
+        were left as written: their number as a warning on the console and
+        in the log, the items at debug, and their number per map in the
+        archive's manifest section. They are added to ``missed``.
+        """
+        counts = {key: len(found) for key, found in sorted(misses.items())
+                  if found}
+        arc_md.add_field('pass_two_misses', counts)
+        if not counts:
+            return
+        total = sum(counts.values())
+        self.missed += total
+        msg = (f"{total} items found only by the second pass "
+               f"were left as written: {counts}")
+        # the sos log's own warnings are echoed to the console
+        self.ui_log.warning(f"WARNING: {archive.ui_name}: {msg}")
+        self.log_info(msg, caller=archive.archive_name)
+        for key, found in sorted(misses.items()):
+            for item, path in sorted(found.items()):
+                self.log_debug(f"missed {key} item '{item}' in '{path}'",
+                               caller=archive.archive_name)
+
+    def _run_pool(self, archive, task):
+        """Do ``task`` to every file of ``archive`` in ``--jobs`` worker
+        processes, largest files first, showing progress.
+
+        :param task:    'obfuscate' or 'scan', see ``_arc_worker()``
+        :type task:     ``str``
+
+        :returns:   What each worker sent back when it finished
+        :rtype:     ``list``
+
+        :raises CleanerFatalError: if a worker failed
+        """
+        # get_files() gives paths as the workers open them: absolute, or
+        # relative to the working directory, as the target was given
+        pool = WorkerPool(archive, task, self._files_by_size(archive),
+                          _arc_worker)
+        self._workers = pool.processes
+        try:
+            for _ in range(self.opts.jobs):
+                pool.start_worker()
+        except OSError as err:
+            self.stop_workers()
+            raise CleanerFatalError(
+                f"could not start a worker for {archive.archive_name}: "
+                f"{err}"
+            ) from err
+
+        progress = None
+        if not self.opts.quiet and pool.total_bytes > 0:
+            progress = ProgressBar(f"{archive.ui_name + ' :':<50} ",
+                                   pool.total_bytes,
+                                   format_fn=get_human_readable)
+        # read the results before joining: a worker cannot exit while what
+        # it sent is still waiting to be read
+        while pool.silent:
+            try:
+                pool.results.append(pool.outbox.get(timeout=0.5)[1])
+            except queue.Empty:
+                if pool.failed:
+                    break
+                if not pool.alive:
+                    # a worker that exited had sent all it was going to
+                    pool.results.extend(
+                        sent for _, sent in self._pump(pool.outbox))
+                    break
+            if progress is not None:
+                progress.update(pool.bytes_done.value)
+        if progress is not None:
+            progress.finish(pool.bytes_done.value)
+        return self._pool_results(pool)
+
+    @staticmethod
+    def _files_by_size(archive):
+        """``(path, size)`` of every file of ``archive``, largest first,
+        the order the workers take them in.
+        """
+        return sorted(
+            ((f, os.path.getsize(f)) for f in archive.get_files()),
+            key=lambda x: x[1], reverse=True
+        )
+
+    def _pool_results(self, pool):
+        """What the workers of a pool that is over sent back.
+
+        :raises CleanerFatalError: if a worker failed, or exited without
+                                   sending a result
+        """
+        if not pool.silent:
+            for proc in pool.processes:
+                proc.join()
+        if pool.failed or pool.silent:
+            reason = pool.why_broken()
+            # the workers left may be blocked sending a result nobody
+            # reads, and the files left will never be done; do not wait
+            # for either
+            self.stop_workers()
+            raise CleanerFatalError(
+                f"{reason}; some files were not obfuscated")
+        self._workers = []
+        return pool.results
+
+    def scan_report(self, archive):
+        """Pass one over an archive: classify every file and find every
+        item the maps would allocate, in its content or in a name the
+        cleaner renames, with the place it is first seen. Reads only.
+
+        :param archive:     The archive or directory to scan
+        :type archive:      ``SoSObfuscationArchive``
+
+        :returns:   Every file's classification and every item found
+        :rtype:     ``ScanResult``
+        """
+        if not archive.is_extracted:
+            archive.extract()
+        archive.report_msg("Scanning...")
+        result = ScanResult()
+        for part in self._run_pool(archive, 'scan'):
+            result.merge(part)
+        self.scan_names(archive, result)
+        return result
+
+    def scan_names(self, archive, result):
+        """Pass one over the names the parent renames after the workers:
+        the archive's own name, every directory name, and each symlink's
+        path and target, as ``obfuscate_directory_names()`` and
+        ``obfuscate_symlinks()`` hand them to ``obfuscate_string()``.
+
+        :param archive:     The archive scanned
+        :type archive:      ``SoSObfuscationArchive``
+
+        :param result:      Where the items go
+        :type result:       ``ScanResult``
+        """
+        archive.scan_name(archive.archive_name, '', result)
+        for dirpath in archive.get_directory_list():
+            for _name in os.listdir(dirpath):
+                _dirname = os.path.join(dirpath, _name)
+                if os.path.isdir(_dirname):
+                    archive.scan_name(
+                        _name,
+                        os.path.relpath(_dirname, archive.extracted_path),
+                        result
+                    )
+        for symlink in archive.get_symlinks():
+            _sym = _link_name(archive, symlink)
+            if _skipped_by_all(self.parsers, _sym):
+                continue
+            archive.scan_name(_sym, _sym, result)
+            archive.scan_name(os.readlink(symlink), _sym, result,
+                              column=len(_sym) + 1)
+
+    def allocate_round(self, result):
+        """Give every candidate pass one found its value, in the parent and
+        in the order of ``allocation_order()``, so the values follow where
+        items are first seen rather than the order workers meet them. Each
+        goes through its map's ``get()`` as in a cleaning pass, which
+        sees what the round already gave, so an address joins its network
+        and a host keeps its value under a longer name. A candidate an
+        earlier one resolved, such as an address its CIDR form named, is
+        skipped.
+
+        :param result:  What pass one found
+        :type result:   ``ScanResult``
+
+        :returns:   The maps after the round, and what it allocated
+        :rtype:     ``Proposal``
+        """
+        maps = {p.map_file_key: p.mapping for p in self.parsers}
+        summary = {}
+        for key, item in allocation_order(result):
+            mapping = maps.get(key)
+            if mapping is None or mapping.candidate(item) is None:
+                continue
+            if mapping.get(item) != item:
+                summary.setdefault(key, {})[item] = result.items[key][item][0]
+        return Proposal(self.compile_mapping_dict(), summary)
 
     def obfuscate_file(self, filename):
         self.main_archive.obfuscate_arc_file(filename)
@@ -1024,14 +1520,10 @@ third party.
         for symlink in archive.get_symlinks():
             try:
                 # relative name of the symlink in the archive
-                _sym = symlink.split(archive.extracted_path)[1].lstrip('/')
+                _sym = _link_name(archive, symlink)
                 # don't obfuscate symlinks for files that we skipped the first
                 # obfuscation of, as that would create broken links
-                _parsers = [
-                    _p for _p in self.parsers if not
-                    any(_skip.match(_sym) for _skip in _p.skip_patterns)
-                ]
-                if not _parsers:
+                if _skipped_by_all(self.parsers, _sym):
                     self.log_debug(
                         f"Skipping obfuscation of symlink {_sym} due to skip "
                         f"pattern match"
@@ -1041,6 +1533,7 @@ third party.
                                caller=archive.archive_name)
                 # current target of symlink, again relative to the archive
                 _target = os.readlink(symlink)
+                archive.set_miss_context(_sym)
                 # get the potentially renamed symlink name, this time the full
                 # path as it exists on disk
                 _ob_sym_name = os.path.join(
@@ -1058,6 +1551,8 @@ third party.
                 if (_ob_sym_name != symlink) or (_ob_target != _target):
                     os.remove(symlink)
                     os.symlink(_ob_target, _ob_sym_name)
+            except CleanerFatalError:
+                raise
             except Exception as err:
                 self.log_info(f"Error obfuscating symlink '{symlink}': {err}")
 
@@ -1072,6 +1567,8 @@ third party.
                 _dirname = os.path.join(dirpath, _name)
                 _arc_dir = _dirname.split(archive.extracted_path)[-1]
                 if os.path.isdir(_dirname):
+                    archive.set_miss_context(
+                        os.path.relpath(_dirname, archive.extracted_path))
                     _ob_dirname = archive.fit_name_max(
                         self.obfuscate_string(_name)
                     )
@@ -1090,6 +1587,8 @@ third party.
         for parser in self.parsers:
             try:
                 string_data = parser.parse_string_for_keys(string_data)
+            except CleanerFatalError:
+                raise
             except Exception as err:
                 self.log_info(f"Error obfuscating string data: {err}")
         return string_data

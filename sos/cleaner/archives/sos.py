@@ -14,6 +14,25 @@ import tarfile
 from sos.cleaner.archives import SoSObfuscationArchive
 
 
+def node_tarballs(path):
+    """The report tarballs directly under the directory ``path``, as
+    ``sos collect`` gathers them from its nodes, such as
+    sosreport-zerocool-2026-11-12-abcdefg.tar.xz, in name order.
+
+    :returns:   Their paths
+    :rtype:     ``list``
+    """
+    found = []
+    for fname in sorted(os.listdir(path)):
+        arc_name = os.path.join(path, fname)
+        try:
+            if 'sosreport-' in fname and tarfile.is_tarfile(arc_name):
+                found.append(arc_name)
+        except OSError:
+            continue
+    return found
+
+
 class SoSReportArchive(SoSObfuscationArchive):
     """This is the class representing an sos report, or in other words the
     type the archive the SoS project natively generates
@@ -25,7 +44,10 @@ class SoSReportArchive(SoSObfuscationArchive):
     @classmethod
     def check_is_type(cls, arc_path):
         try:
-            return tarfile.is_tarfile(arc_path) and 'sosreport-' in arc_path
+            # by the file's own name: a directory above it may be named
+            # anything
+            return (tarfile.is_tarfile(arc_path) and
+                    'sosreport-' in os.path.basename(arc_path))
         except Exception:
             return False
 
@@ -41,7 +63,10 @@ class SoSReportDirectory(SoSReportArchive):
     @classmethod
     def check_is_type(cls, arc_path):
         if os.path.isdir(arc_path):
-            return 'sos_logs' in os.listdir(arc_path)
+            # an extracted sos collect tarball has sos_logs too, beside
+            # the reports of its nodes
+            return ('sos_logs' in os.listdir(arc_path) and
+                    not node_tarballs(arc_path))
         return False
 
 
@@ -58,21 +83,17 @@ class SoSCollectorArchive(SoSObfuscationArchive):
     @classmethod
     def check_is_type(cls, arc_path):
         try:
-            return (tarfile.is_tarfile(arc_path) and 'sos-collect' in arc_path)
+            return (tarfile.is_tarfile(arc_path) and
+                    'sos-collect' in os.path.basename(arc_path))
         except Exception:
             return False
 
     def get_nested_archives(self):
         self.extract(quiet=True)
-        _path = self.extracted_path
-        archives = []
-        for fname in os.listdir(_path):
-            arc_name = os.path.join(_path, fname)
-            if 'sosreport-' in fname and tarfile.is_tarfile(arc_name):
-                archives.append(SoSReportArchive(arc_name, self.tmpdir,
-                                                 self.keep_binary_files,
-                                                 self.treat_certificates))
-        return archives
+        return [SoSReportArchive(arc_name, self.tmpdir,
+                                 self.keep_binary_files,
+                                 self.treat_certificates)
+                for arc_name in node_tarballs(self.extracted_path)]
 
 
 class SoSCollectorDirectory(SoSCollectorArchive):
@@ -89,6 +110,8 @@ class SoSCollectorDirectory(SoSCollectorArchive):
             for fname in os.listdir(arc_path):
                 if 'sos-collector-' in fname:
                     return True
+            # an extracted sos collect tarball
+            return bool(node_tarballs(arc_path))
         return False
 
 # vim: set et ts=4 sw=4 :

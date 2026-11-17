@@ -27,7 +27,7 @@ class ExistingArchiveCleanTest(StageTwoReportTest):
     sos_component = 'clean'
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     def test_obfuscation_log_created(self):
         self.assertFileExists(
@@ -133,7 +133,7 @@ class ExistingArchiveCleanTmpTest(StageTwoReportTest):
     sos_component = 'clean'
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     def test_sys_tmp_not_obfuscated(self):
         """ Ensure that keywords avocado and ExistingArchiveCleanTmpTest

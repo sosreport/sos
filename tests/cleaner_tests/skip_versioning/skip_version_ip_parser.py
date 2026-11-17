@@ -27,7 +27,7 @@ class SkipVersionIPParser(StageTwoReportTest):
     sos_cmd = '--clean -o skip_versions'
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     def test_version_file_skipped(self):
         self.assertFileCollected(DO_SKIP)

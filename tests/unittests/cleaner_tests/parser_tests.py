@@ -7,9 +7,8 @@
 # See the LICENSE file in the source distribution for further information.
 
 import unittest
-from os.path import join
 
-import sos.policies
+from sos.cleaner.mapfile import FORMAT
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
@@ -18,23 +17,22 @@ from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser
 from sos.cleaner.parsers.username_parser import SoSUsernameParser
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
+from sos.cleaner.mappings import LineTokens
 
 
 class CleanerParserTests(unittest.TestCase):
 
     def setUp(self):
-        workdir = join(sos.policies.load().get_tmp_dir(None),
-                       'sos_avocado_testing')
-        self.ip_parser = SoSIPParser(config={}, workdir=workdir)
-        self.ipv6_parser = SoSIPv6Parser(config={}, workdir=workdir)
-        self.mac_parser = SoSMacParser(config={}, workdir=workdir)
-        self.host_parser = SoSHostnameParser(config={}, workdir=workdir)
+        self.ip_parser = SoSIPParser(config={})
+        self.ipv6_parser = SoSIPv6Parser(config={})
+        self.mac_parser = SoSMacParser(config={})
+        self.host_parser = SoSHostnameParser(config={})
         self.host_parser.mapping.add('foobar.com')
-        self.kw_parser = SoSKeywordParser(config={}, workdir=workdir)
+        self.kw_parser = SoSKeywordParser(config={})
         self.kw_parser.mapping.add('foobar')
-        self.kw_parser_none = SoSKeywordParser(config={}, workdir=workdir)
+        self.kw_parser_none = SoSKeywordParser(config={})
         self.kw_parser.generate_item_regexes()
-        self.uname_parser = SoSUsernameParser(config={}, workdir=workdir)
+        self.uname_parser = SoSUsernameParser(config={})
         self.uname_parser.mapping.add('DOMAIN\\myusername')
         self.uname_parser.mapping.add('foo')
 
@@ -183,8 +181,173 @@ class CleanerParserTests(unittest.TestCase):
         self.assertNotIn('gibson', ob_fqdn)
         _test = self.host_parser.parse_string_for_keys(f'messages-{fqdn}')
         self.assertEqual(_test, f'messages-{ob_fqdn}')
+        # any other text before the known name makes a name of its own,
+        # with no part of it left as written
+        _test = self.host_parser.parse_string_for_keys(f'archive-{fqdn}')
+        self.assertRegex(_test, r'^host\d+\.obfuscateddomain\d+\.net$')
+        self.assertNotEqual(_test, ob_fqdn)
         _test = self.host_parser.parse_string_for_keys('crashoverride.log')
         self.assertEqual(_test, ob_fqdn.split('.')[0] + '.log')
+
+    def test_hostname_filename_prefix_kept_in_names_only(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add('ellingson.com')
+        gibson = parser.parse_line('gibson.ellingson.com')[0]
+        for name, kept in (
+                ('var/log/remote/messages-gibson.ellingson.com',
+                 'var/log/remote/messages-'),
+                ('messages_gibson.ellingson.com', 'messages_'),
+                ('messages.gibson.ellingson.com', 'messages.'),
+                ('Messages-gibson.ellingson.com', 'Messages-')):
+            with self.subTest(name=name):
+                self.assertEqual(parser.parse_string_for_keys(name),
+                                 kept + gibson)
+        # a new name after the word is allocated without it
+        self.assertEqual(parser.scan_name('messages-cereal.ellingson.com'),
+                         [('cereal.ellingson.com', 0)])
+        cereal = parser.parse_string_for_keys(
+            'messages-cereal.ellingson.com.log')
+        self.assertEqual(cereal, 'messages-'
+                         + parser.mapping.get('cereal.ellingson.com') + '.log')
+        # only as a whole word at the start of a name in a loaded domain
+        for name in ('oldmessages-gibson.ellingson.com',
+                     'messagesgibson.ellingson.com'):
+            self.assertNotIn('messages',
+                             parser.parse_string_for_keys(name))
+        for name in ('var/log/messages', 'messages-20240101.log',
+                     'messages.log'):
+            self.assertEqual(parser.parse_string_for_keys(name), name)
+        # file content is not affected
+        self.assertRegex(parser.parse_line('messages-gibson.ellingson.com')[0],
+                         r'^host\d+\.obfuscateddomain0\.com$')
+
+    def test_known_item_gets_its_stored_value_in_every_case(self):
+        for parser, item in ((SoSKeywordParser(config={}), 'Ellingson'),
+                             (SoSUsernameParser(config={}), 'ThePlague'),
+                             (SoSHostnameParser({}), 'GIBSON')):
+            with self.subTest(item=item):
+                parser.mapping.add(item)
+                parser.generate_item_regexes()
+                value = parser.mapping.dataset[item]
+                keys = list(parser.mapping.dataset)
+                line = f"{item} {item.lower()} {item.upper()} end\n"
+                self.assertEqual(parser.parse_line(line)[0],
+                                 f"{value} {value} {value} end\n")
+                self.assertEqual(
+                    parser.parse_string_for_keys(f"{item.lower()}-notes"),
+                    f"{value}-notes")
+                # no second value for another case of the item
+                self.assertEqual(list(parser.mapping.dataset), keys)
+
+    def test_known_item_lower_case_key_keeps_its_value(self):
+        # a mapping file from before this rule holds both
+        parser = SoSKeywordParser(config={'format': FORMAT, 'keyword_map': {
+            'version': SoSKeywordMap.version,
+            'entries': {'Ellingson': 'obfuscatedword0',
+                        'ellingson': 'obfuscatedword1'}}})
+        parser.generate_item_regexes()
+        self.assertEqual(parser.parse_line('Ellingson ellingson\n')[0],
+                         'obfuscatedword1 obfuscatedword1\n')
+
+    def test_known_item_without_value_is_left_as_written(self):
+        parser = SoSKeywordParser(config={})
+        # a map that holds nothing is given no line to read
+        value = parser.mapping.add('davinci')
+        # a regex for an item the map never stored, as a prepper adds
+        parser.mapping.add_regex_item('Ellingson')
+        parser.mapping.generate_compiled_regexes()
+        parser.mapping.ignore_matches = ['ellingson']
+        self.assertEqual(parser.parse_line('ELLINGSON Ellingson\n'),
+                         ('ELLINGSON Ellingson\n', 0))
+        # nor beside an item with one
+        self.assertEqual(parser.parse_line('Ellingson davinci\n'),
+                         (f'Ellingson {value}\n', 1))
+        self.assertEqual(list(parser.mapping.dataset), ['davinci'])
+
+    def test_hostname_kept_short_names(self):
+        self.assertEqual(SoSHostnameMap.skip_keys,
+                         ['www', 'api', 'ldap', 'ldaps'])
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add('ellingson.com')
+        domain = parser.mapping.get('ellingson.com')
+        for word in parser.mapping.skip_keys:
+            with self.subTest(word=word):
+                self.assertEqual(
+                    parser.parse_line(f'{word}.ellingson.com')[0],
+                    f'{word}.{domain}')
+        zero = parser.parse_line('zero.ellingson.com')[0]
+        self.assertEqual(parser.parse_line('ldap ldaps www api zero')[0],
+                         'ldap ldaps www api ' + zero.split('.')[0])
+        self.assertTrue(all(word not in parser.mapping.hosts
+                            for word in parser.mapping.skip_keys))
+        # before a name that has a value, the word keeps that value, so the
+        # two read as related wherever either is seen
+        line = 'www.zero.ellingson.com zero.ellingson.com'
+        self.assertEqual(parser.parse_line(line)[0], f'www.{zero} {zero}')
+        self.assertEqual(parser.mapping.get('LDAP.ZERO.ELLINGSON.COM'),
+                         f'ldap.{zero}'.upper())
+        # before a name that has none, the rest is a domain, rebuilt from
+        # the file
+        lab = parser.mapping.get('ldap.lab.ellingson.com')
+        self.assertRegex(lab, r'^ldap\.obfuscateddomain\d+\.com$')
+        loaded = SoSHostnameMap(config=parser.mapping.export_section())
+        self.assertEqual(loaded._domains, parser.mapping._domains)
+        self.assertEqual(loaded.get('ldap.lab.ellingson.com'), lab)
+
+    def test_hostname_match_edges_kept_for_known_name(self):
+        # the '_' a match carries for word boundaries stays in the line,
+        # whether the name is new or already known
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add('ellingson.com')
+        for line in ('a_gibson.ellingson.com_b', 'a_gibson.ellingson.com_b',
+                     'x _gibson.ellingson.com_ y'):
+            out = parser.parse_line(line)[0]
+            self.assertNotIn('gibson', out)
+            self.assertEqual(out.replace(
+                parser.mapping.get('gibson.ellingson.com'), 'NAME'),
+                line.replace('gibson.ellingson.com', 'NAME'))
+        zero = parser.parse_line('zero.ellingson.com')[0]
+        self.assertEqual(
+            parser.parse_string_for_keys('cereal_zero.ellingson.com_log'),
+            f'cereal_{zero}_log')
+
+    def test_hostname_with_file_extension_in_line_and_name(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add('ellingson.com')
+        parser.parse_line('vhost-gibson.ellingson.com')
+        line = ('conf.d/vhost-gibson.ellingson.com.conf '
+                'certs/zero.ellingson.com.crt')
+        self.assertRegex(
+            parser.parse_line(line)[0],
+            r'^conf\.d/host\d+\.obfuscateddomain0\.com\.conf '
+            r'certs/host\d+\.obfuscateddomain0\.com\.crt$')
+        self.assertRegex(
+            parser.parse_string_for_keys('cereal.ellingson.com.pem'),
+            r'^host\d+\.obfuscateddomain0\.com\.pem$')
+
+    def test_hostname_containing_known_name_is_its_own_name(self):
+        # whichever is seen first, a name that contains a known name gets
+        # a value of its own, and no part of it is left as written
+        names = ('plague-gibson.ellingson.com', 'labgibson.ellingson.com',
+                 'cereal.gibson.ellingson.com', 'wwwgibson.ellingson.com')
+        for order in (('gibson.ellingson.com',) + names,
+                      names + ('gibson.ellingson.com',)):
+            parser = SoSHostnameParser(config={})
+            parser.mapping.add('ellingson.com')
+            out = {name: parser.parse_line(name)[0] for name in order}
+            for name in names:
+                self.assertRegex(out[name],
+                                 r'^host\d+\.obfuscateddomain\d+\.com$')
+            self.assertEqual(len(set(out.values())), len(out))
+            # the known name keeps the value it was first given
+            self.assertEqual(parser.parse_line('gibson.ellingson.com')[0],
+                             out['gibson.ellingson.com'])
+        # with the host seen first, its short name after a hyphen is found
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add('ellingson.com')
+        parser.parse_line('gibson.ellingson.com plague-gibson.ellingson.com')
+        self.assertEqual(parser.parse_line('sosreport-gibson-2024')[0],
+                         f"sosreport-{parser.mapping.get('gibson')}-2024")
 
     def test_hostname_no_obfuscate_underscore(self):
         line = 'pam_env.so _why.not_'
@@ -200,13 +363,6 @@ class CleanerParserTests(unittest.TestCase):
         line = 'notfoobar and foobars line'
         _test = self.kw_parser.parse_line(line)[0]
         self.assertEqual(line, _test)
-
-    def test_keyword_parser_concurrently_changed(self):
-        # a change done to self.kw_parser in setUp will be loaded by
-        # self.kw_parser_none as well
-        line = 'this is my foobar test line'
-        _test = self.kw_parser_none.parse_line(line)[0]
-        self.assertNotEqual(line, _test)
 
     def test_ipv6_parser_strings(self):
         t1 = 'testing abcd:ef01::1234 as a compressed address'
@@ -290,6 +446,91 @@ class CleanerParserTests(unittest.TestCase):
                              f" {result}")
 
 
+class TokenIndexTests(unittest.TestCase):
+    """Complex token-lookup items (hyphenated short names, keywords with a
+    space) are found through their first token, and one split of a line
+    serves every parser cleaning it.
+    """
+
+    HOSTS = ('crash-override', 'db-myhost', 'web_01', 'mail-relay-2')
+    LINES = (
+        'ping crash-override ok',
+        'CRASH-OVERRIDE: up',
+        'x-crash-override-y',
+        'acrash-override',
+        '%41crash-override',
+        'crash-overrides crash-override.',
+        '(db-myhost)', 'db-myhost:22', 'mydb-myhost', 'db_myhost',
+        'web_01 web_011 web_01_a', '-web_01',
+        'mail-relay-2 mail-relay-20 mail-relay',
+        'db crash override', 'no hosts here', '',
+    )
+
+    def _map(self, **kwargs):
+        _map = SoSHostnameMap(**kwargs)
+        for host in self.HOSTS:
+            _map.add(host)
+        _map.add('-leading')
+        _map.generate_compiled_regexes()
+        return _map
+
+    def _substituted(self, _map, line, scan=False):
+        # the items whose regex matches the line, which is what the parser
+        # substitutes
+        index = _map._index_complex
+        if scan:
+            _map._index_complex = False
+        try:
+            return {item for item, reg in _map.get_matched_items(line)
+                    if reg.search(line)}
+        finally:
+            _map._index_complex = index
+
+    def test_index_finds_what_the_scan_finds(self):
+        _map = self._map()
+        for line in self.LINES + ('a -leading b', 'x-leading'):
+            self.assertEqual(self._substituted(_map, line),
+                             self._substituted(_map, line, scan=True), line)
+
+    def test_index_follows_items_added_after_init(self):
+        _map = self._map()
+        _map.add_regex_item('zero-cool')
+        self.assertEqual(self._substituted(_map, 'is zero-cool here'),
+                         {'zero-cool'})
+
+    def test_strict_maps_keep_scanning(self):
+        # a strict boundary admits a match inside a token, after %XX
+        for _map in (self._map(strict_tokenisation=True),
+                     SoSKeywordMap(strict_tokenisation=True)):
+            _map.add('ad-min')
+            _map.generate_compiled_regexes()
+            self.assertFalse(_map._index_complex)
+            self.assertIn('ad-min', self._substituted(_map, 'x%41ad-min'))
+
+    def test_shared_tokens_give_the_same_line(self):
+        parsers = [SoSHostnameParser({}), SoSKeywordParser({}),
+                   SoSUsernameParser({})]
+        hosts, words, users = (p.mapping for p in parsers)
+        hosts.add('example.com')
+        for line in ('crash-override.example.com', 'db-myhost.example.com'):
+            parsers[0].parse_line(line)
+        words.add('pump-up the-jam')
+        users.add('acid-burn')
+        for p in parsers:
+            p.generate_item_regexes()
+        for line in ('crash-override.example.com runs crash-override',
+                     'db-myhost.example.com acid-burn pump-up the-jam',
+                     'ACID-BURN on crash-override:22', 'nothing'):
+            alone = shared = line
+            tokens = LineTokens(line)
+            for p in parsers:
+                alone = p.parse_line(alone)[0]
+                shared = p.parse_line(shared, tokens)[0]
+            self.assertEqual(shared, alone)
+            self.assertNotIn('crash-override', shared.lower())
+            self.assertNotIn('acid-burn', shared.lower())
+
+
 class StrictTokenisationTests(unittest.TestCase):
     """Tests for the --strict-tokenisation feature.
 
@@ -298,33 +539,31 @@ class StrictTokenisationTests(unittest.TestCase):
     """
 
     def setUp(self):
-        workdir = join(sos.policies.load().get_tmp_dir(None),
-                       'sos_strict_testing')
 
         # Keyword maps -- use_token_lookup=True, match_full_words_only=True
-        self.kw_strict = SoSKeywordMap(workdir, strict_tokenisation=True)
-        self.kw_nonstrict = SoSKeywordMap(workdir, strict_tokenisation=False)
+        self.kw_strict = SoSKeywordMap(strict_tokenisation=True)
+        self.kw_nonstrict = SoSKeywordMap(strict_tokenisation=False)
         for m in (self.kw_strict, self.kw_nonstrict):
             m.add('secret')
             m.generate_compiled_regexes()
 
         # Hostname maps -- use_token_lookup with strict_token_lookup,
         # match_full_words_only=True
-        self.host_strict = SoSHostnameMap(workdir, strict_tokenisation=True)
+        self.host_strict = SoSHostnameMap(strict_tokenisation=True)
         self.host_nonstrict = SoSHostnameMap(
-            workdir, strict_tokenisation=False)
+            strict_tokenisation=False)
         for m in (self.host_strict, self.host_nonstrict):
             m.add('secret.example.com')
             m.generate_compiled_regexes()
 
         # Parsers
         self.kw_parser_strict = SoSKeywordParser(
-            config={}, workdir=workdir, strict_tokenisation=True)
+            config={}, strict_tokenisation=True)
         self.kw_parser_strict.mapping.add('secret')
         self.kw_parser_strict.generate_item_regexes()
 
         self.kw_parser_nonstrict = SoSKeywordParser(
-            config={}, workdir=workdir, strict_tokenisation=False)
+            config={}, strict_tokenisation=False)
         self.kw_parser_nonstrict.mapping.add('secret')
         self.kw_parser_nonstrict.generate_item_regexes()
 

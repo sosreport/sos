@@ -24,13 +24,7 @@ class SoSUsernameParser(SoSCleanerParser):
 
     name = 'Username Parser'
     map_file_key = 'username_map'
-
-    def __init__(self, config, workdir, skip_cleaning_files=[],
-                 strict_tokenisation=False, no_update=False):
-        self.mapping = SoSUsernameMap(
-            workdir, strict_tokenisation=strict_tokenisation,
-            no_update=no_update, config=config.get(self.map_file_key))
-        super().__init__(skip_cleaning_files, strict_tokenisation)
+    map_class = SoSUsernameMap
 
     def _parse_line(self, line):
         return line, 0

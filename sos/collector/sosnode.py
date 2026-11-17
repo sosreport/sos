@@ -29,6 +29,7 @@ from sos.collector.exceptions import (CommandTimeoutException,
                                       UnsupportedHostException,
                                       InvalidTransportException)
 from sos.utilities import sos_parse_version
+from sos.cleaner.exceptions import EXIT_INCOMPLETE
 
 TRANSPORTS = {
     'local': LocalTransport,
@@ -66,6 +67,9 @@ class SosNode():
         if local_sudo:
             self.opts.sudo_pw = local_sudo
         self.sos_path = None
+        # whether the node's own sos report said its obfuscation, asked for
+        # by the node's configuration, is incomplete
+        self.incomplete = False
         self.retrieved = False
         self.hash_retrieved = False
         self.file_list = []
@@ -801,7 +805,15 @@ class SosNode():
                                    need_root=True,
                                    use_container=True,
                                    env=self.sos_env_vars)
-            if res['status'] == 0:
+            if res['status'] == EXIT_INCOMPLETE:
+                # the report was written, with items left in it as
+                # collected
+                self.incomplete = True
+                msg = ("sos report exited with status 3: the report was "
+                       "written, but its obfuscation is incomplete")
+                self.soslog.warning(f'[{self._hostname}] {msg}')
+                self.ui_log.warning(self._fmt_msg(msg))
+            if res['status'] in (0, EXIT_INCOMPLETE):
                 for line in res['output'].splitlines():
                     if fnmatch.fnmatch(line, '*sosreport-*tar*'):
                         path = line.strip()

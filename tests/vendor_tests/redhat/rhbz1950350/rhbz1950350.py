@@ -26,7 +26,7 @@ class rhbz1950350(StageTwoReportTest):
     sos_cmd = '-v -o sos_extras --clean'
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     def test_clean_config_loaded(self):
         self.assertSosLogContains(
