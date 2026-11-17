@@ -9,6 +9,7 @@
 # See the LICENSE file in the source distribution for further information.
 
 import os
+import re
 import tarfile
 
 from sos.cleaner.archives import SoSObfuscationArchive
@@ -31,6 +32,25 @@ def node_tarballs(path):
         except OSError:
             continue
     return found
+
+
+# named as a node's report tarball is, its checksum files excluded
+_NODE_TARBALL = re.compile(r'sosreport-.*\.tar(\.[a-z0-9]+)?$')
+
+
+def unreadable_node_tarballs(path):
+    """The files directly under the directory ``path`` named as a node's
+    report tarball is that ``node_tarballs()`` does not take, as they
+    cannot be read as tarballs, in name order: a truncated one, say.
+
+    :returns:   Their paths
+    :rtype:     ``list``
+    """
+    taken = set(node_tarballs(path))
+    return [arc_name for arc_name in (os.path.join(path, name)
+                                      for name in sorted(os.listdir(path))
+                                      if _NODE_TARBALL.search(name))
+            if arc_name not in taken and os.path.isfile(arc_name)]
 
 
 class SoSReportArchive(SoSObfuscationArchive):
@@ -94,6 +114,9 @@ class SoSCollectorArchive(SoSObfuscationArchive):
                                  self.keep_binary_files,
                                  self.treat_certificates)
                 for arc_name in node_tarballs(self.extracted_path)]
+
+    def get_unreadable_nodes(self):
+        return unreadable_node_tarballs(self.extracted_path)
 
 
 class SoSCollectorDirectory(SoSCollectorArchive):

@@ -6,15 +6,24 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import logging
 import multiprocessing
 import os
+import shutil
 import signal
 import sys
+import tarfile
+import tempfile
 import time
 import unittest
+from os.path import join
 from unittest import mock
 
-from sos.cleaner.engine.workers import WorkerPool, start_child
+from sos.cleaner.exceptions import CleanerFatalError
+from sos.cleaner.archives import extract_archive
+from sos.cleaner.archives.sos import SoSReportArchive, SoSReportDirectory
+from sos.cleaner.engine.workers import Step, WorkerPool, start_child
+from tests.unittests.cleaner_tests.cleaner_utils import _warn_then_return
 
 
 def _kill(pid):
@@ -130,6 +139,7 @@ class WorkerPoolTests(unittest.TestCase):
         # the largest file first, and it is held
         self._wait(lambda: pool.pending == 3, 'the first file to be taken')
         self.assertEqual((pool.alive, pool.silent), (1, 1))
+        self.assertEqual(pool.unfinished, 4)
         second = pool.start_worker()
         tag, took = pool.outbox.get(timeout=30)
         self.assertIsNone(tag)
@@ -137,6 +147,8 @@ class WorkerPoolTests(unittest.TestCase):
         second.join(30)
         self.assertEqual((pool.pending, pool.alive), (0, 1))
         self.assertEqual(pool.bytes_done.value, 4)
+        # the file still held is the one not done
+        self.assertEqual(pool.unfinished, 1)
         # one started with nothing left sends an empty result
         third = pool.start_worker()
         self.assertEqual(pool.outbox.get(timeout=30), (None, []))
@@ -146,6 +158,7 @@ class WorkerPoolTests(unittest.TestCase):
         first.join(30)
         self.assertEqual(pool.bytes_done.value, 9)
         self.assertEqual((pool.alive, pool.failed), (0, []))
+        self.assertEqual(pool.unfinished, 0)
 
     def test_pools_on_one_outbox_are_told_apart_by_tag(self):
         outbox = multiprocessing.Queue()
@@ -179,3 +192,102 @@ class WorkerPoolTests(unittest.TestCase):
     def test_a_signal_before_the_worker_runs_ends_it_there(self):
         _check_signals_before_the_child_runs(
             self, lambda: start_child(os._exit, (97,)))
+
+
+def _crash_override(kind):
+    """Work for StepTests that fails in the way asked for"""
+    if kind == 'fatal':
+        raise CleanerFatalError('the gibson is down')
+    if kind == 'killed':
+        os.kill(os.getpid(), signal.SIGKILL)
+    raise OSError(28, 'No space left on device')
+
+
+class StepTests(unittest.TestCase):
+    """A step runs in a child process and tells the parent how it ended;
+    a tarball extracted by one is taken up by its archive."""
+
+    def _step(self, work, *args, tag='step'):
+        outbox = multiprocessing.Queue()
+        step = Step(work, args, outbox, tag)
+        self.addCleanup(step.process.join)
+        self.addCleanup(_kill, step.process.pid)
+        return step, outbox
+
+    def test_step_sends_what_the_work_returned(self):
+        step, outbox = self._step(divmod, 7, 2, tag=('pack', 3))
+        self.assertEqual(outbox.get(timeout=30),
+                         (('pack', 3), (Step.DONE, (3, 1))))
+        step.process.join(30)
+        self.assertEqual(step.process.exitcode, 0)
+        # the work ran in another process
+        _, outbox = self._step(os.getpid)
+        self.assertNotEqual(outbox.get(timeout=30)[1][1], os.getpid())
+
+    def test_step_sends_how_the_work_failed(self):
+        _, outbox = self._step(_crash_override, 'full')
+        self.assertEqual(
+            outbox.get(timeout=30),
+            ('step', (Step.FAILED,
+                      'OSError: [Errno 28] No space left on device')))
+        _, outbox = self._step(_crash_override, 'fatal')
+        self.assertEqual(outbox.get(timeout=30),
+                         ('step', (Step.FATAL, 'the gibson is down')))
+
+    def test_step_sends_what_the_work_logs_and_does_not_log_it(self):
+        soslog = logging.getLogger('sos')
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        with open(join(workdir, 'console'), 'w+', encoding='utf-8') as out:
+            console = logging.StreamHandler(out)
+            soslog.addHandler(console)
+            self.addCleanup(soslog.removeHandler, console)
+            step, outbox = self._step(_warn_then_return, 'hack')
+            self.assertEqual(
+                [outbox.get(timeout=30), outbox.get(timeout=30)],
+                [('step', (Step.SAID, (logging.WARNING, 'hack the planet'))),
+                 ('step', (Step.DONE, 'hack'))])
+            step.process.join(30)
+            out.seek(0)
+            self.assertEqual(out.read(), '')
+
+    def test_step_that_is_killed_sends_nothing(self):
+        step, outbox = self._step(_crash_override, 'killed')
+        step.process.join(30)
+        self.assertEqual(step.process.exitcode, -signal.SIGKILL)
+        self.assertTrue(outbox.empty())
+
+    def test_archive_takes_up_a_tarball_a_step_extracted(self):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        root = join(workdir, 'sosreport-joey')
+        os.makedirs(join(root, 'etc'))
+        with open(join(root, 'etc/motd'), 'w', encoding='utf-8') as f:
+            f.write('hack the planet\n')
+        tarball = f"{root}.tar.xz"
+        with tarfile.open(tarball, 'w:xz') as tar:
+            tar.add(root, arcname='sosreport-joey')
+        shutil.rmtree(root)
+        tmpdir = join(workdir, 'tmp')
+        os.makedirs(tmpdir)
+        archive = SoSReportArchive(tarball, tmpdir, False, 'obfuscate')
+        _, outbox = self._step(extract_archive, archive.archive_path,
+                               archive.tmpdir)
+        outcome, extracted = outbox.get(timeout=30)[1]
+        self.assertEqual(outcome, Step.DONE)
+        self.assertFalse(archive.is_extracted)
+        path, ledger = extracted
+        archive.set_extracted(path, ledger)
+        self.assertIs(archive.ledger, ledger)
+        self.assertTrue(archive.is_extracted)
+        self.assertEqual(archive.extracted_path, path)
+        self.assertEqual(os.path.basename(path), 'sosreport-joey')
+        self.assertTrue(path.startswith(tmpdir))
+        self.assertEqual(
+            [os.path.relpath(name, path) for name in archive.get_files()],
+            ['etc/motd'])
+        # a directory target is used where it is
+        report = SoSReportDirectory(path, tmpdir, False, 'obfuscate')
+        report.set_extracted(None)
+        self.assertFalse(report.is_extracted)
+        self.assertEqual(report.extracted_path, path)

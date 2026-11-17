@@ -1036,6 +1036,49 @@ class PrepSourceReadingTests(unittest.TestCase):
                     self.assertEqual(archive.get_file_content('etc/motd'),
                                      '')
 
+    DROP_INS = {
+        'sos_commands/host/hostname_-f': 'gibson.ellingson.example\n',
+        'etc/krb5.conf': '[libdefaults]\n default_realm = ELLINGSON.EXAMPLE\n',
+        'etc/krb5.conf.d/plague': '[domain_realm]\n'
+                                  ' .plague.example = PLAGUE.EXAMPLE\n',
+        'etc/sssd/sssd.conf': '[sssd]\ndomains = ellingson\n',
+        'etc/sssd/conf.d/ldap.conf': '[domain/ellingson]\n'
+                                     'ldap_uri = ldap://ldap7.razor.example\n'
+                                     'simple_allow_users = acidburn\n',
+    }
+
+    def test_drop_ins_are_read_from_a_node_left_packed(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            root = join(workdir, 'sosreport-gibson')
+            for name, content in self.DROP_INS.items():
+                os.makedirs(os.path.dirname(join(root, name)), exist_ok=True)
+                with open(join(root, name), 'w', encoding='utf-8') as f:
+                    f.write(content)
+            tarball = join(workdir, 'sosreport-gibson.tar')
+            with tarfile.open(tarball, 'w') as tar:
+                tar.add(root, arcname='sosreport-gibson')
+            extracted = SoSReportArchive(tarball, workdir, False, 'keep')
+            extracted.extracted_path = root
+            extracted.is_extracted = True
+            # a node of a collect archive is prepped from its tarball
+            packed = SoSReportArchive(tarball, workdir, False, 'keep')
+            for archive in (extracted, packed):
+                with self.subTest(extracted=archive.is_extracted):
+                    self.assertEqual(archive.glob_files('etc/krb5.conf.d/*'),
+                                     ['etc/krb5.conf.d/plague'])
+                    # a wildcard does not reach into a directory
+                    self.assertEqual(archive.glob_files('etc/*'),
+                                     ['etc/krb5.conf'])
+                    hosts = HostnamePrepper(
+                        SoSOptions(domains=[])).get_items_for_map(
+                            'hostname', archive)
+                    for name in ('plague.example', 'ldap7.razor.example'):
+                        self.assertIn(name, hosts)
+                    users = UsernamePrepper(
+                        SoSOptions(usernames=[])).get_items_for_map(
+                            'username', archive)
+                    self.assertIn('acidburn', users)
+
     def test_tarball_cut_short_gives_no_content(self):
         with tempfile.TemporaryDirectory() as workdir:
             root = self._report(workdir)

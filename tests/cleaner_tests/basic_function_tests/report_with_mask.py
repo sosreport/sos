@@ -7,7 +7,10 @@
 # See the LICENSE file in the source distribution for further information.
 
 from os import stat
+from stat import S_IMODE
+import json
 import re
+import tarfile
 
 from sos_tests import StageOneReportTest, StageTwoReportTest
 
@@ -117,6 +120,27 @@ class ReportWithUserCustomisations(StageOneReportTest):
 
     def test_keyword_obfuscated_in_file(self):
         self.assertFileNotHasContent('sos_commands/kernel/uname_-a', 'Linux')
+
+    def test_renamed_file_keeps_its_mode_owner_and_mtime(self):
+        try:
+            host = stat('/etc/fstab')
+        except FileNotFoundError:
+            # as in a container image without one
+            self.cancel('this host has no /etc/fstab to collect')
+        map_file = re.findall(
+            '/.*sosreport-.*-private_map', self.cmd_output.stdout)[-1]
+        with open(map_file, encoding='utf-8') as f:
+            words = json.load(f)['maps']['keyword_map']['entries']
+        # as the tarball holds it: the harness extracts under tar_filter,
+        # which drops group and other write
+        top = self.archive_path.split('/')[-1]
+        with tarfile.open(self.archive) as tar:
+            renamed = tar.getmember(f"{top}/etc/{words['fstab']}")
+        self.assertEqual(
+            (renamed.isfile(), renamed.mode, renamed.uid, renamed.gid,
+             int(renamed.mtime)),
+            (True, S_IMODE(host.st_mode), host.st_uid, host.st_gid,
+             int(host.st_mtime)))
 
     def test_skip_cleaning_single_file(self):
         self.assertFileHasContent('proc/cmdline', 'BOOT_IMAGE')

@@ -8,6 +8,7 @@
 """Shared fixtures and helpers of the cleaner test modules: what more than
 one of them uses.
 """
+import logging
 import os
 import shutil
 import tempfile
@@ -16,6 +17,7 @@ from unittest import mock
 
 from sos.cleaner import SoSCleaner
 from sos.cleaner.mapfile import merge_section
+from sos.cleaner.archives import extract_archive
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.options import SoSOptions
 
@@ -31,6 +33,7 @@ class _FakeCleaner:
     """Just enough of SoSCleaner to run its renaming passes"""
 
     obfuscate_string = SoSCleaner.obfuscate_string
+    _obfuscate_name = SoSCleaner._obfuscate_name
     obfuscate_directory_names = SoSCleaner.obfuscate_directory_names
     obfuscate_symlinks = SoSCleaner.obfuscate_symlinks
 
@@ -150,6 +153,19 @@ class _ArchiveFixture():
                                return_value=_ArchiveFixture.CERT_TEXT):
             return cleaner.scan_report(archive)
 
+    @staticmethod
+    def _clean_with(cleaner, root, keep_binary=False):
+        archive = DataDirArchive(root, cleaner.tmpdir, keep_binary,
+                                 'obfuscate')
+        archive.set_parsers(cleaner.parsers)
+        cleaner.completed_reports = []
+        with mock.patch.object(DataDirArchive, 'certificate_text',
+                               return_value=_ArchiveFixture.CERT_TEXT), \
+                mock.patch.object(DataDirArchive, 'certificate_to_text',
+                                  _certificate_to_text):
+            cleaner.obfuscate_report(archive)
+        return archive
+
 
 def _certificate_to_text(_archive, fname):
     """What converting a certificate writes, without openssl."""
@@ -157,3 +173,10 @@ def _certificate_to_text(_archive, fname):
         text.write(_ArchiveFixture.CERT_TEXT)
     os.remove(fname)
     return f"{fname}.text"
+
+
+def _warn_then_return(text, *args):
+    """Work for a step that logs a warning and then returns ``text``, or
+    what ``extract_archive()`` returns for ``args`` if it has any"""
+    logging.getLogger('sos').warning(f"{text} the planet")
+    return extract_archive(*args) if args else text

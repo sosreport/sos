@@ -7,17 +7,26 @@
 # See the LICENSE file in the source distribution for further information.
 
 import io
+import json
 import os
 import shutil
+import stat
 import tarfile
 import tempfile
 import unittest
 from os.path import join
 from unittest import mock
 
+from sos.cleaner import SoSCleaner
+from sos.cleaner.archives.members import Meta, MemberLedger, member_parts
+from sos.cleaner.archives import (SoSObfuscationArchive, _top_directory,
+                                  extract_archive)
 from sos.cleaner.archives import NAME_MAX
 from sos.cleaner.archives.sos import SoSReportArchive
-from tests.unittests.cleaner_tests.cleaner_utils import _FakeCleaner
+from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
+                                                         _FakeCleaner,
+                                                         _certificate_to_text,
+                                                         _in_place_cleaner)
 
 
 class PackedDirTarballTests(unittest.TestCase):
@@ -33,6 +42,30 @@ class PackedDirTarballTests(unittest.TestCase):
             tmpdir='/tmp',
             treat_certificates='obfuscate'
         )
+
+    def test_a_tarball_outside_the_archive_is_left_alone(self):
+        # a manifest is read from the archive, which may come from anywhere
+        with tempfile.TemporaryDirectory() as workdir:
+            outside = os.path.join(workdir, 'outside')
+            root = os.path.join(workdir, 'root')
+            os.makedirs(os.path.join(outside, 'backup'))
+            os.makedirs(root)
+            with open(os.path.join(outside, 'backup', 'data'), 'w',
+                      encoding='utf-8') as f:
+                f.write('kept\n')
+            victim = os.path.join(outside, 'backup.tar')
+            with tarfile.open(victim, 'w') as tar:
+                tar.add(os.path.join(outside, 'backup'), arcname='backup')
+            shutil.rmtree(os.path.join(outside, 'backup'))
+            os.symlink('../outside', os.path.join(root, 'link'))
+            self.archive.extracted_path = root
+            self.archive.ledger = MemberLedger()
+            for rel_tar in ('link/backup.tar', '../outside/backup.tar'):
+                self.archive.packed_dirs = [rel_tar]
+                self.archive.unpack_dirs()
+                self.assertTrue(os.path.isfile(victim), rel_tar)
+            self.assertEqual(self.archive.unpacked_dirs, [])
+            self.assertEqual(os.listdir(outside), ['backup.tar'])
 
     def test_manifest_listed_tarball_is_kept(self):
         self.archive.packed_dirs = ['proc/fs.tar']
@@ -273,8 +306,6 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
         return tar_path
 
     def test_a_data_filter_that_reads_links_from_the_top_is_not_used(self):
-        from sos.cleaner.archives import extract_archive
-
         real = getattr(tarfile, 'data_filter', None)
         if real is None:
             raise unittest.SkipTest('no extraction filters here')
@@ -312,7 +343,6 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
             self.assertEqual(release.read(), 'ID=gibson\n')
 
     def test_absolute_symlink_does_not_write_outside_dest(self):
-        from sos.cleaner.archives import extract_archive
 
         victim_dir = tempfile.mkdtemp()
         victim = os.path.join(victim_dir, 'pwned')
@@ -334,7 +364,6 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
         os.remove(tar_path)
 
     def test_without_tarfile_filters_nothing_is_written_through_a_link(self):
-        from sos.cleaner.archives import extract_archive
 
         workdir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, workdir)
@@ -375,8 +404,6 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
 
     def test_absolute_symlink_when_extractall_ignores_filter(self):
         """Debian 12 / Python 3.11.2 ignores TarFile.extraction_filter."""
-        from sos.cleaner.archives import extract_archive
-
         orig_extractall = tarfile.TarFile.extractall
 
         def extractall_ignore_filter(self, *args, **kwargs):
@@ -401,7 +428,6 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
         os.remove(tar_path)
 
     def test_in_tree_relative_symlink_is_kept(self):
-        from sos.cleaner.archives import extract_archive
 
         tar_path = self._write_tar([
             ('sosreport-host/etc/motd', 'file', b'hello\n'),
@@ -419,7 +445,6 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
         os.remove(tar_path)
 
     def test_non_root_skips_device_and_keeps_later_files(self):
-        from sos.cleaner.archives import extract_archive
 
         tar_path = self._write_tar([
             ('sosreport-host/etc/hostname', 'file', b'testhost\n'),
@@ -445,7 +470,6 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
         os.remove(tar_path)
 
     def test_non_root_extracts_files_under_read_only_directory(self):
-        from sos.cleaner.archives import extract_archive
 
         tar_path = self._write_tar([
             ('sosreport-host/etc', 'dir', 0o555),
@@ -459,3 +483,560 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
         hostname = join(dest, 'cleaner', 'sosreport-host', 'etc', 'hostname')
         with open(hostname, 'rb') as f:
             self.assertEqual(f.read(), b'testhost\n')
+
+
+def _craft_tarball(path, top, members, when, compression='xz'):
+    """Write a tarball at ``path`` of ``members``, each ``(name, type,
+    mode, uid, uname, data)`` under the directory ``top``, the ids and
+    names standing for owner and group alike, all with the mtime
+    ``when``. ``data`` is a file's content or a link's target.
+    """
+    mode = f"w:{compression}" if compression else 'w'
+    with tarfile.open(path, mode, format=tarfile.PAX_FORMAT) as tar:
+        for name, kind, mode, uid, uname, data in members:
+            info = tarfile.TarInfo(f"{top}/{name}" if name else top)
+            info.type = kind
+            info.mode = mode
+            info.uid = info.gid = uid
+            info.uname = info.gname = uname
+            info.mtime = when
+            body = None
+            if kind == tarfile.SYMTYPE:
+                info.linkname = data
+            elif kind == tarfile.REGTYPE:
+                body = data if isinstance(data, bytes) else data.encode()
+                info.size = len(body)
+            if name == 'etc/hosts':
+                info.pax_headers = {
+                    'RHT.security.selinux': MemberLedgerTests.CONTEXT,
+                    'atime': f"{when}.25",
+                }
+            tar.addfile(info, io.BytesIO(body) if body is not None else None)
+
+
+def _craft_tree(root, members, when):
+    """Make the directory tree at ``root`` of ``members``, as
+    ``_craft_tarball()`` takes them, with their modes and the mtime
+    ``when``, and, as root, their owners; otherwise their owner is whoever
+    runs the tests.
+    """
+    for name, kind, _, _, _, data in members:
+        path = join(root, name)
+        if kind == tarfile.DIRTYPE:
+            os.makedirs(path, exist_ok=True)
+        elif kind == tarfile.SYMTYPE:
+            os.symlink(data, path)
+        else:
+            with open(path, 'wb') as f:
+                f.write(data if isinstance(data, bytes) else data.encode())
+    # what is in a directory before the directory
+    for name, kind, mode, uid, _, _ in reversed(members):
+        path = join(root, name)
+        if os.geteuid() == 0:
+            os.lchown(path, uid, uid)
+        if kind != tarfile.SYMTYPE:
+            os.chmod(path, mode)
+        os.utime(path, (when, when), follow_symlinks=False)
+
+
+def _headers(tarball):
+    """``{path under the top directory: TarInfo}`` of ``tarball``, '' for
+    the top directory."""
+    with tarfile.open(tarball) as tar:
+        return {(member.name.split('/', 1) + [''])[1]: member
+                for member in tar.getmembers()}
+
+
+def _writable(root):
+    """Let the test's cleanup remove ``root``, whose modes were restored."""
+    for dirpath, _, _ in os.walk(root):
+        os.chmod(dirpath, 0o700)
+
+
+class MemberLedgerTests(unittest.TestCase):
+    """The ledger traces a path written back to the member it was made
+    from, and writes owner names as the maps do."""
+
+    WHEN = 1_000_000_000
+    CONTEXT = 'system_u:object_r:net_conf_t:s0'
+
+    def _workdir(self):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        return workdir
+
+    def test_a_renamed_path_is_traced_back_to_its_member(self):
+        ledger = MemberLedger()
+        # deepest first, as the cleaner renames
+        ledger.note_rename('crash-override/logs', 'host0.log',
+                           'crash-override.log')
+        ledger.note_rename('crash-override', 'logs', 'logs')
+        ledger.note_rename('', 'host0', 'crash-override')
+        self.assertEqual(ledger.original('host0/logs/host0.log'),
+                         'crash-override/logs/crash-override.log')
+        self.assertEqual(ledger.original('host0'), 'crash-override')
+        self.assertEqual(ledger.original('etc/hosts'), 'etc/hosts')
+        self.assertEqual(ledger.original(''), '')
+        # a symlink, by the path its directory has now
+        ledger.note_rename('host0/logs', 'host0.link', 'crash-override.link',
+                           current=True)
+        self.assertEqual(ledger.original('host0/logs/host0.link'),
+                         'crash-override/logs/crash-override.link')
+        # one name in two directories is two members
+        self.assertEqual(ledger.original('logs/host0.log'), 'logs/host0.log')
+
+    def test_owner_names_are_written_as_the_maps_write_them(self):
+        ledger = MemberLedger()
+        ledger.obfuscate = lambda name: {'dade': 'obfuscateduser0'}.get(
+            name, name)
+        ledger.kept_names = {'nobody', 'stack'}
+        cases = (('dade', 1001, 'obfuscateduser0'),
+                 # an account of the system
+                 ('root', 0, 'root'),
+                 ('systemd-resolve', 193, 'systemd-resolve'),
+                 # kept by name whatever its id
+                 ('nobody', 65534, 'nobody'),
+                 ('stack', 1000, 'stack'),
+                 # a person no map knows: by the id alone
+                 ('razor', 1002, ''),
+                 ('', 1003, ''))
+        for name, ident, written in cases:
+            self.assertEqual(ledger.written_name(name, ident), written, name)
+        info = tarfile.TarInfo('x')
+        info.uid, info.uname, info.gid, info.gname = 1001, 'dade', 0, 'root'
+        ledger.name_only(info)
+        self.assertEqual((info.uid, info.uname, info.gid, info.gname),
+                         (1001, 'obfuscateduser0', 0, 'root'))
+
+    def test_names_are_read_as_the_extraction_filter_reads_them(self):
+        names = ('/gibson', '/gibson/etc', 'gibson//etc/hosts',
+                 './gibson/./etc/motd', './gibson/var/', '/other/x',
+                 '../gibson/x')
+        self.assertEqual([member_parts(name) for name in names],
+                         [('gibson',), ('gibson', 'etc'),
+                          ('gibson', 'etc', 'hosts'),
+                          ('gibson', 'etc', 'motd'), ('gibson', 'var'),
+                          ('other', 'x'), ('..', 'gibson', 'x')])
+        members = []
+        for name in names:
+            info = tarfile.TarInfo(name)
+            info.mode, info.uid, info.mtime = 0o640, 1001, self.WHEN
+            members.append(info)
+        self.assertEqual(_top_directory(members[:5], 'fallback'), 'gibson')
+        self.assertEqual(_top_directory(members, 'fallback'), 'fallback')
+        outside = [tarfile.TarInfo(name) for name in ('../x', '/../y')]
+        self.assertEqual(_top_directory(outside, 'fallback'), 'fallback')
+        ledger = MemberLedger.from_tar(members, 'gibson')
+        self.assertEqual(sorted(ledger.members),
+                         ['', 'etc', 'etc/hosts', 'etc/motd', 'var'])
+        self.assertEqual({(meta.mode, meta.uid, meta.mtime)
+                          for meta in ledger.members.values()},
+                         {(0o640, 1001, self.WHEN)})
+
+    def test_a_member_is_dressed_only_as_one_of_its_kind(self):
+        ledger = MemberLedger.from_tar([], 'gibson')
+        ledger.members['etc'] = ledger.members['etc/hosts'] = \
+            Meta(0o555, 0, 0, 'root', 'root', self.WHEN, {}, True)
+        directory = tarfile.TarInfo('gibson/etc')
+        directory.type = tarfile.DIRTYPE
+        ledger.dress(directory, 'etc')
+        self.assertEqual((directory.mode, directory.mtime),
+                         (0o555, self.WHEN))
+        # not a directory: left as it is, but for its names
+        plain = tarfile.TarInfo('gibson/etc/hosts')
+        plain.mode, plain.uid, plain.uname = 0o600, 1002, 'razor'
+        ledger.dress(plain, 'etc/hosts')
+        self.assertEqual((plain.mode, plain.uid, plain.uname),
+                         (0o600, 1002, ''))
+        # nor is what the archive did not have
+        new = tarfile.TarInfo('gibson/checksums')
+        new.mode = 0o644
+        self.assertEqual(ledger.dress(new, 'checksums').mode, 0o644)
+
+    def test_a_tree_is_given_back_what_its_paths_came_with(self):
+        # and what it did not come with is left as it is, as a whole run
+        # in MemberMetadataTests does not show
+        workdir = self._workdir()
+        root = join(workdir, 'sosreport-gibson')
+        hosts, link, new, outside = (
+            join(root, 'hosts'), join(root, 'outside'), join(root, 'new'),
+            join(workdir, 'outside'))
+        os.makedirs(root)
+        for path in (hosts, outside):
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write('hack the planet\n')
+        os.symlink(outside, link)
+        os.chmod(hosts, 0o604)
+        os.chmod(outside, 0o640)
+        for path in (hosts, link, root):
+            os.utime(path, (self.WHEN, self.WHEN), follow_symlinks=False)
+        ledger = MemberLedger.from_tree(root)
+        os.chmod(hosts, 0o600)
+        for path in (hosts, new):
+            with open(path, 'a', encoding='utf-8') as f:
+                f.write('again\n')
+        self.assertEqual(ledger.restore(root), 0)
+        self.assertEqual(stat.S_IMODE(os.stat(hosts).st_mode), 0o604)
+        for path in (hosts, link, root):
+            self.assertEqual(os.lstat(path).st_mtime, self.WHEN, path)
+        self.assertNotEqual(os.stat(new).st_mtime, self.WHEN)
+        # a link is not followed out of the tree
+        self.assertEqual(stat.S_IMODE(os.stat(outside).st_mode), 0o640)
+        self.assertNotEqual(os.stat(outside).st_mtime, self.WHEN)
+
+
+class MemberMetadataTests(unittest.TestCase):
+    """What an archive's members come with, their modes, owners, times and
+    SELinux contexts, is what the archive cleaned from them is written
+    with, under whatever names cleaning gave them, with owner names as the
+    maps write them."""
+
+    WHEN = MemberLedgerTests.WHEN
+    CERT = _ArchiveFixture.CERT
+    D, F, L = tarfile.DIRTYPE, tarfile.REGTYPE, tarfile.SYMTYPE
+    MEMBERS = (
+        ('', D, 0o750, 0, 'root', None),
+        ('etc', D, 0o555, 0, 'root', None),
+        ('etc/hosts', F, 0o644, 0, 'root',
+         '10.0.0.1 crash-override.example.com crash-override\n'),
+        ('etc/gshadow', F, 0o000, 0, 'root', 'root:::\n'),
+        ('etc/crash-override.conf', L, 0o777, 0, 'root', 'hosts'),
+        ('etc/pki', D, 0o755, 0, 'root', None),
+        ('etc/pki/site.pem', F, 0o444, 1001, 'dade', CERT),
+        ('usr', D, 0o755, 0, 'root', None),
+        ('usr/bin', D, 0o755, 0, 'root', None),
+        ('usr/bin/su', F, 0o4755, 0, 'root', 'su\n'),
+        ('tmp', D, 0o1777, 0, 'root', None),
+        ('home', D, 0o755, 0, 'root', None),
+        ('home/dade', D, 0o700, 1001, 'dade', None),
+        ('home/dade/notes', F, 0o600, 1001, 'dade', 'dade was here\n'),
+        ('home/razor', D, 0o700, 1002, 'razor', None),
+        ('var', D, 0o755, 0, 'root', None),
+        ('var/lib', D, 0o755, 0, 'root', None),
+        ('var/lib/resolved', F, 0o640, 193, 'systemd-resolve', 'up\n'),
+        ('var/log', D, 0o755, 0, 'root', None),
+        ('var/log/crash-override.example.com.log', F, 0o600, 0, 'root',
+         'up\n'),
+        ('sos_logs', D, 0o700, 0, 'root', None),
+        ('sos_commands', D, 0o755, 0, 'root', None),
+        ('sos_commands/host', D, 0o755, 0, 'root', None),
+        ('sos_commands/host/crash-override.example.com', D, 0o750, 0,
+         'root', None),
+        ('sos_commands/host/crash-override.example.com/hostname', F, 0o640,
+         0, 'root', 'crash-override\n'),
+    )
+    # what the paths named after the host or the user are written as
+    RENAMED = {
+        'etc/crash-override.conf': 'etc/host0.conf',
+        'etc/pki/site.pem': 'etc/pki/site.pem.text',
+        'home/dade': 'home/obfuscateduser0',
+        'home/dade/notes': 'home/obfuscateduser0/notes',
+        'var/log/crash-override.example.com.log':
+            'var/log/host0.obfuscateddomain0.com.log',
+        'sos_commands/host/crash-override.example.com':
+            'sos_commands/host/host0.obfuscateddomain0.com',
+        'sos_commands/host/crash-override.example.com/hostname':
+            'sos_commands/host/host0.obfuscateddomain0.com/hostname',
+    }
+
+    def _workdir(self):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        return workdir
+
+    def _cleaner(self, workdir, target, **opts):
+        cleaner, _ = _in_place_cleaner(
+            self, join(workdir, 'run'), start=False, quiet=True, jobs=1,
+            domains=['example.com'], usernames=['dade'], **opts)
+        cleaner.set_target_path(target)
+        return cleaner
+
+    def _clean(self, cleaner, as_sos_clean=False):
+        """Run ``cleaner``, as report and collect do, or ``as_sos_clean``
+        does, which writes the result beside the cleaner's mapping file. A
+        stand-in for openssl converts certificates, whether this host has
+        it or not.
+        """
+        if as_sos_clean:
+            cleaner.in_place = False
+            cleaner.from_cmdline = False
+            cleaner.opts.encrypt = False
+            cleaner.opts.encrypt_pass = cleaner.opts.encrypt_key = None
+            cleaner.opts.threads = 1
+            cleaner.opts.verbosity = 0
+            cleaner.sysroot = '/'
+        with mock.patch.object(SoSObfuscationArchive, 'certificate_text',
+                               return_value=_ArchiveFixture.CERT_TEXT), \
+                mock.patch.object(SoSObfuscationArchive,
+                                  'certificate_to_text',
+                                  _certificate_to_text), \
+                mock.patch.object(SoSCleaner, 'write_cleaner_log'), \
+                mock.patch.object(SoSCleaner, 'cleanup'), \
+                mock.patch('sos.cleaner.is_executable', return_value=True):
+            return cleaner.execute()
+
+    def _assert_written_as_collected(self, written, members=MEMBERS):
+        """Each of ``members`` is in ``written``, ``{path: TarInfo}``,
+        under the name cleaning gave it, with what it came with."""
+        self.assertEqual(len(written), len(members), sorted(written))
+        names = {'root': 'root', 'dade': 'obfuscateduser0', 'razor': '',
+                 'systemd-resolve': 'systemd-resolve'}
+        for name, kind, mode, uid, uname, _ in members:
+            info = written.get(self.RENAMED.get(name, name))
+            self.assertIsNotNone(info, name)
+            self.assertEqual(
+                (info.mode, info.uid, info.gid, info.uname, info.gname,
+                 info.mtime),
+                (mode, uid, uid, names[uname], names[uname], self.WHEN),
+                name)
+            if kind != self.F or not name.endswith('.pem'):
+                self.assertEqual(info.type, kind, name)
+        hosts = written['etc/hosts'].pax_headers
+        self.assertEqual(hosts['RHT.security.selinux'],
+                         MemberLedgerTests.CONTEXT)
+        self.assertEqual(hosts['atime'], f"{self.WHEN}.25")
+
+    def test_a_tarball_is_written_with_what_its_members_came_with(self):
+        workdir = self._workdir()
+        target = join(workdir, 'sosreport-gibson.tar.xz')
+        _craft_tarball(target, 'sosreport-gibson', self.MEMBERS, self.WHEN)
+        cleaner = self._cleaner(workdir, target)
+        _, written = self._clean(cleaner)
+        cleaner.finalize()
+        headers = _headers(written[0])
+        self._assert_written_as_collected(headers)
+        self.assertFalse([n for n in headers if 'crash-override' in n])
+
+    def test_a_directory_is_left_with_what_its_paths_came_with(self):
+        workdir = self._workdir()
+        target = join(workdir, 'sosreport-gibson')
+        self.addCleanup(_writable, target)
+        _craft_tree(target, self.MEMBERS, self.WHEN)
+        cleaner = self._cleaner(workdir, target)
+        self._clean(cleaner)
+        cleaner.finalize()
+        for name, kind, mode, uid, _, _ in self.MEMBERS:
+            now = os.lstat(join(target, self.RENAMED.get(name, name)))
+            self.assertEqual(now.st_mtime, self.WHEN, name)
+            if kind != self.L:
+                self.assertEqual(stat.S_IMODE(now.st_mode), mode, name)
+            # the certificate's text is a file the cleaner made
+            if os.geteuid() == 0:
+                self.assertEqual((now.st_uid, now.st_gid), (uid, uid), name)
+
+    def test_a_link_out_of_a_directory_target_is_not_followed(self):
+        workdir = self._workdir()
+        target = join(workdir, 'sosreport-gibson')
+        outside = join(workdir, 'outside')
+        os.makedirs(join(target, 'sos_logs'))
+        os.makedirs(outside)
+        os.chmod(outside, 0o500)
+        os.symlink(outside, join(target, 'elsewhere'))
+        cleaner = self._cleaner(workdir, target)
+        self._clean(cleaner)
+        cleaner.finalize()
+        self.assertEqual(stat.S_IMODE(os.stat(outside).st_mode), 0o500)
+
+    def test_a_directory_moved_by_sos_clean_is_given_back_its_modes(self):
+        workdir = self._workdir()
+        target = join(workdir, 'sosreport-gibson')
+        os.makedirs(join(target, 'sos_logs'))
+        os.makedirs(join(target, 'etc'))
+        with open(join(target, 'etc', 'hosts'), 'w', encoding='utf-8') as f:
+            f.write('10.0.0.1 crash-override.example.com\n')
+        with open(join(target, 'etc', 'gshadow'), 'w',
+                  encoding='utf-8') as f:
+            f.write('root:::\n')
+        os.chmod(join(target, 'etc', 'gshadow'), 0)
+        os.chmod(join(target, 'etc'), 0o555)
+        for path in ('etc/hosts', 'etc/gshadow', 'etc', 'sos_logs', ''):
+            os.utime(join(target, path), (self.WHEN, self.WHEN))
+        moved = join(workdir, 'run', 'sosreport-gibson')
+        self.addCleanup(_writable, target)
+        self.addCleanup(_writable, moved)
+        cleaner = self._cleaner(workdir, target)
+        self._clean(cleaner, as_sos_clean=True)
+        self.assertFalse(os.path.exists(target))
+        self.assertEqual(stat.S_IMODE(os.stat(join(moved, 'etc')).st_mode),
+                         0o555)
+        self.assertEqual(
+            stat.S_IMODE(os.stat(join(moved, 'etc', 'gshadow')).st_mode), 0)
+        for path in ('etc/hosts', 'etc/gshadow', 'etc', ''):
+            self.assertEqual(os.stat(join(moved, path)).st_mtime, self.WHEN,
+                             path)
+
+    # a directory sos report --pack-dir packed into proc/fs.tar
+    PACKED = (
+        ('', D, 0o555, 0, 'root', None),
+        ('nfsd', D, 0o555, 0, 'root', None),
+        ('nfsd/exports', F, 0o444, 0, 'root',
+         '/srv crash-override.example.com(ro)\n'),
+        ('crash-override.example.com', D, 0o500, 0, 'root', None),
+        ('crash-override.example.com/stats', F, 0o400, 1001, 'dade',
+         'dade on crash-override\n'),
+        ('peer', L, 0o777, 0, 'root', 'crash-override.example.com/stats'),
+    )
+
+    def _packed_report(self, workdir, top='fs', packed=None):
+        """MEMBERS, with PACKED packed under ``top`` into proc/fs.tar, or
+        ``packed`` there, and the manifest that lists it."""
+        if packed is None:
+            inner = join(workdir, 'inner.tar')
+            _craft_tarball(inner, top, self.PACKED, self.WHEN,
+                           compression=None)
+            with open(inner, 'rb') as f:
+                packed = f.read()
+            os.remove(inner)
+        manifest = json.dumps({'components': {'report': {
+            'packed_dirs': ['/proc/fs']}}})
+        return self.MEMBERS + (
+            ('proc', self.D, 0o555, 0, 'root', None),
+            ('proc/fs.tar', self.F, 0o640, 0, 'root', packed),
+            ('sos_reports', self.D, 0o700, 0, 'root', None),
+            ('sos_reports/manifest.json', self.F, 0o600, 0, 'root',
+             manifest),
+        )
+
+    def _clean_packed(self, workdir, kind, **report):
+        """Clean the report of ``_packed_report()`` as the ``kind`` of
+        target, 'tarball' or 'directory', and return the cleaner and
+        ``{path: TarInfo}`` of what was written, with the bytes of
+        proc/fs.tar if it was."""
+        members = self._packed_report(workdir, **report)
+        if kind == 'tarball':
+            target = join(workdir, 'sosreport-gibson.tar.xz')
+            _craft_tarball(target, 'sosreport-gibson', members, self.WHEN)
+        else:
+            target = join(workdir, 'sosreport-gibson')
+            _craft_tree(target, members, self.WHEN)
+            self.addCleanup(_writable, target)
+            self.addCleanup(_writable, join(workdir, 'run'))
+        cleaner = self._cleaner(workdir, target, compression_type='xz')
+        self._clean(cleaner, as_sos_clean=True)
+        run = join(workdir, 'run')
+        packed = None
+        if kind == 'tarball':
+            written = [n for n in os.listdir(run) if n.endswith('.tar.xz')]
+            self.assertEqual(len(written), 1, written)
+            headers = _headers(join(run, written[0]))
+            if 'proc/fs.tar' in headers:
+                with tarfile.open(join(run, written[0])) as tar:
+                    packed = tar.extractfile(
+                        headers['proc/fs.tar']).read()
+        else:
+            moved = join(run, 'sosreport-gibson')
+            headers = {}
+            for dirpath, dirs, files in os.walk(moved):
+                for name in dirs + files:
+                    path = join(dirpath, name)
+                    info = os.lstat(path)
+                    headers[os.path.relpath(path, moved)] = mock.Mock(
+                        mode=stat.S_IMODE(info.st_mode),
+                        mtime=info.st_mtime)
+            if os.path.isfile(join(moved, 'proc', 'fs.tar')):
+                with open(join(moved, 'proc', 'fs.tar'), 'rb') as f:
+                    packed = f.read()
+        return cleaner, headers, packed
+
+    def test_a_packed_directory_is_cleaned_and_packed_again(self):
+        renamed = 'host0.obfuscateddomain0.com'
+        for kind in ('tarball', 'directory'):
+            workdir = self._workdir()
+            with self.subTest(kind=kind):
+                cleaner, headers, packed = self._clean_packed(workdir, kind)
+                self.assertEqual(cleaner.failed_files, [])
+                self.assertFalse([name for name in headers
+                                  if name.startswith('proc/fs/')])
+                self.assertEqual((headers['proc/fs.tar'].mode,
+                                  headers['proc/fs.tar'].mtime),
+                                 (0o640, self.WHEN))
+                inner = join(workdir, 'fs-out.tar')
+                with open(inner, 'wb') as f:
+                    f.write(packed)
+                written = _headers(inner)
+                self.assertEqual(sorted(written), [
+                    '', renamed, f"{renamed}/stats", 'nfsd', 'nfsd/exports',
+                    'peer'])
+                self.assertTrue(all(info.name.startswith('fs')
+                                    for info in written.values()))
+                for name, _, mode, uid, uname, _ in self.PACKED:
+                    info = written[name.replace('crash-override.example.com',
+                                                renamed)]
+                    self.assertEqual(
+                        (info.mode, info.uid, info.uname, info.mtime),
+                        (mode, uid, 'obfuscateduser0' if uname == 'dade'
+                         else uname, self.WHEN), name)
+                self.assertEqual(written['peer'].linkname,
+                                 f"{renamed}/stats")
+                with tarfile.open(inner) as tar:
+                    text = ''.join(
+                        tar.extractfile(info).read().decode()
+                        for info in tar.getmembers() if info.isfile())
+                for raw in ('crash-override', 'example.com', 'dade'):
+                    self.assertNotIn(raw, text)
+                self.assertIn('host0', text)
+
+    def test_a_packed_directory_that_cannot_be_unpacked_is_removed(self):
+        through = tempfile.mktemp(dir=self._workdir())
+        _craft_tarball(through, 'fs', (
+            ('', self.D, 0o755, 0, 'root', None),
+            ('up', self.L, 0o777, 0, 'root', '../..'),
+            ('up/etc/hosts', self.F, 0o644, 0, 'root', 'overwritten\n'),
+        ), self.WHEN, compression=None)
+        with open(through, 'rb') as f:
+            through = f.read()
+        # not a tarball, one whose members are not all in fs/, and one
+        # that writes through a link of its own
+        for report in ({'packed': b'garbage'}, {'top': 'nfsd'},
+                       {'packed': through}):
+            workdir = self._workdir()
+            with self.subTest(**report):
+                cleaner, headers, packed = self._clean_packed(
+                    workdir, 'tarball', **report)
+                self.assertIsNone(packed)
+                self.assertEqual(cleaner.failed_files, ['proc/fs.tar'])
+                self.assertEqual(
+                    sorted(name for name in headers
+                           if name.startswith('proc')), ['proc'])
+                # the archive's own, cleaned, and not what came through
+                self.assertNotEqual(headers['etc/hosts'].size,
+                                    len('overwritten\n'))
+
+    def test_a_collect_tarball_is_written_with_what_its_members_came_with(
+            self):
+        workdir = self._workdir()
+        node = join(workdir, 'node.tar.xz')
+        _craft_tarball(node, 'sosreport-gibson', self.MEMBERS, self.WHEN)
+        with open(node, 'rb') as f:
+            packed = f.read()
+        outer = (
+            ('', self.D, 0o700, 0, 'root', None),
+            ('sos_logs', self.D, 0o750, 0, 'root', None),
+            ('sos_logs/sos.log', self.F, 0o600, 0, 'root',
+             'collected crash-override.example.com\n'),
+            ('sosreport-gibson.tar.xz', self.F, 0o640, 0, 'root', packed),
+        )
+        target = join(workdir, 'sos-collector-zerocool.tar.xz')
+        _craft_tarball(target, 'sos-collector-zerocool', outer, self.WHEN)
+        cleaner = self._cleaner(workdir, target, compression_type='xz')
+        self._clean(cleaner, as_sos_clean=True)
+        written = [n for n in os.listdir(join(workdir, 'run'))
+                   if n.endswith('.tar.xz')]
+        self.assertEqual(len(written), 1, written)
+        headers = _headers(join(workdir, 'run', written[0]))
+        for name in ('', 'sos_logs', 'sos_logs/sos.log'):
+            want = [m for m in outer if m[0] == name][0]
+            self.assertEqual(
+                (headers[name].mode, headers[name].uid,
+                 headers[name].uname, headers[name].mtime),
+                (want[2], 0, 'root', self.WHEN), name)
+        nodes = [n for n in headers if n.startswith('sosreport-')]
+        self.assertEqual(len(nodes), 1, nodes)
+        info = headers[nodes[0]]
+        self.assertEqual((info.mode, info.uid, info.uname, info.mtime),
+                         (0o640, 0, 'root', self.WHEN))
+        with tarfile.open(join(workdir, 'run', written[0])) as tar:
+            with open(join(workdir, 'node-out.tar.xz'), 'wb') as f:
+                f.write(tar.extractfile(info).read())
+        self._assert_written_as_collected(
+            _headers(join(workdir, 'node-out.tar.xz')))

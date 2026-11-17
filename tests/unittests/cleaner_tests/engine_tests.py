@@ -7,8 +7,12 @@
 # See the LICENSE file in the source distribution for further information.
 
 import ast
+import codecs
 import errno
+import grp
+import lzma
 import os
+import pwd
 import shlex
 import shutil
 import sys
@@ -20,14 +24,15 @@ from unittest import mock
 
 import sos.utilities
 from sos.cleaner import SoSCleaner
+from sos.cleaner.archives.members import FIRST_USER_ID
 from sos.cleaner.exceptions import CleanerFatalError
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.mappings.ip_map import SoSIPMap
 from sos.cleaner.mappings.mac_map import SoSMacMap
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
-from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
-                                                         _certificate_to_text)
+from sos.cleaner.engine.scan import SCAN
+from tests.unittests.cleaner_tests.cleaner_utils import _ArchiveFixture
 
 
 class PassOneScanTests(_ArchiveFixture, unittest.TestCase):
@@ -140,19 +145,6 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         cleaner.generate_parser_item_regexes()
         self._clean_with(cleaner, root, keep_binary)
         return cleaner, {p.map_file_key: p.mapping for p in cleaner.parsers}
-
-    @staticmethod
-    def _clean_with(cleaner, root, keep_binary=False):
-        archive = DataDirArchive(root, cleaner.tmpdir, keep_binary,
-                                 'obfuscate')
-        archive.set_parsers(cleaner.parsers)
-        cleaner.completed_reports = []
-        with mock.patch.object(DataDirArchive, 'certificate_text',
-                               return_value=_ArchiveFixture.CERT_TEXT), \
-                mock.patch.object(DataDirArchive, 'certificate_to_text',
-                                  _certificate_to_text):
-            cleaner.obfuscate_report(archive)
-        return archive
 
     @staticmethod
     def _misses(cleaner):
@@ -529,6 +521,40 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
             self._clean(workdir, root, jobs=1)
         self.assertIn('cookie', self._read(join(root, 'var/log/garbage')))
 
+    def test_names_a_parser_fails_on_are_never_kept_quietly(self):
+        files = dict(self.FAILING)
+        files['var/log/cookie.log'] = 'quiet\n'
+        files['opt/cookie/x'] = 'quiet\n'
+        workdir, root = self._fixture(files)
+        os.makedirs(join(root, 'etc/ssh'))
+        os.symlink('../hosts', join(root, 'etc/ssh/cookie'))
+        name = SoSIPParser.parse_string_for_keys
+
+        def cookie(parser, string_data):
+            if 'cookie' in string_data:
+                raise RuntimeError('hack the planet')
+            return name(parser, string_data)
+
+        with mock.patch.object(SoSIPParser, 'parse_string_for_keys',
+                               cookie), \
+                self.assertLogs('sos_ui', level='WARNING') as logs:
+            cleaner, _ = self._clean(workdir, root, jobs=2)
+        # the file is removed; the directory and symlink keep their names
+        # and are counted, which makes the run incomplete
+        self.assertEqual(cleaner.failed_files, ['var/log/cookie.log'])
+        self.assertFalse(os.path.exists(join(root, 'var/log/cookie.log')))
+        self.assertTrue(os.path.isdir(join(root, 'opt/cookie')))
+        self.assertTrue(os.path.islink(join(root, 'etc/ssh/cookie')))
+        self.assertEqual(cleaner.unrenamed, 2)
+        self.assertTrue(cleaner.incomplete)
+        self.assertTrue(any('2 directories or symlinks could not be renamed'
+                            in line for line in logs.output), logs.output)
+        # what report and collect write their output under is fatal
+        with mock.patch.object(SoSIPParser, 'parse_string_for_keys',
+                               cookie), \
+                self.assertRaises(CleanerFatalError):
+            cleaner.obfuscate_string('sosreport-cookie')
+
     def test_late_file_that_cannot_be_cleaned_is_removed_and_reported(self):
         workdir, root = self._fixture(self.FILES)
         cleaner, _ = self._clean(workdir, root)
@@ -546,7 +572,7 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         self.assertEqual(cleaner.failed_files, ['sos_logs/sos.log'])
         self.assertIn('sos_logs/sos.log', logs.output[0])
 
-    def test_repacked_archive_names_no_owner(self):
+    def test_repacked_archive_names_an_unknown_person_by_id_only(self):
         workdir, root = self._fixture(self.FILES)
         archive = DataDirArchive(root, workdir, False, 'keep')
         archive.extract()
@@ -554,9 +580,31 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         with tarfile.open(tarball) as tar:
             members = tar.getmembers()
         self.assertGreater(len(members), len(self.FILES))
-        # not the login name of whoever cleans the archive
-        self.assertEqual({(m.uname, m.gname) for m in members}, {('', '')})
+        # not the login name of whoever cleans the archive, which no map
+        # knows; root's would be kept
+        names = (pwd.getpwuid(os.getuid())[0]
+                 if os.getuid() < FIRST_USER_ID else '',
+                 grp.getgrgid(os.getgid())[0]
+                 if os.getgid() < FIRST_USER_ID else '')
+        self.assertEqual({(m.uname, m.gname) for m in members}, {names})
         self.assertEqual({m.uid for m in members}, {os.getuid()})
+
+    def test_xz_repack_holds_what_one_stream_holds(self):
+        workdir, root = self._fixture(self.FILES)
+        archive = DataDirArchive(root, workdir, False, 'keep')
+        archive.extract()
+        tarball = archive.build_tar_file('xz', threads=3)
+        self.assertTrue(tarball.endswith('-obfuscated.tar.xz'))
+        with open(tarball, 'rb') as packed:
+            blocks = lzma.decompress(packed.read())
+        with tarfile.open(tarball) as tar:
+            members = tar.getnames()
+        self.assertGreater(len(members), len(self.FILES))
+        # as tarfile packs it by itself, which is how it was done before
+        with tarfile.open(tarball, mode='w:xz', preset=3) as tar:
+            archive._add_tree(tar)
+        with open(tarball, 'rb') as packed:
+            self.assertEqual(lzma.decompress(packed.read()), blocks)
 
     def test_rewrite_keeps_bytes_endings_and_other_names(self):
         workdir, root = self._fixture({'etc/hosts': '10.0.0.1 gibson\n'})
@@ -647,6 +695,68 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         self.assertFalse([path for path in trees[0] if 'phreak' in path or
                           'acid-burn' in path])
         self.assertNotIn('acid-burn', trees[0]['etc/remote-host'][1])
+
+
+class ByteOrderMarkTests(_ArchiveFixture, unittest.TestCase):
+    """A file with a UTF-16 or UTF-32 byte order mark is read and cleaned
+    in that encoding and written back in it"""
+
+    TEXT = '\ufeffpeer 10.0.0.5 is crash-override.example.com\r\n'
+    ENCODINGS = ('utf-16-le', 'utf-16-be', 'utf-32-le', 'utf-32-be')
+
+    def _clean(self, files):
+        workdir, root = self._fixture({
+            'etc/hosts': '10.0.0.5 crash-override.example.com\n'})
+        for name, data in files.items():
+            os.makedirs(os.path.dirname(join(root, name)), exist_ok=True)
+            with open(join(root, name), 'wb') as f:
+                f.write(data)
+        cleaner = self._cleaner(workdir, start=True)
+        cleaner.generate_parser_item_regexes()
+        archive = _ArchiveFixture._clean_with(cleaner, root)
+        self.addCleanup(cleaner.finalize)
+        return root, cleaner, archive
+
+    def test_files_are_cleaned_in_their_own_encoding(self):
+        root, cleaner, _ = self._clean({
+            f'var/log/{encoding}.log': self.TEXT.encode(encoding)
+            for encoding in self.ENCODINGS})
+        maps = {p.map_file_key: p.mapping for p in cleaner.parsers}
+        fake = maps['ip_map'].dataset['10.0.0.5']
+        for encoding in self.ENCODINGS:
+            with self.subTest(encoding=encoding):
+                with open(join(root, f'var/log/{encoding}.log'),
+                          'rb') as f:
+                    text = f.read().decode(encoding)
+                self.assertTrue(text.startswith('\ufeffpeer '))
+                self.assertTrue(text.endswith('\r\n'))
+                self.assertIn(fake, text)
+                for real in ('10.0.0.5', 'crash-override'):
+                    self.assertNotIn(real, text)
+        self.assertEqual(cleaner.failed_files, [])
+
+    def test_a_file_not_valid_in_its_encoding_is_removed(self):
+        broken = 'peer 10.0.0.5\n'.encode('utf-16-le')
+        root, cleaner, _ = self._clean({
+            'var/log/broken.log': codecs.BOM_UTF16_LE + broken + b'\x00\xd8'})
+        self.assertFalse(os.path.exists(join(root, 'var/log/broken.log')))
+        self.assertEqual(cleaner.failed_files, ['var/log/broken.log'])
+
+    def test_marked_text_is_text_without_the_magic_module(self):
+        workdir, root = self._fixture({})
+        path = join(root, 'var/log/app.log')
+        os.makedirs(os.path.dirname(path))
+        with open(path, 'wb') as f:
+            f.write(self.TEXT.encode('utf-16-le'))
+        cleaner = self._cleaner(workdir)
+        self.addCleanup(cleaner.finalize)
+        for keep_binary in (False, True):
+            archive = DataDirArchive(root, workdir, keep_binary, 'obfuscate')
+            archive.extracted_path = root
+            archive.set_parsers(cleaner.parsers)
+            with mock.patch('sos.utilities.magic_mod', False), \
+                    self.subTest(keep_binary=keep_binary):
+                self.assertEqual(archive.classify_file(path).action, SCAN)
 
 
 class EnginePackageTests(unittest.TestCase):

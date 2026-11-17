@@ -461,20 +461,6 @@ class CleanerLifetimeTests(unittest.TestCase):
         cleaner.completed_reports = []
         return archive
 
-    def test_failed_worker_fails_the_archive(self):
-        with tempfile.TemporaryDirectory() as workdir:
-            target = self._target(workdir)
-            cleaner, _ = self._cleaner(workdir, jobs=2, quiet=True)
-            archive = self._archive(cleaner, target)
-            # the workers are forked after this is patched
-            with mock.patch.object(DataDirArchive, 'obfuscate_arc_file',
-                                   side_effect=CleanerFatalError('gone')):
-                with self.assertRaises(CleanerFatalError) as err:
-                    cleaner.obfuscate_report(archive)
-            # only the worker given the one file fails
-            self.assertIn('1 of 2 workers failed', str(err.exception))
-            self.assertEqual(cleaner.completed_reports, [])
-
     def test_job_count_below_one_is_refused_or_raised_to_one(self):
         parser = argparse.ArgumentParser()
         SoSCleaner.add_parser_options(parser)
@@ -493,20 +479,6 @@ class CleanerLifetimeTests(unittest.TestCase):
             self.assertEqual(len(cleaner.completed_reports), 1)
             with open(join(target, 'ifcfg-eth0'), encoding='utf-8') as f:
                 self.assertNotIn('10.20.30.40', f.read())
-
-    def test_worker_that_stops_without_a_result_fails_the_archive(self):
-        with tempfile.TemporaryDirectory() as workdir:
-            target = self._target(workdir)
-            cleaner, _ = self._cleaner(workdir, jobs=2, quiet=True)
-            archive = self._archive(cleaner, target)
-            # a clean exit, as from a KeyboardInterrupt in the worker
-            with mock.patch.object(DataDirArchive, 'obfuscate_arc_file',
-                                   side_effect=SystemExit(0)):
-                with self.assertRaises(CleanerFatalError) as err:
-                    cleaner.obfuscate_report(archive)
-            self.assertIn('1 of 2 workers stopped before finishing',
-                          str(err.exception))
-            self.assertEqual(cleaner.completed_reports, [])
 
     def test_worker_stopped_by_sigterm_fails_the_archive(self):
         def terminated(_file):

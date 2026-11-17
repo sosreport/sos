@@ -8,8 +8,11 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import logging
 import multiprocessing
 import signal
+
+from sos.cleaner.exceptions import CleanerFatalError
 
 # held from before a fork until the child is ready for them, see
 # start_child()
@@ -52,6 +55,72 @@ def _child(target, args, mask):
     return target(*args)
 
 
+class _StepLog(logging.Handler):
+    """Sends what the child of a ``Step`` logs to the step's outbox"""
+
+    def __init__(self, outbox, tag):
+        super().__init__()
+        self.outbox = outbox
+        self.tag = tag
+
+    def emit(self, record):
+        said = (Step.SAID, (record.levelno, record.getMessage()))
+        self.outbox.put((self.tag, said))
+
+
+class Step():
+    """One piece of work done in a child process of its own while the
+    parent goes on, such as extracting a tarball or packing one:
+    ``work(*args)``. The child is started at once. When it is over it
+    sends ``(tag, (outcome, value))`` to ``outbox``: DONE and what the
+    work returned, FAILED and the error as text, or FATAL and the text of
+    a ``CleanerFatalError``. Before that, whatever the work logs is sent
+    as it is logged, as ``(tag, (SAID, (level, text)))``, and is not
+    logged by the child: the parent may have a progress bar on the line
+    the child would write to, and logs it when that is out of the way.
+
+    :param work:        What to run in the child
+    :type work:         ``callable``
+
+    :param args:        Its arguments
+    :type args:         ``tuple``
+
+    :param outbox:      Where the outcome is sent
+    :type outbox:       ``multiprocessing.Queue``
+
+    :param tag:         What tells this step from whatever else sends to
+                        the outbox
+
+    :raises OSError: if the process cannot be started
+    """
+
+    DONE = 'done'
+    FAILED = 'failed'
+    FATAL = 'fatal'
+    SAID = 'said'
+
+    def __init__(self, work, args, outbox, tag):
+        self.tag = tag
+        self.process = start_child(self._run, (work, args, outbox, tag))
+
+    @classmethod
+    def _run(cls, work, args, outbox, tag):
+        soslog = logging.getLogger('sos')
+        for handler in list(soslog.handlers):
+            soslog.removeHandler(handler)
+        soslog.addHandler(_StepLog(outbox, tag))
+        try:
+            end = (cls.DONE, work(*args))
+        except CleanerFatalError as err:
+            end = (cls.FATAL, str(err))
+        except Exception as err:
+            end = (cls.FAILED, f"{err.__class__.__name__}: {err}")
+        except KeyboardInterrupt:
+            # the parent is told of the same interrupt
+            return
+        outbox.put((tag, end))
+
+
 class WorkerPool():
     """The worker processes that do one task to the files of one archive.
 
@@ -90,8 +159,10 @@ class WorkerPool():
         self.outbox = multiprocessing.Queue() if outbox is None else outbox
         self.tag = tag
         self.total_bytes = sum(size for _, size in files)
-        # how many files have been taken, and the bytes of those finished
+        # how many files have been taken, how many are finished, and the
+        # bytes of those
         self.taken = multiprocessing.Value('L', 0)
+        self.finished = multiprocessing.Value('L', 0)
         self.bytes_done = multiprocessing.Value('L', 0)
         self.processes = []
         self.results = []
@@ -121,6 +192,7 @@ class WorkerPool():
         """For a worker: count a finished file of ``size`` bytes"""
         with self.bytes_done.get_lock():
             self.bytes_done.value += size
+            self.finished.value += 1
 
     def send(self, result):
         """For a worker: send back its one result"""
@@ -130,6 +202,11 @@ class WorkerPool():
     def pending(self):
         """How many files no worker has taken yet"""
         return len(self.files) - self.taken.value
+
+    @property
+    def unfinished(self):
+        """How many files are not done yet, taken or not"""
+        return len(self.files) - self.finished.value
 
     @property
     def alive(self):
@@ -145,6 +222,14 @@ class WorkerPool():
     def silent(self):
         """How many workers have not sent a result"""
         return len(self.processes) - len(self.results)
+
+    @property
+    def unheard(self):
+        """How many workers have exited as if done whose result has not
+        been taken: it is still on its way, or they never sent one
+        """
+        return sum(1 for proc in self.processes
+                   if proc.exitcode == 0) - len(self.results)
 
     def why_broken(self):
         """What to say of a pool that ``failed`` or has workers that

@@ -8,8 +8,6 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
-import glob
-import os
 import re
 
 from sos.cleaner.preppers import SoSPrepper
@@ -97,23 +95,7 @@ class UsernamePrepper(SoSPrepper):
         return items
 
     def _get_conf_files(self, archive):
-        paths = set()
-        archive_root = None
-        if getattr(archive, 'is_extracted', False):
-            archive_root = archive.extracted_path
-        elif os.path.isdir(getattr(archive, 'archive_path', '')):
-            archive_root = archive.archive_path
-
-        if archive_root:
-            for pattern in self.sssd_conf_patterns:
-                full_pattern = os.path.join(archive_root, pattern.lstrip('/'))
-                for full_path in glob.glob(full_pattern):
-                    if os.path.isfile(full_path):
-                        paths.add(
-                            os.path.relpath(full_path, start=archive_root)
-                        )
-
-        return paths
+        return self.glob_archive(archive, self.sssd_conf_patterns)
 
     def _get_items_from_sssd_conf(self, archive):
         items = set()

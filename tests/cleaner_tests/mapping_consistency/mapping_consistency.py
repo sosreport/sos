@@ -8,8 +8,10 @@
 
 import glob
 import hashlib
+import io
 import json
 import os
+import shutil
 import tarfile
 
 from avocado.utils import process
@@ -20,6 +22,11 @@ TARGET = f'tests/test_data/{ARCHIVE}.tar.xz'
 # what may differ between two runs that cleaned the same archive alike
 TIMING_FIELDS = ('start_time', 'end_time', 'run_time')
 UNCOMPARED = {'sos_logs', 'checksums'}
+# a sos collect archive made of the test archive, see build_collect()
+COLLECT = 'sos-collector-gibson-2021-08-03-phreak'
+NODES = ('acidburn', 'cereal', 'zerocool')
+# an address only the last node's report has, which the collector logged
+LAST_ONLY = '10.99.98.97'
 
 
 def load_json(path):
@@ -63,13 +70,15 @@ def without_timing(data):
     return data
 
 
-def archive_content(path):
+def archive_content(path, fileobj=None):
     """What two cleaned archives are compared by, per member: a file's
     digest, a manifest without its timing fields, a link's target, or the
-    type of anything else. sos_logs and checksums are left out.
+    type of anything else. sos_logs and checksums are left out. A node's
+    report inside a sos collect archive is read the same way, its members
+    named after it.
     """
     content = {}
-    with tarfile.open(path) as tar:
+    with tarfile.open(path, fileobj=fileobj) as tar:
         for member in tar:
             parts = member.name.split('/')
             if not UNCOMPARED.isdisjoint(parts):
@@ -78,13 +87,89 @@ def archive_content(path):
                 content[member.name] = ('link', member.linkname)
             elif member.isfile():
                 data = tar.extractfile(member).read()
-                if parts[-1] == 'manifest.json':
+                if is_node(member.name):
+                    content.update(
+                        (f"{member.name}!{name}", found) for name, found
+                        in archive_content(None, io.BytesIO(data)).items())
+                elif parts[-1] == 'manifest.json':
                     content[member.name] = without_timing(json.loads(data))
                 else:
                     content[member.name] = hashlib.sha256(data).hexdigest()
             else:
                 content[member.name] = member.type
     return content
+
+
+def is_node(name):
+    """Whether a member of a sos collect archive is a node's report"""
+    return os.path.basename(name).startswith('sosreport-') and \
+        name.endswith(('.tar', '.tar.gz', '.tar.xz'))
+
+
+def node_files(path, name):
+    """The content of the file ``name`` in each node's report inside the
+    sos collect archive ``path``, in the order of the nodes' tarballs"""
+    found = []
+    with tarfile.open(path) as tar:
+        for member in sorted(tar.getmembers(), key=lambda m: m.name):
+            if not (member.isfile() and is_node(member.name)):
+                continue
+            data = io.BytesIO(tar.extractfile(member).read())
+            with tarfile.open(fileobj=data) as node:
+                found.extend(node.extractfile(inner).read().decode()
+                             for inner in node
+                             if inner.name.split('/', 1)[-1] == name)
+    return found
+
+
+def build_collect(where):
+    """Make a sos collect archive under the new directory ``where``: the
+    test archive as the report of each of NODES, under that node's name,
+    with a hosts file that names every node, and the collector's own log.
+    The last node's hosts file alone has LAST_ONLY, which the log repeats.
+
+    :returns:   The tarball's path
+    """
+    outer = os.path.join(where, COLLECT)
+    os.makedirs(os.path.join(outer, 'sos_logs'))
+    hosts = ''.join(f"10.11.12.{number + 1} {node}.example.com {node}\n"
+                    for number, node in enumerate(NODES))
+    for node in NODES:
+        report = f"sosreport-{node}-2021-08-03-qpkxdid"
+        swapped = dict.fromkeys(
+            ('etc/hostname', 'sos_commands/host/hostname',
+             'sos_commands/host/hostname_-f'), f"{node}.example.com\n")
+        swapped['etc/hosts'] = hosts
+        if node == NODES[-1]:
+            swapped['etc/hosts'] += f"{LAST_ONLY} backup.example.com\n"
+        with tarfile.open(TARGET) as source, tarfile.open(
+                os.path.join(outer, f"{report}.tar.gz"), 'w:gz',
+                compresslevel=1) as packed:
+            for member in source:
+                inside = member.name[len(ARCHIVE):].lstrip('/')
+                member.name = os.path.join(report, inside).rstrip('/')
+                # a long name is also kept here, and would be written
+                member.pax_headers = {}
+                if member.islnk():
+                    member.linkname = member.linkname.replace(ARCHIVE,
+                                                              report, 1)
+                if inside in swapped:
+                    data = swapped[inside].encode()
+                    member.size = len(data)
+                    packed.addfile(member, io.BytesIO(data))
+                elif member.isfile():
+                    packed.addfile(member, source.extractfile(member))
+                else:
+                    packed.addfile(member)
+    with open(os.path.join(outer, 'sos_logs', 'sos.log'), 'w',
+              encoding='utf-8') as log:
+        log.write(f"collected {NODES[-1]}.example.com, last seen at "
+                  f"{LAST_ONLY}\n")
+    tarball = f"{outer}.tar.gz"
+    with tarfile.open(tarball, 'w:gz', compresslevel=1) as tar:
+        tar.add(outer, arcname=COLLECT)
+    shutil.rmtree(outer)
+    return tarball
 
 
 def empty_workdir(path):
@@ -96,10 +181,10 @@ def empty_workdir(path):
     return map_file
 
 
-def clean_cmd(test, workdir, map_file, opts=''):
+def clean_cmd(test, workdir, map_file, opts='', target=TARGET):
     """A second sos clean of the test archive, beside the test's own run"""
     return (f'{test.sos_bin} clean --batch --tmp-dir {workdir} '
-            f'--map-file {map_file} {opts} {TARGET}')
+            f'--map-file {map_file} {opts} {target}')
 
 
 class CleanRunTest(StageTwoReportTest):
@@ -336,3 +421,93 @@ class DryRunCleanTest(CleanRunTest):
         self.assertEqual(
             glob.glob(os.path.join(self.tmpdir, '*-obfuscated*')), []
         )
+
+
+class CollectOverlapCleanTest(CleanRunTest):
+    """Clean a sos collect archive of three nodes with the nodes two at a
+    time, as is the default, and again one at a time. The two runs must
+    write the same private map and the same cleaned archive, a name and an
+    address two nodes share must have one value in both, and the
+    collector's own log must be clean of what only the last node has.
+
+    :avocado: tags=stagetwo
+    """
+
+    @property
+    def apart_dir(self):
+        return os.path.join(self.tmpdir, 'one_at_a_time')
+
+    def pre_sos_setup(self):
+        target = build_collect(os.path.join(self.tmpdir, 'collected'))
+        self.sos_cmd = target
+        self.setup_isolated_map_file()
+        map_file = empty_workdir(self.apart_dir)
+        process.run(clean_cmd(self, self.apart_dir, map_file,
+                              '--no-overlap', target),
+                    timeout=self.sos_timeout)
+
+    def cleaned(self, where=None):
+        # repacked as the policy has it, whatever it was collected as
+        return only_file(f'{where or self.tmpdir}/*-obfuscated.tar.?z')
+
+    def test_private_maps_identical(self):
+        self.assertEqual(
+            load_json(only_file(f'{self.tmpdir}/*-private_map')),
+            load_json(only_file(f'{self.apart_dir}/*-private_map'))
+        )
+
+    def test_archives_identical(self):
+        ours, theirs = (archive_content(self.cleaned(where))
+                        for where in (self.tmpdir, self.apart_dir))
+        # the nodes' reports were read, not compared as tarballs
+        self.assertEqual(
+            len([name for name in ours
+                 if '!' in name and name.endswith('/etc/hosts')]),
+            len(NODES))
+        self.assertEqual(sorted(set(ours) ^ set(theirs)), [])
+        self.assertEqual(
+            sorted(path for path, found in ours.items()
+                   if theirs[path] != found), []
+        )
+
+    def test_only_the_default_run_overlapped(self):
+        said = 'At most 2 nodes were extracted at one time'
+        for where, expected in ((self.tmpdir, True), (self.apart_dir, False)):
+            with open(only_file(f'{where}/*-obfuscation.log'), 'r',
+                      encoding='utf-8') as log:
+                self.assertEqual(said in log.read(), expected, where)
+
+    def test_nodes_share_values(self):
+        hosts = node_files(self.cleaned(), 'etc/hosts')
+        self.assertEqual(len(hosts), len(NODES))
+        shared = [content.splitlines()[:len(NODES)] for content in hosts]
+        self.assertEqual(shared[0], shared[1])
+        self.assertEqual(shared[0], shared[2])
+        for content in hosts:
+            self.assertNotIn('example.com', content)
+            self.assertNotIn('10.11.12.', content)
+            self.assertNotIn(LAST_ONLY, content)
+        # each node is named in every hosts file as it names itself
+        names = [name.strip() for name
+                 in node_files(self.cleaned(), 'etc/hostname')]
+        self.assertEqual(len(set(names)), len(NODES))
+        self.assertEqual(sorted(names),
+                         sorted(line.split()[1] for line in shared[0]))
+
+    def test_collector_log_clean_of_last_node(self):
+        entries = sections(load_json(
+            only_file(f'{self.tmpdir}/*-private_map')))['ip_map']['entries']
+        with tarfile.open(self.cleaned()) as tar:
+            log = [tar.extractfile(member).read().decode() for member in tar
+                   if member.name.endswith('sos_logs/sos.log')]
+        self.assertEqual(len(log), 1)
+        self.assertNotIn(LAST_ONLY, log[0])
+        self.assertNotIn(NODES[-1], log[0])
+        self.assertIn(entries[LAST_ONLY], log[0])
+
+    def test_archive_created(self):
+        """Takes the place of the harness's check, which must stay last in
+        the class and looks for a report's tarball.
+        """
+        self.end_of_test_case = True
+        self.assertFileExists(self.cleaned())

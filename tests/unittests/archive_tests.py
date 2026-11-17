@@ -14,6 +14,7 @@ import shutil
 from unittest import mock
 
 from sos.archive import TarFileArchive
+from sos.cleaner.archives.members import Meta, MemberLedger
 from sos.utilities import tail, BlockXZFile
 from sos.policies import Policy
 
@@ -177,6 +178,89 @@ class TarFileArchiveTest(unittest.TestCase):
             with tarfile.open(os.path.join(workdir,
                                            f"gibson{suffix}")) as rtf:
                 rtf.getmember('gibson/tests/unittests/ziptest')
+
+
+class CleanedTarFileArchiveTest(unittest.TestCase):
+    """An archive sos clean obfuscated is written with what each member
+    came with: from the file of this host it was collected from, under
+    the name it had, or, for what another host collected, from the
+    cleaner's ledger."""
+
+    WHEN = 1_000_000_000
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir)
+
+    def _archive(self, ledger):
+        archive = TarFileArchive('gibson', self.tmpdir, Policy(), 1,
+                                 {'encrypt': False}, '/')
+        ledger.obfuscate = lambda name: name
+        archive.ledger = ledger
+        return archive
+
+    @staticmethod
+    def _members(tarball):
+        with tarfile.open(tarball) as tar:
+            return {member.name: member for member in tar.getmembers()}
+
+    def test_a_renamed_member_is_given_what_its_host_file_has(self):
+        host = os.path.join(self.tmpdir, 'host')
+        os.makedirs(host)
+        collected = os.path.join(host, 'crash-override.conf')
+        with open(collected, 'w', encoding='utf-8') as f:
+            f.write('hack the planet\n')
+        os.chmod(collected, 0o604)
+        os.utime(collected, (self.WHEN, self.WHEN))
+        ledger = MemberLedger()
+        archive = self._archive(ledger)
+        archive.add_file(collected)
+        # the copy as cleaning leaves it: renamed, and changed
+        copy = archive.dest_path(collected)
+        renamed = os.path.join(os.path.dirname(copy), 'host0.conf')
+        os.rename(copy, renamed)
+        os.chmod(renamed, 0o600)
+        os.utime(renamed, (1, 1))
+        ledger.note_rename(host.lstrip('/'), 'host0.conf',
+                           'crash-override.conf')
+        members = self._members(archive.finalize('gzip'))
+        member = members[f"gibson{host}/host0.conf"]
+        self.assertEqual((member.mode, member.mtime), (0o604, self.WHEN))
+
+    def test_what_another_host_collected_is_given_what_the_ledger_has(self):
+        ledger = MemberLedger()
+        root = Meta(0o750, 0, 0, 'root', 'root', self.WHEN, {}, True)
+        ledger.members[''] = root
+        ledger.members['sos_logs'] = root
+        ledger.members['sos_logs/sos.log'] = Meta(
+            0o600, 0, 0, 'root', 'root', self.WHEN,
+            {'RHT.security.selinux': 'system_u:object_r:var_log_t:s0'}, False)
+        ledger.members['sosreport-zerocool.tar.xz'] = Meta(
+            0o640, 1001, 1001, 'dade', 'dade', self.WHEN, {}, False)
+        ledger.note_rename('', 'sosreport-host0.tar.xz',
+                           'sosreport-zerocool.tar.xz')
+        archive = self._archive(ledger)
+        archive.stat_host = False
+        archive.add_string('collected\n', 'sos_logs/sos.log')
+        archive.add_string('packed\n', 'sosreport-host0.tar.xz')
+        archive.add_string('new\n', 'checksums/sosreport-host0.tar.xz.md5')
+        members = self._members(archive.finalize('gzip'))
+        top = members['gibson']
+        self.assertEqual((top.mode, top.uid, top.uname, top.mtime),
+                         (0o750, 0, 'root', self.WHEN))
+        log = members['gibson/sos_logs/sos.log']
+        self.assertEqual((log.mode, log.uid, log.mtime),
+                         (0o600, 0, self.WHEN))
+        self.assertEqual(log.pax_headers['RHT.security.selinux'],
+                         'system_u:object_r:var_log_t:s0')
+        node = members['gibson/sosreport-host0.tar.xz']
+        # a person's name no map knows: by the id alone
+        self.assertEqual((node.mode, node.uid, node.uname, node.mtime),
+                         (0o640, 1001, '', self.WHEN))
+        # what the cleaner added keeps what it has
+        self.assertNotEqual(
+            members['gibson/checksums/sosreport-host0.tar.xz.md5'].mtime,
+            self.WHEN)
 
 
 if __name__ == "__main__":

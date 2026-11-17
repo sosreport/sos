@@ -8,6 +8,9 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import codecs
+import contextlib
+import glob
 import hashlib
 import json
 import logging
@@ -21,18 +24,50 @@ import re
 
 # pylint: disable-next=no-name-in-module
 from concurrent.futures import ProcessPoolExecutor
+from pathlib import PurePosixPath
 from sos.cleaner.mappings import LineTokens
 from sos.cleaner.engine.scan import (CERTIFICATE, CLEANED, FAILED, KEEP,
                                      PACKED, REMOVE, SCAN, SKIP, SYMLINK,
                                      UNPARSED, FileAction)
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
+from sos.cleaner.archives.members import MemberLedger, member_parts
 from sos.utilities import (file_is_binary, sos_get_command_output,
-                           file_is_certificate)
+                           file_is_certificate, BlockXZFile)
 
 # maximum length, in bytes, of a single path component
 NAME_MAX = 255
 # longest file extension, in bytes, to keep when shortening a name
 NAME_EXT_MAX = 16
+
+
+# the byte order marks of the encodings a file to clean may be in besides
+# UTF-8, longest first: a UTF-32 mark starts with the UTF-16 one
+_BOMS = (
+    (codecs.BOM_UTF32_LE, 'utf-32-le'), (codecs.BOM_UTF32_BE, 'utf-32-be'),
+    (codecs.BOM_UTF16_LE, 'utf-16-le'), (codecs.BOM_UTF16_BE, 'utf-16-be'),
+)
+
+
+def text_encoding(filename):
+    """The encoding ``filename`` is read and cleaned in: UTF-16 or UTF-32
+    in the byte order its byte order mark gives, as some Windows tools and
+    exporters write text, or else UTF-8. The mark is read and written back
+    as the first character of the first line.
+    """
+    with open(filename, 'rb') as razor:
+        start = razor.read(4)
+    for mark, encoding in _BOMS:
+        if start.startswith(mark):
+            return encoding
+    return 'utf-8'
+
+
+def is_binary(filename):
+    """``file_is_binary()``, but text with a byte order mark is text, with
+    or without the magic module, which tells it from binary data only when
+    it is present.
+    """
+    return file_is_binary(filename) and text_encoding(filename) == 'utf-8'
 
 
 def _path_is_within(directory, target):
@@ -166,7 +201,51 @@ def _make_safer_extract_filter(dest_path):
 # python older than 3.8 will hit a pickling error when we go to spawn a new
 # process for extraction if this method is a part of the SoSObfuscationArchive
 # class. So, the simplest solution is to remove it from the class.
+def _top_directory(members, fallback):
+    """The one directory every member of a tarball is in, which is not
+    always the name of the tarball: sos clean names the tarball of an
+    archive it cleaned for that directory with '-obfuscated' added, as
+    'sosreport-gibson-obfuscated.tar.xz' holds 'sosreport-gibson/', and a
+    tarball may have been renamed since. ``fallback`` if there is none.
+    """
+    tops = {parts[0] for parts in
+            (member_parts(member.name) for member in members) if parts}
+    if len(tops) == 1:
+        top = tops.pop()
+        if top != '..':
+            return top
+    return fallback
+
+
+def _packed_members_ok(members, top):
+    """Raise ValueError unless every one of ``members``, those of a
+    tarball sos report packed a directory into, is in the directory
+    ``top`` and none is under a link: unpacked where the directory was,
+    nothing of it may land outside it.
+    """
+    links = set()
+    for member in members:
+        path = PurePosixPath(member.name)
+        if path.is_absolute() or '..' in path.parts or \
+                not path.parts or path.parts[0] != top:
+            raise ValueError(f"'{member.name}' is outside '{top}'")
+        if any(str(parent) in links for parent in path.parents):
+            raise ValueError(f"'{member.name}' is under a link")
+        if member.islnk() and \
+                PurePosixPath(member.linkname).parts[:1] != (top,):
+            raise ValueError(f"'{member.name}' links outside '{top}'")
+        if member.issym() or member.islnk():
+            links.add(member.name.rstrip('/'))
+
+
 def extract_archive(archive_path, tmpdir):
+    """Extract the tarball at ``archive_path`` under ``tmpdir``, safely,
+    see ``_make_safer_extract_filter()``.
+
+    :returns:   The path of its top directory, and the ledger of what its
+                members came with, read before extraction changes it
+    :rtype:     ``tuple``, ``(str, MemberLedger)``
+    """
     with tarfile.open(archive_path) as archive:
         path = os.path.join(tmpdir, 'cleaner')
         filt = _make_safer_extract_filter(path)
@@ -174,6 +253,10 @@ def extract_archive(archive_path, tmpdir):
         # this attribute is ignored; members must still be pre-filtered.
         archive.extraction_filter = filt
 
+        top = _top_directory(archive.getmembers(),
+                             archive.name.split('/')[-1].split('.tar')[0])
+        # before the filter, which may change a member in place
+        ledger = MemberLedger.from_tar(archive.getmembers(), top)
         not_root = os.getuid() != 0
         members = []
         for member in archive.getmembers():
@@ -193,7 +276,7 @@ def extract_archive(archive_path, tmpdir):
                 continue
             members.append(member)
         archive.extractall(path, members=members)
-        return os.path.join(path, archive.name.split('/')[-1].split('.tar')[0])
+        return os.path.join(path, top), ledger
 
 
 class SoSObfuscationArchive():
@@ -229,6 +312,9 @@ class SoSObfuscationArchive():
         # relative to the archive's root
         self.failed_files = []
         self.packed_dirs = []
+        # the directories of packed_dirs unpack_dirs() unpacked, by the
+        # path they had before cleaning
+        self.unpacked_dirs = []
         self.is_extracted = False
         self._load_self()
         self.archive_root = ''
@@ -241,18 +327,21 @@ class SoSObfuscationArchive():
         self.file_actions = None
         # a dry run: a directory target is not changed in any way
         self.read_only = False
+        # what the members came with, see set_extracted(), and the renames
+        # this process made, as note_rename() takes them
+        self.ledger = None
+        self.renames = []
         self.log_info(
             f"Loaded {self.archive_path} as type {self.description}"
         )
 
     def obfuscate_string(self, string_data):
+        """The obfuscated form of a file's name or a symlink's target. A
+        parser's error is raised, as the name would be kept as written:
+        ``obfuscate_arc_file()`` then removes the file.
+        """
         for parser in self.parsers:
-            try:
-                string_data = parser.parse_string_for_keys(string_data)
-            except CleanerFatalError:
-                raise
-            except Exception as err:
-                self.log_info(f"Error obfuscating string data: {err}")
+            string_data = parser.parse_string_for_keys(string_data)
         return string_data
 
     @property
@@ -325,19 +414,57 @@ class SoSObfuscationArchive():
 
     # TODO: merge content to obfuscate_arc_file as that is the only place we
     # call obfuscate_filename ?
-    def obfuscate_filename(self, short_name, filename):
+    def obfuscate_filename(self, short_name, filename, was=None):
+        """Give the file at ``short_name``, relative to the archive's
+        root, its obfuscated name. ``was`` is the name of the member it
+        was made from, where that is another: a certificate's for its text.
+        """
         _ob_short_name = self.fit_name_max(
             self.obfuscate_string(short_name.split('/')[-1])
         )
         _ob_filename = short_name.replace(short_name.split('/')[-1],
                                           _ob_short_name)
+        parent, name = os.path.split(short_name)
+        if was is not None:
+            self.note_rename(parent, name, os.path.basename(was))
 
         if _ob_filename != short_name:
             arc_path = filename.split(short_name)[0]
             _ob_path = os.path.join(arc_path, _ob_filename)
             # ensure that any plugin subdirs that contain obfuscated strings
             # get created with obfuscated counterparts
-            os.rename(filename, _ob_path)
+            if not os.path.islink(filename):
+                os.rename(filename, _ob_path)
+            else:
+                # generate the obfuscated name of the link target
+                _target = os.readlink(filename)
+                _target_ob = self.fit_path_name_max(
+                    self.obfuscate_string(_target), _target
+                )
+                # remove the unobfuscated original symlink first, in case the
+                # symlink name hasn't changed but the target has
+                os.remove(filename)
+                # create the newly obfuscated symlink, pointing to the
+                # obfuscated target name, which may not exist just yet, but
+                # when the actual file is obfuscated, will be created
+                os.symlink(_target_ob, _ob_path)
+            self.note_rename(parent, os.path.basename(_ob_filename),
+                             os.path.basename(was or short_name))
+
+    def note_rename(self, parent, new_name, old_name, current=False):
+        """Note that ``old_name`` in the directory ``parent``, relative to
+        the archive's root, is now ``new_name``, for the ledger to trace
+        what is written back to the member it was made from. ``parent`` is
+        the path the directory had before cleaning, or, if ``current``, the
+        one it has now. A worker's renames are sent to the parent, see
+        ``SoSCleaner._end_pass_two()``.
+        """
+        if new_name == old_name:
+            return
+        self.renames.append((parent, new_name, old_name, current))
+        if self.ledger is not None:
+            self.ledger.note_rename(parent, new_name, old_name,
+                                    current=current)
 
     def set_parsers(self, parsers):
         self.parsers = parsers  # TODO: include this in __init__?
@@ -408,7 +535,7 @@ class SoSObfuscationArchive():
         if not self.keep_binary_files and not in_kernel_state and \
                 self.should_remove_file(rel_name):
             return FileAction(REMOVE, ())
-        if self.keep_binary_files and (file_is_binary(filename) or
+        if self.keep_binary_files and (is_binary(filename) or
                                        self.should_remove_file(rel_name)):
             return FileAction(KEEP, ())
         if os.path.islink(filename):
@@ -463,16 +590,10 @@ class SoSObfuscationArchive():
             action = (self.file_actions or {}).get(rel_name) or \
                 self.classify_file(filename)
             if action.action == PACKED:
-                # tarballs produced by the report '--pack-dir' option hold
-                # collected data the user explicitly asked to retain. We can't
-                # obfuscate their contents in place, but unlike other binary
-                # files we must not drop them, or that collected data would be
-                # silently lost from the cleaned report.
-                self.log_warn(
-                    f"Keeping packed directory tarball '{rel_name}'; its "
-                    "contents are not obfuscated"
-                )
-                self.obfuscate_filename(rel_name, filename)
+                # a '--pack-dir' tarball unpack_dirs() could not unpack, so
+                # its files cannot be obfuscated
+                self._drop_failed_file(filename, rel_name,
+                                       'it could not be unpacked')
                 return
             if action.action == KEEP:
                 self.obfuscate_filename(rel_name, filename)
@@ -492,9 +613,11 @@ class SoSObfuscationArchive():
                 return
             if action.action not in CLEANED:
                 return
+            was = None
             if action.action == CERTIFICATE:
                 # since the original filename is deleted, we must
                 # update both "filename" and "rel_name"
+                was = rel_name
                 filename = self.certificate_to_text(filename)
                 rel_name = os.path.relpath(filename,
                                            start=self.extracted_path)
@@ -504,7 +627,7 @@ class SoSObfuscationArchive():
             if subs:
                 self.update_sub_count(subs)
 
-            self.obfuscate_filename(rel_name, filename)
+            self.obfuscate_filename(rel_name, filename, was=was)
 
         except CleanerFatalError:
             # the file is left as it was and must not be shipped
@@ -518,20 +641,24 @@ class SoSObfuscationArchive():
         and only if a line changed, so the file is never seen half written
         and another name for the same inode, a hard link, keeps the content
         it had. Bytes that are not UTF-8 and the line endings pass through
-        as they are, whatever the locale.
+        as they are, whatever the locale. A file with a UTF-16 or UTF-32
+        byte order mark is cleaned in that encoding, and one that is not
+        valid in it raises, as it cannot be cleaned.
 
         :returns:   The number of matches the parsers found
         :rtype:     ``int``
         """
         subs = 0
         changed = False
+        encoding = text_encoding(filename)
+        errors = 'surrogateescape' if encoding == 'utf-8' else 'strict'
         # pylint: disable=consider-using-with
         cleaned = tempfile.NamedTemporaryFile(
-            mode='w', encoding='utf-8', errors='surrogateescape', newline='',
+            mode='w', encoding=encoding, errors=errors, newline='',
             dir=os.path.dirname(filename), prefix='.sos-clean-', delete=False)
         try:
-            with cleaned, open(filename, 'r', encoding='utf-8',
-                               errors='surrogateescape', newline='') as raw:
+            with cleaned, open(filename, 'r', encoding=encoding,
+                               errors=errors, newline='') as raw:
                 for line in raw:
                     new_line, cnt = self.obfuscate_line(line, parsers)
                     subs += cnt
@@ -604,7 +731,7 @@ class SoSObfuscationArchive():
                 lines = self.certificate_text(filename).splitlines()
                 self._scan_lines(lines, parsers, rel_name, result)
                 return
-            with open(filename, 'r', encoding='utf-8',
+            with open(filename, 'r', encoding=text_encoding(filename),
                       errors='replace') as content:
                 self._scan_lines(content, parsers, rel_name, result)
         except CleanerFatalError:
@@ -669,6 +796,12 @@ class SoSObfuscationArchive():
         `sos collect` will return a list of ``SoSReportArchive`` objects.
 
         This should be overridden by individual types of ObfuscationArchive's
+        """
+        return []
+
+    def get_unreadable_nodes(self):
+        """The paths of the files that ``get_nested_archives()`` would
+        have made archives of if they could be read.
         """
         return []
 
@@ -776,6 +909,52 @@ class SoSObfuscationArchive():
             return os.path.join(self.archive_root, fname)
         return os.path.join(self.extracted_path, fname)
 
+    def glob_files(self, pattern):
+        """The files whose paths relative to the archive's root the glob
+        ``pattern`` matches, sorted, as ``glob.glob()`` finds them in the
+        extracted archive. A tarball that is not extracted, as each node of
+        a sos collect archive is when it is prepped, is read from its list
+        of members. A wildcard never matches a '/'.
+
+        :param pattern: A glob relative to the archive's root
+        :type pattern:  ``str``
+
+        :rtype: ``list`` of ``str``
+        """
+        if self.is_extracted:
+            root = self.extracted_path
+        elif os.path.isdir(self.archive_path):
+            root = self.archive_path
+        elif self.is_tarfile:
+            try:
+                prefix = self.format_file_name('')
+                listed = self.tarobj.getmembers()
+            except Exception as err:
+                if system_failure(err):
+                    raise CleanerFatalError(
+                        f"{self.archive_name} could not be read: {err!r}"
+                    ) from err
+                # a truncated tarball: prepping finds nothing in it, and
+                # cleaning it fails and leaves it out
+                self.log_debug(f"could not list members: {err!r}")
+                return []
+            wanted = PurePosixPath(pattern)
+            members = [member.name[len(prefix):]
+                       for member in listed
+                       if (member.isfile() or member.islnk() or
+                           member.issym())
+                       and member.name.startswith(prefix)]
+            return sorted(
+                name for name in members
+                if len(PurePosixPath(name).parts) == len(wanted.parts)
+                and PurePosixPath(name).match(pattern))
+        else:
+            return []
+        return sorted(
+            os.path.relpath(path, start=root)
+            for path in glob.glob(os.path.join(root, pattern))
+            if os.path.isfile(path))
+
     def get_file_content(self, fname):
         """Return the content from the specified fname. Particularly useful for
         tarball-type archives so we can retrieve prep file contents prior to
@@ -808,11 +987,33 @@ class SoSObfuscationArchive():
         if self.is_tarfile:
             if not quiet:
                 self.report_msg("Extracting...")
-            self.extracted_path = self.extract_self()
+            self.set_extracted(*self.extract_self())
+        else:
+            self.set_extracted(None)
+
+    def set_extracted(self, path, ledger=None):
+        """Take ``path`` as where this tarball's content now is, extracted
+        by ``extract_self()`` or by whoever else ran ``extract_archive()``
+        on it, and make it ready to be read and rewritten. A directory
+        target is used where it is: ``path`` is then None.
+
+        :param path:    The top directory of the extracted tarball
+        :type path:     ``str`` or ``None``
+
+        :param ledger:  What the tarball's members came with, as
+                        ``extract_archive()`` read it; for a directory
+                        target, it is read from the tree here
+        :type ledger:   ``MemberLedger`` or ``None``
+        """
+        if path is not None:
+            self.extracted_path = path
             self.is_extracted = True
             self.tarobj = None    # we can't pickle this & not further needed
         else:
             self.extracted_path = self.archive_path
+        # before the permissions are changed for the cleaner's own use
+        self.ledger = ledger or MemberLedger.from_tree(self.extracted_path)
+        self.packed_dirs = self._load_packed_dirs()
         # if we're running as non-root (e.g. collector), then we can have a
         # situation where a particular path has insufficient permissions for
         # us to rewrite the contents and/or add it to the ending tarfile.
@@ -821,10 +1022,15 @@ class SoSObfuscationArchive():
         # so it leaves a directory target exactly as it is
         if os.getuid() != 0 and (self.is_extracted or not self.read_only):
             self.log_debug('Verifying permissions of archive contents')
+            # bits are added, and taken away again once the archive is
+            # written, see SoSCleaner.restore_tree(); a link is not
+            # followed, as what it points to may be outside the archive
             for dirname, dirs, files in os.walk(self.extracted_path):
                 try:
                     for _dir in dirs:
                         _dirname = os.path.join(dirname, _dir)
+                        if os.path.islink(_dirname):
+                            continue
                         _dir_perms = os.stat(_dirname).st_mode
                         os.chmod(_dirname, _dir_perms | stat.S_IRWXU)
                     for filename in files:
@@ -838,18 +1044,151 @@ class SoSObfuscationArchive():
                                 "Adding owner rw permissions to "
                                 f"{fname.split(self.archive_path)[-1]}"
                             )
-                            os.chmod(fname, stat.S_IRUSR | stat.S_IWUSR)
+                            _mode = stat.S_IMODE(os.stat(fname).st_mode)
+                            os.chmod(fname,
+                                     _mode | stat.S_IRUSR | stat.S_IWUSR)
                 except Exception as err:
                     self.log_debug(f"Error while trying to set perms: {err}")
-        self.packed_dirs = self._load_packed_dirs()
+        if self.is_extracted or not self.read_only:
+            self.unpack_dirs()
         self.log_debug(f"Extracted path is {self.extracted_path}")
+
+    def unpack_dirs(self):
+        """Unpack each tarball of ``packed_dirs`` where sos report packed
+        its directory from, so that its files are cleaned as every other
+        file is, and ``repack_dirs()`` packs it again. One that cannot be
+        unpacked stays as it is, and pass two removes it as a file that
+        cannot be obfuscated.
+
+        :raises CleanerFatalError: if the system fails the unpacking
+        """
+        root = os.path.realpath(self.extracted_path)
+        for rel_tar in self.packed_dirs:
+            path = os.path.join(self.extracted_path, rel_tar)
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            if not os.path.realpath(path).startswith(root + os.sep):
+                # through a directory of the archive that links out of it:
+                # neither opened nor removed
+                self.log_warn(f"'{rel_tar}' is not inside the archive: "
+                              "left alone")
+                continue
+            rel_dir = rel_tar[:-len('.tar')]
+            try:
+                self._unpack_dir(path, rel_dir)
+                os.remove(path)
+            except Exception as err:
+                if system_failure(err):
+                    raise CleanerFatalError(
+                        f"'{rel_tar}' could not be unpacked: {err}"
+                    ) from err
+                self.log_info(f"'{rel_tar}' could not be unpacked to be "
+                              f"obfuscated: {err}")
+                continue
+            self.unpacked_dirs.append(rel_dir)
+
+    def _unpack_dir(self, path, rel_dir):
+        """Unpack the tarball at ``path`` as the directory ``rel_dir`` of
+        the archive, safely, and take what its members came with into the
+        ledger. A part unpacked is removed again if the rest fails.
+        """
+        top = os.path.basename(rel_dir)
+        parent = os.path.dirname(rel_dir)
+        target = os.path.join(self.extracted_path, rel_dir)
+        if os.path.lexists(target):
+            raise ValueError(f"'{rel_dir}' is in the archive already")
+        not_root = os.getuid() != 0
+        filt = _make_safer_extract_filter(self.extracted_path)
+        with tarfile.open(path) as tar:
+            members = tar.getmembers()
+            _packed_members_ok(members, top)
+            # before the filter, which may change a member in place
+            cyberdelia = MemberLedger.from_tar(members, top)
+            kept = []
+            for member in members:
+                # unpacked from the archive's root, so that a link in it
+                # is checked against the archive and not just this
+                # directory
+                if parent:
+                    member.name = f"{parent}/{member.name}"
+                    if member.islnk():
+                        member.linkname = f"{parent}/{member.linkname}"
+                member = filt(member, self.extracted_path)
+                if member is None:
+                    continue
+                if not_root and member.isdev():
+                    _warn_skip_member(member, "device node requires root")
+                    continue
+                if not_root and member.mode is not None:
+                    # given back once the archive is written, as the
+                    # archive's own are
+                    if member.isdir():
+                        member.mode |= stat.S_IRWXU
+                    elif member.isfile():
+                        member.mode |= stat.S_IRUSR | stat.S_IWUSR
+                kept.append(member)
+            tar.extraction_filter = filt
+            try:
+                tar.extractall(self.extracted_path, members=kept)
+            except BaseException:
+                shutil.rmtree(target, ignore_errors=True)
+                raise
+        self.ledger.take_in(cyberdelia, rel_dir)
+
+    def repack_dirs(self):
+        """Pack each directory ``unpack_dirs()`` unpacked into a tarball
+        again, as sos report packed it: uncompressed, beside the directory
+        and named after it as cleaning left it, each member with what it
+        came with. One that cannot be packed is left as the directory it
+        is, obfuscated.
+
+        :raises CleanerFatalError: if the system fails the packing
+        """
+        unpacked, self.unpacked_dirs = self.unpacked_dirs, []
+        for rel_dir in unpacked:
+            now = self.ledger.current(rel_dir)
+            path = os.path.join(self.extracted_path, now)
+            if os.path.islink(path) or not os.path.isdir(path):
+                continue
+            try:
+                self._pack_dir(path, now)
+            except Exception as err:
+                with contextlib.suppress(OSError):
+                    os.remove(f"{path}.tar")
+                if system_failure(err):
+                    raise CleanerFatalError(
+                        f"'{now}' could not be packed again: {err}"
+                    ) from err
+                self.log_warn(f"'{now}' could not be packed again, and is "
+                              f"left a directory: {err}")
+                continue
+            self.ledger.note_rename(os.path.dirname(rel_dir),
+                                    f"{os.path.basename(now)}.tar",
+                                    f"{os.path.basename(rel_dir)}.tar")
+
+    def _pack_dir(self, path, now):
+        """Pack the directory at ``path``, ``now`` in the archive, into
+        ``path``.tar, and remove it.
+        """
+        tar_path = f"{path}.tar"
+        if os.path.lexists(tar_path):
+            raise FileExistsError(f"'{now}.tar' is in the archive already")
+        parent = os.path.dirname(now)
+
+        def dressed(tarinfo):
+            return self.ledger.dress(tarinfo,
+                                     os.path.join(parent, tarinfo.name))
+
+        with tarfile.open(tar_path, 'w') as tar:
+            tar.add(path, arcname=os.path.basename(path), filter=dressed)
+        shutil.rmtree(path)
 
     def rename_top_dir(self, new_name):
         """Rename the top-level directory to new_name, which should be an
         obfuscated string that scrubs the hostname from the top-level dir
         which would be named after the unobfuscated sos report
         """
-        _path = self.extracted_path.replace(self.archive_name, new_name)
+        _path = os.path.join(os.path.dirname(self.extracted_path), new_name)
         self.archive_name = new_name
         os.rename(self.extracted_path, _path)
         self.extracted_path = _path
@@ -865,44 +1204,51 @@ class SoSObfuscationArchive():
             return 'gz'
         return None
 
-    def build_tar_file(self, method):
+    def build_tar_file(self, method, threads=1):
         """Pack the extracted archive as a tarfile to then be re-compressed
+
+        :param threads:     How many threads compress an xz archive, see
+                            ``BlockXZFile``
+        :type threads:      ``int``
         """
-        mode = 'w'
         tarpath = self.extracted_path + '-obfuscated.tar'
-        compr_args = {}
         if method:
-            mode += f":{method}"
             tarpath += f".{method}"
-            if method == 'xz':
-                compr_args = {'preset': 3}
-            else:
-                compr_args = {'compresslevel': 6}
         self.log_debug(f"Building tar file {tarpath}")
-        with tarfile.open(tarpath, mode=mode, **compr_args) as tar:
-            tar.add(self.extracted_path,
-                    arcname=os.path.split(self.archive_name)[1],
-                    filter=self._without_owner_names)
+        if method == 'xz':
+            with BlockXZFile(tarpath, threads, preset=3) as packed, \
+                    tarfile.open(tarpath, mode='w', fileobj=packed) as tar:
+                self._add_tree(tar)
+        elif method:
+            with tarfile.open(tarpath, mode=f"w:{method}",
+                              compresslevel=6) as tar:
+                self._add_tree(tar)
+        else:
+            with tarfile.open(tarpath, mode='w') as tar:
+                self._add_tree(tar)
         return tarpath
 
-    @staticmethod
-    def _without_owner_names(member):
-        """A filter for ``TarFile.add()``. tarfile looks a member's owner
-        and group names up on the machine that cleans the archive: the
-        login name of whoever runs sos clean without root, or whatever
-        that machine calls the numeric owner a file came with. Neither
-        belongs in every header of an obfuscated archive. The numeric ids
-        are kept.
-        """
-        member.uname = member.gname = ''
-        return member
+    def _add_tree(self, tar):
+        if self.ledger is None:
+            self.ledger = MemberLedger()
+        top = os.path.split(self.archive_name)[1]
+        tar.add(self.extracted_path, arcname=top,
+                filter=lambda member: self._dressed(member, top))
 
-    def compress(self, method):
+    def _dressed(self, member, top):
+        """A filter for ``TarFile.add()``: give the member what the member
+        it was made from came with, see ``MemberLedger.dress()``. tarfile
+        would give it what it has on disk, which extraction changed, and
+        the owner names this machine gives the ids.
+        """
+        return self.ledger.dress(member, member.name[len(top) + 1:])
+
+    def compress(self, method, threads=1):
         """Execute the compression command, and set the appropriate final
         archive path for later reference by SoSCleaner on a per-archive basis
         """
         try:
-            self.final_archive_path = self.build_tar_file(method)
+            self.final_archive_path = self.build_tar_file(method, threads)
         except Exception as err:
             self.log_debug(f"Exception while re-compressing archive: {err}")
             raise
@@ -936,8 +1282,7 @@ class SoSObfuscationArchive():
         with ProcessPoolExecutor(1) as _pool:
             _path_future = _pool.submit(extract_archive,
                                         self.archive_path, self.tmpdir)
-            path = _path_future.result()
-            return path
+            return _path_future.result()
 
     def get_symlinks(self):
         """Iterator for a list of symlinks in the archive"""
@@ -1043,7 +1388,7 @@ class SoSObfuscationArchive():
 
         _full_path = self.get_file_path(fname)
         if os.path.isfile(_full_path):
-            return file_is_binary(_full_path)
+            return is_binary(_full_path)
         # don't fail on dir-level symlinks
         return False
 
@@ -1079,11 +1424,11 @@ class SoSObfuscationArchive():
         single archive member (e.g. ``/proc/fs`` becomes ``proc/fs.tar``),
         recording it in the manifest's ``packed_dirs`` list.
 
-        Such tarballs are binary and so would otherwise be removed by the
-        cleaner, but they hold collected data the user asked to retain, so the
-        caller keeps them in the archive instead. Tarballs not listed in the
-        manifest are ordinary collected files and are left to the normal
-        removal logic.
+        Such a tarball holds collected data the user asked to retain, so it
+        is unpacked, cleaned and packed again, see ``unpack_dirs()``; one
+        still packed when it is classified could not be unpacked. Tarballs
+        not listed in the manifest are ordinary collected files and are
+        left to the normal removal logic.
 
         :param rel_name:    Path of the file relative to the archive root
         :type rel_name:     ``str``
