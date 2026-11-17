@@ -15,6 +15,8 @@ import logging
 import math
 import re
 
+from sos.cleaner.mapfile import without_identities
+
 
 soslog = logging.getLogger('sos')
 
@@ -64,6 +66,17 @@ class LineTokens():
             return tokens
 
 
+def has_prefix_length(item):
+    """Whether ``item`` is written with a prefix length, as a network is,
+    for the allocation steps of the address maps."""
+    return '/' in item
+
+
+def no_prefix_length(item):
+    """Whether ``item`` is written without a prefix length."""
+    return '/' not in item
+
+
 class OccupiedRanges():
     """For the address maps: the integer ranges of fake addresses taken,
     kept in ``self._occupied`` as sorted ``(start, end)`` pairs that never
@@ -105,10 +118,24 @@ class SoSMap():
     # items the user named, which are obfuscated however short they are;
     # see too_short()
     given_items = frozenset()
+    # items, in lower case, given no value and kept as written, see keep()
+    kept_names = frozenset()
+    # the steps in which an allocation round takes the map's candidates,
+    # as (rank, test, order), see scan.allocation_order(): every map's are
+    # taken by rank, each candidate passing the test, by the order and then
+    # where it was first seen. A map that declares none is taken after all
+    # that do, by map key, by where each was first seen
+    allocation_steps = ()
     match_full_words_only = False
     # When True, also treat special escape sequences as word boundaries:
     # %XX (percent+2hexdigits), #[0-9]{3} (hash+3decimal), B(;\d+)+m (ANSI seq)
     strict_tokenisation = False
+    # whether the files a prepper reads for this map are left to pass one,
+    # which scans them with the rest, rather than given their values in a
+    # round of their own: for a map whose parser finds the same items
+    # whatever the map holds, and whose values hold only as one round
+    # places them, see Prepping.prepare_archive()
+    prep_in_pass_one = False
     # When True, use set-based token lookup instead of compiled_search regex
     # for the pre-filter in _parse_line_with_compiled_regexes.
     # Suitable for parsers with simple word items (username, keyword).
@@ -242,7 +269,7 @@ class SoSMap():
                 return
             section = upgraded
         try:
-            self.load_config(section['entries'], section)
+            self.load_config(self._own_entries(section['entries']), section)
         except Exception as err:  # pylint: disable=broad-except
             # an entry this map cannot read, as in a file edited by hand.
             # Start again empty: what was loaded before it may be half of
@@ -251,6 +278,15 @@ class SoSMap():
                                 strict_tokenisation=self.strict_tokenisation)
             self._discard_section(
                 f"unreadable entry: {type(err).__name__}: {err}")
+
+    def _own_entries(self, entries):
+        """``entries`` without those that give an item itself, which are
+        dropped with a warning, so that each such item is given a value."""
+        kept, dropped = without_identities(entries)
+        for item in dropped:
+            soslog.warning(f"[cleaner] the mapping file gives {self.cname} "
+                           f"'{item}' as its own obfuscation; not using it")
+        return kept
 
     def _discard_section(self, reason):
         self.section_discarded = True
@@ -312,6 +348,47 @@ class SoSMap():
             if re.match(skip, item, re.I):
                 return True
         return False
+
+    def add_item(self, item, kind=None):
+        """Give ``item`` its value as an item of ``kind``, which a prepper
+        said it is, or as a plain item. The base map has no kinds of item,
+        and refuses one.
+
+        :raises ValueError: for a kind the map has none of
+        """
+        if kind is not None:
+            raise ValueError(f"{self.cname} has no items of kind '{kind}'")
+        return self.add(item)
+
+    @staticmethod
+    def merge_entry(theirs, ours):  # pylint: disable=unused-argument
+        """The entry to keep for a key both ``theirs``, the section that
+        wins, and ``ours`` hold, see ``merge_section()``: theirs. Writing
+        the mapping file, what is on disk wins; folding another run's
+        entries in, what this run holds does. A map whose entries hold
+        entries of their own merges them.
+        """
+        return theirs
+
+    def keep(self, items):
+        """Give ``items``, in lower case, no value in any case, and keep
+        them as written where they stand. The base map keeps nothing so,
+        and refuses any.
+
+        :raises ValueError: when ``items`` holds any
+        """
+        if items:
+            raise ValueError(f"{self.cname} keeps no items as written")
+
+    def implied_items(self, item):  # pylint: disable=unused-argument
+        """The items that giving ``item`` its value gives a value as well,
+        which an allocation round takes as candidates of their own, placed
+        by its steps, see ``AllocationRounds.allocate()``. The base map
+        has none.
+
+        :rtype:     ``tuple``
+        """
+        return ()
 
     def mark_known(self, items):
         """Take ``items`` as names the preppers found to be real in the
@@ -398,6 +475,14 @@ class SoSMap():
         if section.get('version') != self.version:
             raise ValueError(f"section version {section.get('version')!r} "
                              f"does not match map version {self.version}")
+        if not isinstance(section.get('entries'), dict):
+            raise ValueError('malformed section')
+        # only what this run does not hold: the rest it loaded or gave
+        entries = self.new_entries(
+            without_identities(section['entries'])[0])
+        if not entries:
+            return 0
+        section = dict(section, entries=entries)
         # a load that would fail on a new map would fail half way on this
         pumped = type(self)(self._static_regex,
                             strict_tokenisation=self.strict_tokenisation,
@@ -405,13 +490,23 @@ class SoSMap():
         if pumped.section_discarded:
             raise ValueError(pumped.section_error)
         count = len(self.dataset)
-        self.load_config(section['entries'], section)
+        self.load_config(entries, section)
         self.__dict__.pop('_lookup_tables', None)
         gained = list(itertools.islice(self.dataset, count, None))
         if self.compile_regexes:
             for item in gained:
                 self.add_regex_item(item)
         return len(gained)
+
+    def new_entries(self, entries):
+        """Of ``entries``, a section's, those this map does not hold as
+        they are. Maps whose entries are not their dataset's items
+        override this.
+
+        :rtype:     ``dict``
+        """
+        return {item: value for item, value in entries.items()
+                if item not in self.dataset or self.dataset[item] != value}
 
     def validate_item(self, item):  # pylint: disable=unused-argument
         """Whether ``item`` parses as this map's kind of item, by the same
@@ -905,6 +1000,20 @@ class SoSMap():
         if item not in self.dataset:
             return self.add(item)
         return self.dataset[item]
+
+    def late_items(self, items):  # pylint: disable=unused-argument
+        """Of ``items``, given values after pass two of a report began,
+        those the reports cleaned before may hold as written. None, for
+        the base map: its parser finds an item wherever it stands, so pass
+        one of an earlier report would have found it there.
+
+        :rtype:     ``list``
+        """
+        return []
+
+    def candidate_in_name(self, item):
+        """``candidate()`` for a match in a file or directory name."""
+        return self.candidate(item)
 
     def candidate(self, item):
         """The item ``get(item)`` would allocate a value for, in the form

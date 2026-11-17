@@ -53,6 +53,8 @@ class SoSMacMap(SoSMap):
     mac6_template = '53:4f:53:ff:fe:%s:%s:%s'
     mac6_quad_template = '534f:53ff:fe%s:%s%s'
     compile_regexes = False
+    # after the address and host maps, by where each was first seen
+    allocation_steps = ((70, None, None),)
 
     # the forms sanitize_item() handles, in the order it tries them: 64-bit
     # MM:MM:MM:FF:FE:SS:SS:SS, 64-bit MMMM:MMFF:FESS:SSSS, then 48-bit

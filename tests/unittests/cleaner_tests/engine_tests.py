@@ -24,7 +24,6 @@ from os.path import join
 from unittest import mock
 
 import sos.utilities
-from sos.cleaner import SoSCleaner
 from sos.cleaner.archives.members import FIRST_USER_ID
 from sos.cleaner.exceptions import CleanerFatalError
 from sos.cleaner.archives import MANIFEST
@@ -34,6 +33,7 @@ from sos.cleaner.mappings.ip_map import SoSIPMap
 from sos.cleaner.mappings.mac_map import SoSMacMap
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.engine.scan import SCAN
+from sos.cleaner.engine.pipeline import ArchiveRun
 from tests.unittests.cleaner_tests.cleaner_utils import _ArchiveFixture
 
 
@@ -134,7 +134,7 @@ class PassOneScanTests(_ArchiveFixture, unittest.TestCase):
 
 
 class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
-    """obfuscate_report() allocates everything pass one finds before pass
+    """Cleaning an archive allocates everything pass one finds before pass
     two, which only substitutes, so the output does not depend on which
     worker cleans which file, and anything pass two would have had to
     allocate is left as written and counted."""
@@ -148,11 +148,6 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         cleaner.generate_parser_item_regexes()
         self._clean_with(cleaner, root, keep_binary)
         return cleaner, {p.map_file_key: p.mapping for p in cleaner.parsers}
-
-    @staticmethod
-    def _read(path):
-        with open(path, encoding='utf-8') as f:
-            return f.read()
 
     def test_known_items_alone_are_substituted(self):
         workdir, root = self._fixture({
@@ -256,7 +251,7 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         })
         # pass one finds neither the address nor the directory name
         with mock.patch.object(SoSIPParser, 'scan_line', return_value=[]), \
-                mock.patch.object(SoSCleaner, 'scan_names'), \
+                mock.patch.object(ArchiveRun, 'scan_names'), \
                 self.assertLogs('sos', level='DEBUG') as logs:
             cleaner, maps = self._clean(workdir, root, jobs=2)
         self.assertNotIn('10.0.0.1', maps['ip_map'].dataset)
@@ -504,8 +499,11 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
                     before = f.read()
                 with mock.patch.object(SoSIPParser, 'parse_line',
                                        side_effect=err), \
+                        self.assertLogs('sos_ui', level='INFO') as logs, \
                         self.assertRaises(CleanerFatalError):
                     self._clean(workdir, root, jobs=1)
+                self.assertTrue(logs.output[-1].endswith(
+                    ' Obfuscation failed'), logs.output)
                 with open(join(root, 'var/log/garbage'), 'rb') as f:
                     self.assertEqual(f.read(), before)
 
@@ -705,7 +703,7 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
                        join(root, 'etc/remote-host'))
             cleaner, _ = self._clean(workdir, root, jobs=jobs)
             trees.append(self._tree_of(root))
-            sections.append(cleaner.compile_mapping_dict())
+            sections.append(cleaner.rounds.mapping_dict())
             self.assertEqual(self._misses(cleaner), [{}])
         self.assertEqual(trees[0], trees[1])
         self.assertEqual(sections[0], sections[1])

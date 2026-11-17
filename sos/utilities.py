@@ -61,9 +61,12 @@ recommended to install proper python3-magic package with the module.
 
 
 TIMEOUT_DEFAULT = 300
+# the names of the files file_is_certificate() reads
+CERTIFICATE_SUFFIXES = (".csr", ".crt", ".pem", ".key")
 
 __all__ = [
     'TIMEOUT_DEFAULT',
+    'CERTIFICATE_SUFFIXES',
     'ImporterHelper',
     'SoSTimeoutError',
     'TempFileUtil',
@@ -161,7 +164,7 @@ def file_is_certificate(fname):
                 'certificate' or 'certificaterequest', or ``None``
     :rtype:     ``string`` or ``None``
     """
-    if not fname.endswith((".csr", ".crt", ".pem", ".key")):
+    if not fname.endswith(CERTIFICATE_SUFFIXES):
         return None
     # a stray byte must not hide a key
     with open(fname, 'r', encoding='utf-8', errors='replace') as f:

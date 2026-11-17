@@ -13,6 +13,7 @@ import unittest
 from ipaddress import ip_address, ip_interface, ip_network
 from unittest import mock
 
+from sos.cleaner import SoSCleaner
 from sos.cleaner.mapfile import FORMAT, merge_section
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser
@@ -714,6 +715,42 @@ class MapBadItemTests(unittest.TestCase):
         self.assertNotIn('crashoverride', entries)
         self.assertEqual(entries, {'acidburn': 'obfuscatedword0'})
 
+    def test_an_identity_entry_in_the_mapping_file_is_dropped(self):
+        for _map, section, item in (
+                (SoSKeywordMap, {'version': 1, 'entries': {
+                    'crashoverride': 'crashoverride',
+                    'acidburn': 'obfuscatedword0'}}, 'crashoverride'),
+                (SoSIPv6Map, {'version': 1, 'entries': {
+                    '2001:db8:5::/64': {'obfuscated': '2001:db8:5::/64',
+                                        'hosts': {}},
+                    '2001:db8:6::/64': {
+                        'obfuscated': '534f:0:0:1::/64',
+                        'hosts': {'2001:db8:6::9': '2001:db8:6::9',
+                                  '2001:db8:6::7': '534f:0:0:1::1'}}}},
+                 '2001:db8:6::9')):
+            with self.subTest(map=_map.__name__):
+                with self.assertLogs('sos', level='WARNING') as logs:
+                    loaded = _map(config=section)
+                self.assertFalse(loaded.section_discarded)
+                self.assertTrue(any(item in line for line in logs.output))
+                self.assertNotEqual(loaded.get(item), item)
+                # nor is one taken in from another run
+                fresh = _map()
+                fresh.fold_in(section)
+                self.assertNotEqual(fresh.get(item), item)
+        ipv6 = SoSIPv6Map(config=section)
+        self.assertNotIn(ip_network('2001:db8:5::/64'), ipv6.networks)
+        self.assertEqual(ipv6.known('2001:db8:6::7'), '534f:0:0:1::1')
+
+    def test_a_merge_drops_identity_entries_of_either_side(self):
+        disk = {'version': 1, 'entries': {'crashoverride': 'crashoverride',
+                                          'cereal': 'obfuscatedword1'}}
+        ours = {'version': 1, 'entries': {'acidburn': 'acidburn',
+                                          'joey': 'obfuscatedword2'}}
+        self.assertEqual(merge_section(disk, ours)['entries'],
+                         {'cereal': 'obfuscatedword1',
+                          'joey': 'obfuscatedword2'})
+
 
 class AllocationFailureTests(unittest.TestCase):
     """A loaded value at the end of a range leaves the rest of it free,
@@ -863,6 +900,50 @@ class FoldInPlaceTests(unittest.TestCase):
         self.assertEqual((dict(mine.dataset), list(mine._occupied),
                           {k: list(v) for k, v in mine._children.items()}),
                          state)
+
+
+class MapHookTests(unittest.TestCase):
+    """What the cleaner once decided per map by its key, each map and
+    parser now says for itself."""
+
+    def test_only_a_map_that_keeps_names_takes_them(self):
+        users = SoSUsernameMap()
+        users.named = frozenset(['fedora'])
+        users.keep({'fedora', 'root'})
+        users.keep({'centos'})
+        self.assertEqual(users.kept_names, {'root', 'centos'})
+        self.assertEqual(users.add('root'), 'root')
+        SoSKeywordMap().keep(set())
+        with self.assertRaises(ValueError):
+            SoSKeywordMap().keep({'root'})
+
+    def test_owner_names_are_cleaned_by_the_parsers_that_say_so(self):
+        class OwnerBlindKeywordParser(SoSKeywordParser):
+            cleans_owner_names = False
+
+        for parser_cls, written in ((SoSKeywordParser, 'obfuscatedword0'),
+                                    (OwnerBlindKeywordParser, 'davinci')):
+            with self.subTest(parser=parser_cls.__name__):
+                words = parser_cls({})
+                words.mapping.add('davinci')
+                words.generate_item_regexes()
+                cleaner = mock.Mock(parsers=[words, SoSHostnameParser({})])
+                self.assertEqual(SoSCleaner.owner_name(cleaner, 'davinci'),
+                                 written)
+
+    def test_a_map_takes_only_the_kinds_of_item_it_has(self):
+        words = SoSKeywordMap()
+        self.assertEqual(words.add_item('ellingson'), 'obfuscatedword0')
+        with self.assertRaises(ValueError) as err:
+            words.add_item('example.com', 'domain')
+        self.assertIn("no items of kind 'domain'", str(err.exception))
+        self.assertNotIn('example.com', words.dataset)
+        hosts = SoSHostnameMap()
+        hosts.add_item('corp.example.com', 'domain')
+        self.assertEqual(hosts.dataset, {
+            'corp.example.com': 'obfuscateddomain0.com'})
+        self.assertRegex(hosts.add_item('gibson.corp.example.com'),
+                         r'^host0\.obfuscateddomain0\.com$')
 
 
 class _CountingMap(SoSMap):

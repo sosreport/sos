@@ -1100,6 +1100,73 @@ class SkippedFileTests(unittest.TestCase):
             f"ssl-build/{fqdn.replace('.', '_')}")
         self.assertEqual(parser.mapping.misses, {})
 
+    def test_names_joined_escaped_and_reversed(self):
+        parser = SoSHostnameParser(config={})
+        for domain in ('ellingson.com', 'plaguecorp.net'):
+            parser.mapping.add_item(domain, 'domain')
+        fqdn = parser.parse_line('razor-blade.ellingson.com')[0]
+        domain = parser.mapping.get('ellingson.com')
+        plague = parser.mapping.get('plaguecorp.net')
+        parser.mapping.freeze()
+        self.addCleanup(parser.mapping.thaw)
+        org, tld = domain.split('.')
+        for line, cleaned in (
+                # Kubernetes and OpenShift resource names
+                ('secret x-ellingson-com-tls',
+                 f"secret x-{org}-{tld}-tls"),
+                ('wildcard-apps-ellingson-com',
+                 f"wildcard-apps-{org}-{tld}"),
+                ('router-razor-blade-ellingson-com',
+                 f"router-{fqdn.replace('.', '-')}"),
+                # a pattern
+                (r'acl ^razor-blade\.ellingson\.com$',
+                 f"acl ^{fqdn.replace('.', chr(92) + '.')}$"),
+                # from the top-level domain
+                ('at com.ellingson.app.Main', f"at {tld}.{org}.app.Main"),
+                ('iqn.2021-08.net.plaguecorp:storage',
+                 f"iqn.2021-08.{'.'.join(reversed(plague.split('.')))}"
+                 ':storage'),
+                # in any case, and in a line that is not ASCII
+                ('at COM.Ellingson.App', f"at {tld}.{org}.App"),
+                ('at com.ellingson.été',
+                 f"at {tld}.{org}.été"),
+                # what is no name the map knows stays, as does the
+                # organization's label in no context of its own
+                ('my-net and example-com and x-com', 'my-net and '
+                 'example-com and x-com'),
+                ('com.example.app and org.ellingson',
+                 'com.example.app and org.ellingson')):
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line)[0], cleaned)
+        self.assertEqual(parser.mapping.misses, {})
+
+    def test_names_that_hold_an_underscore_are_found_whole(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add_item('ellingson.com', 'domain')
+        for name in ('cereal_01.ellingson.com', 'cereal_01'):
+            parser.mapping.add(name)
+        line = 'up cereal_01.ellingson.com, as CEREAL_01.ELLINGSON.COM'
+        # pass one finds nothing to give a value to
+        self.assertEqual(parser.scan_line(line), [])
+        parser.mapping.freeze()
+        self.addCleanup(parser.mapping.thaw)
+        fqdn = parser.mapping.get('cereal_01.ellingson.com')
+        self.assertEqual(parser.parse_line(line)[0],
+                         f"up {fqdn}, as {fqdn.upper()}")
+        self.assertEqual(parser.parse_line('ssh ip_cereal_01.ellingson.com')
+                         [0], 'ssh ip_cereal_01.ellingson.com'.replace(
+                             'cereal_01.ellingson.com', fqdn))
+        self.assertEqual(parser.mapping.misses, {})
+
+    def test_names_in_a_domain_of_one_label(self):
+        parser = SoSHostnameParser(config={})
+        for label in ('lan', 'com', 'local', 'uk'):
+            parser.mapping.add_item(label, 'domain')
+        line = ('razor.lan and nas01.lan.log; ipmitool lan print; '
+                'kubernetes.default.svc.cluster.local and ellingson.com')
+        self.assertEqual([item for item, _ in parser.scan_line(line)],
+                         ['razor.lan', 'nas01.lan'])
+
     def test_a_version_is_not_looked_up_as_an_address(self):
         parser = SoSIPParser(config={})
         # an RPM epoch, as a log has it, makes a version look like one

@@ -28,10 +28,6 @@ FORMAT = 2
 LOCK_TIMEOUT = 300
 LOCK_RETRY = 0.2
 
-# the sections the maps own, in the order they are written
-SECTION_ORDER = ('hostname_map', 'ip_map', 'ipv6_map', 'mac_map',
-                 'keyword_map', 'username_map')
-
 
 class MapFile:
     """One mapping file on disk.
@@ -279,10 +275,10 @@ class MapFile:
         """Write a format 2 file holding ``sections`` and every section read
         from disk that ``sections`` does not replace, so maps that did not
         run this time and sections no map claims are carried forward
-        verbatim. Known sections are written in ``SECTION_ORDER``, then the
-        rest in the order they were seen. The content is written to a
-        temporary file in the destination directory and renamed over the
-        target, so a reader never sees a partial file.
+        verbatim. ``sections`` are written in their order, the cleaner's
+        parsers', then the rest in the order they were read. The content
+        is written to a temporary file in the destination directory and
+        renamed over the target, so a reader never sees a partial file.
 
         :param sections:    ``{key: section}`` to write
         :type sections:     ``dict``
@@ -298,14 +294,9 @@ class MapFile:
         :rtype: ``str``
         """
         path = path or self.path
-        merged = dict(sections)
+        maps = dict(sections)
         for key, section in self.sections.items():
-            merged.setdefault(key, section)
-        maps = {}
-        for key in SECTION_ORDER:
-            if key in merged:
-                maps[key] = merged.pop(key)
-        maps.update(merged)
+            maps.setdefault(key, section)
         content = {'format': FORMAT, 'maps': maps}
         content.update(extra or {})
         text = json.dumps(content, indent=4)
@@ -429,7 +420,7 @@ class MapFile:
         _give(fd, ellingson, owner=False)
 
     @contextlib.contextmanager
-    def round(self, export):
+    def round(self, export, merge_entry=None):
         """An allocation round: hold the sidecar lock, read the file as
         other runs have left it and yield its sections, then merge what
         ``export()`` returns into them and write the result before the lock
@@ -440,6 +431,10 @@ class MapFile:
         :param export:  Called at the end for ``{key: section}`` this run
                         holds
         :type export:   callable
+
+        :param merge_entry: By section key, how its map merges an entry
+                            both hold, see ``merge_section()``
+        :type merge_entry:  ``dict``
 
         :raises OSError: when the file's directory or lock cannot be made,
                          or the file is of a newer format or could not be
@@ -485,20 +480,24 @@ class MapFile:
                 theirs = disk.section(key)
                 if key in self.replaced and theirs == self.replaced[key]:
                     theirs = None
-                merged[key] = merge_section(theirs, section)
+                merged[key] = merge_section(
+                    theirs, section, (merge_entry or {}).get(key))
             disk.write(merged)
 
-    def commit(self, sections):
+    def commit(self, sections, merge_entry=None):
         """Merge ``sections`` into the file in a round that allocates
         nothing.
 
         :param sections:    ``{key: section}`` this run holds
         :type sections:     ``dict``
 
+        :param merge_entry: As ``round()`` takes it
+        :type merge_entry:  ``dict``
+
         :returns: The path written
         :rtype: ``str``
         """
-        with self.round(lambda: sections):
+        with self.round(lambda: sections, merge_entry):
             pass
         return self.path
 
@@ -515,17 +514,53 @@ def _give(fd, model, owner=True):
             _give(fd, model, owner=False)
 
 
-def merge_section(theirs, ours):
+def without_identities(entries):
+    """``entries`` of a section without those that give an item itself:
+    a flat entry whose value is its key, a network entry, as the IPv6 map
+    writes one, whose obfuscated network is its own, and a host of a
+    network entry that is its own value. Such an entry would mark a real
+    item as safe for every run that loads it.
+
+    :returns:   The entries kept, and the items of those dropped
+    :rtype:     ``tuple`` of ``dict`` and ``list``
+    """
+    kept = {}
+    dropped = []
+    for key, value in entries.items():
+        if value == key:
+            dropped.append(key)
+            continue
+        if isinstance(value, dict) and value.get('obfuscated') == key:
+            dropped.append(key)
+            continue
+        if isinstance(value, dict) and isinstance(value.get('hosts'), dict):
+            hosts = {host: fake for host, fake in value['hosts'].items()
+                     if host != fake}
+            if len(hosts) != len(value['hosts']):
+                dropped.extend(host for host in value['hosts']
+                               if host not in hosts)
+                value = dict(value, hosts=hosts)
+        kept[key] = value
+    return kept, dropped
+
+
+def merge_section(theirs, ours, merge_entry=None):
     """Merge two copies of one map's section without overwriting any key
-    ``theirs`` holds. Entries ``ours`` alone has are added; an IPv6 network
-    both hold under the same obfuscated value merges its hosts the same
-    way; list container keys, such as the IPv4 ``fallback``, are joined.
-    A section of another version cannot be merged and ``ours`` is used.
+    ``theirs`` holds. Entries ``ours`` alone has are added; an entry both
+    hold is ``merge_entry(theirs, ours)``, as the map merges one, see
+    ``SoSMap.merge_entry()``, or theirs; list container keys, such as the
+    IPv4 ``fallback``, are joined. A section of another version cannot be
+    merged and ``ours`` is used.
 
-    :param theirs:  The section on disk, or None
-    :param ours:    The section this run holds
+    :param theirs:  The section that wins, or None: on a write the one on
+                    disk, and on a fold-in the one this run holds
+    :param ours:    The other section
 
-    :returns: The merged section
+    :param merge_entry: How the map merges an entry both hold
+    :type merge_entry:  callable
+
+    :returns: The merged section, which holds no entry that gives an item
+              itself, see ``without_identities()``
     :rtype: ``dict``
     """
     if not isinstance(theirs, dict) or \
@@ -540,14 +575,10 @@ def merge_section(theirs, ours):
             merged[key] = value + [v for v in ours[key] if v not in value]
         else:
             merged[key] = value
-    entries = dict(ours['entries'])
-    for key, value in theirs['entries'].items():
-        mine = entries.get(key)
-        if isinstance(value, dict) and isinstance(mine, dict) and \
-                value.get('obfuscated') == mine.get('obfuscated') and \
-                isinstance(value.get('hosts'), dict) and \
-                isinstance(mine.get('hosts'), dict):
-            value = dict(value, hosts={**mine['hosts'], **value['hosts']})
+    entries = without_identities(ours['entries'])[0]
+    for key, value in without_identities(theirs['entries'])[0].items():
+        if merge_entry is not None and key in entries:
+            value = merge_entry(value, entries[key])
         entries[key] = value
     merged['entries'] = entries
     return merged

@@ -22,8 +22,6 @@ import tarfile
 import tempfile
 import re
 
-# pylint: disable-next=no-name-in-module
-from concurrent.futures import ProcessPoolExecutor
 from pathlib import PurePosixPath
 from sos.cleaner.mappings import LineTokens
 from sos.cleaner.engine.scan import (CERTIFICATE, CLEANED, FAILED, KEEP,
@@ -31,6 +29,7 @@ from sos.cleaner.engine.scan import (CERTIFICATE, CLEANED, FAILED, KEEP,
                                      UNPARSED, FileAction)
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
 from sos.cleaner.archives.members import MemberLedger, member_parts
+from sos.cleaner.engine.workers import Children
 from sos.utilities import (file_is_binary, sos_get_command_output,
                            file_is_certificate, BlockXZFile)
 from sos import __version__
@@ -242,43 +241,59 @@ def _packed_members_ok(members, top):
 
 def extract_archive(archive_path, tmpdir):
     """Extract the tarball at ``archive_path`` under ``tmpdir``, safely,
-    see ``_make_safer_extract_filter()``.
+    see ``_make_safer_extract_filter()``, into a directory of its own, so
+    that two tarballs with one top directory, as nodes of a collect may
+    be, are never extracted into each other.
 
     :returns:   The path of its top directory, and the ledger of what its
                 members came with, read before extraction changes it
     :rtype:     ``tuple``, ``(str, MemberLedger)``
     """
     with tarfile.open(archive_path) as archive:
-        path = os.path.join(tmpdir, 'cleaner')
-        filt = _make_safer_extract_filter(path)
-        # Honored on 3.12+ (and 3.11.4+). Debian 12 ships 3.11.2, where
-        # this attribute is ignored; members must still be pre-filtered.
-        archive.extraction_filter = filt
+        base = os.path.join(tmpdir, 'cleaner')
+        os.makedirs(base, exist_ok=True)
+        path = tempfile.mkdtemp(prefix='extracted-', dir=base)
+        try:
+            return _extract_into(archive, path)
+        except BaseException:
+            # nothing of a tarball that could not be extracted is kept
+            shutil.rmtree(path, ignore_errors=True)
+            raise
 
-        top = _top_directory(archive.getmembers(),
-                             archive.name.split('/')[-1].split('.tar')[0])
-        # before the filter, which may change a member in place
-        ledger = MemberLedger.from_tar(archive.getmembers(), top)
-        not_root = os.getuid() != 0
-        members = []
-        for member in archive.getmembers():
-            member = filt(member, path)
-            if member is None:
-                continue
-            # Directories collected from the host may lack u+w or u+x
-            # permissions, preventing child members from being created during
-            # extract. The data filter already leaves a directory's mode
-            # unset (None), which creates it with default permissions.
-            if not_root and member.isdir() and member.mode is not None:
-                member.mode |= stat.S_IWUSR | stat.S_IXUSR
-            # tarfile.makedev() -> os.mknod() needs CAP_MKNOD. Drop device
-            # nodes for non-root rather than aborting the whole extract.
-            if not_root and member.isdev():
-                _warn_skip_member(member, "device node requires root")
-                continue
-            members.append(member)
-        archive.extractall(path, members=members)
-        return os.path.join(path, top), ledger
+
+def _extract_into(archive, path):
+    """Extract the open tarball ``archive`` into the directory ``path``,
+    see ``extract_archive()``.
+    """
+    filt = _make_safer_extract_filter(path)
+    # Honored on 3.12+ (and 3.11.4+). Debian 12 ships 3.11.2, where
+    # this attribute is ignored; members must still be pre-filtered.
+    archive.extraction_filter = filt
+
+    top = _top_directory(archive.getmembers(),
+                         archive.name.split('/')[-1].split('.tar')[0])
+    # before the filter, which may change a member in place
+    ledger = MemberLedger.from_tar(archive.getmembers(), top)
+    not_root = os.getuid() != 0
+    members = []
+    for member in archive.getmembers():
+        member = filt(member, path)
+        if member is None:
+            continue
+        # Directories collected from the host may lack u+w or u+x
+        # permissions, preventing child members from being created during
+        # extract. The data filter already leaves a directory's mode
+        # unset (None), which creates it with default permissions.
+        if not_root and member.isdir() and member.mode is not None:
+            member.mode |= stat.S_IWUSR | stat.S_IXUSR
+        # tarfile.makedev() -> os.mknod() needs CAP_MKNOD. Drop device
+        # nodes for non-root rather than aborting the whole extract.
+        if not_root and member.isdev():
+            _warn_skip_member(member, "device node requires root")
+            continue
+        members.append(member)
+    archive.extractall(path, members=members)
+    return os.path.join(path, top), ledger
 
 
 class SoSObfuscationArchive():
@@ -317,6 +332,7 @@ class SoSObfuscationArchive():
         # path they had before cleaning
         self.unpacked_dirs = []
         self.is_extracted = False
+        self.extraction_dir = None
         self._load_self()
         self.archive_root = ''
         self.keep_binary_files = keep_binary_files
@@ -465,7 +481,7 @@ class SoSObfuscationArchive():
         what is written back to the member it was made from. ``parent`` is
         the path the directory had before cleaning, or, if ``current``, the
         one it has now. A worker's renames are sent to the parent, see
-        ``SoSCleaner._end_pass_two()``.
+        ``ArchiveRun.end_pass_two()``.
         """
         if new_name == old_name:
             return
@@ -1029,6 +1045,10 @@ class SoSObfuscationArchive():
                 self.report_msg("Extracting...")
             try:
                 extracted = self.extract_self()
+            except CleanerFatalError as err:
+                raise CleanerFatalError(
+                    f"could not extract {self.archive_name}: {err}"
+                ) from err
             except Exception as err:
                 if system_failure(err):
                     raise CleanerFatalError(
@@ -1055,6 +1075,8 @@ class SoSObfuscationArchive():
         """
         if path is not None:
             self.extracted_path = path
+            # made for it alone by extract_archive()
+            self.extraction_dir = os.path.dirname(path)
             self.is_extracted = True
             self.tarobj = None    # we can't pickle this & not further needed
         else:
@@ -1325,15 +1347,25 @@ class SoSObfuscationArchive():
             else:
                 shutil.rmtree(self.extracted_path)
 
+    def remove_extraction_dir(self):
+        """Remove the directory ``extract_archive()`` made for the tarball,
+        with whatever is left in it, as a tarball packed part way.
+        """
+        where = self.extraction_dir
+        if where and os.path.dirname(where) == \
+                os.path.join(self.tmpdir, 'cleaner'):
+            shutil.rmtree(where, ignore_errors=True)
+        self.extraction_dir = None
+
     def extract_self(self):
         """Extract an archive into our tmpdir so that we may inspect it or
-        iterate through its contents for obfuscation
-        """
+        iterate through its contents for obfuscation, in a child process
+        that a cancel or a SIGTERM stops at once, see ``Children.run()``.
 
-        with ProcessPoolExecutor(1) as _pool:
-            _path_future = _pool.submit(extract_archive,
-                                        self.archive_path, self.tmpdir)
-            return _path_future.result()
+        :returns:   What ``extract_archive()`` returns
+        """
+        return Children().run(extract_archive,
+                              (self.archive_path, self.tmpdir))
 
     def get_symlinks(self):
         """Iterator for a list of symlinks in the archive"""

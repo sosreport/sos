@@ -10,6 +10,7 @@
 
 import re
 
+from sos.cleaner.mappings.username_map import bare_name
 from sos.cleaner.preppers import SoSPrepper
 
 
@@ -99,12 +100,13 @@ class UsernamePrepper(SoSPrepper):
         # the os-release ID and ID_LIKE values of every archive read
         self.os_names = set()
 
-    @staticmethod
-    def bare_name(name):
-        """The login name alone of ``name``: 'dade' for both
-        'dade@ellingson.com' and 'ELLINGSON\\dade'.
+    bare_name = staticmethod(bare_name)
+
+    def kept_items(self):
+        """The accounts of the system, and the names the os-release files
+        of the archives read so far give the OS.
         """
-        return name.split('\\')[-1].split('@')[0]
+        return {'username': set(self.skip_list) | self.os_names}
 
     def read_os_names(self, archive):
         """Add to ``os_names`` the IDs ``archive``'s os-release gives."""

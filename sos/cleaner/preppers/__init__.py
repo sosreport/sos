@@ -11,6 +11,8 @@
 import logging
 import re
 
+from collections import defaultdict
+
 
 class SoSPrepper():
     """
@@ -39,13 +41,14 @@ class SoSPrepper():
     Finally, a `regex_items` dict is available for storing individual regex
     items for parsers that rely on them. These items will be added after all
     files and other individual items are handled. This dict has keys set to
-    parser/mapping names, and the values should be sets of items, so preppers
-    should add to them like so:
+    parser/mapping names, and the values are sets of items, made on first
+    use, so preppers should add to them like so:
 
         self.regex_items['hostname'].add('myhostname')
 
     Of the items a prepper gives a map, those in its set of `domains` are
-    domains, which the map loads whole rather than as names in a domain:
+    domains, which the map loads whole rather than as names in a domain,
+    see `item_kinds()`:
 
         self.domains['hostname'].add('example.com')
     """
@@ -60,17 +63,8 @@ class SoSPrepper():
     ]
 
     def __init__(self, options):
-        self.regex_items = {
-            'hostname': set(),
-            'ip': set(),
-            'ipv6': set(),
-            'keyword': set(),
-            'mac': set(),
-            'username': set()
-        }
-        self.domains = {
-            'hostname': set()
-        }
+        self.regex_items = defaultdict(set)
+        self.domains = defaultdict(set)
         self.opts = options
         self.soslog = logging.getLogger('sos')
         self.ui_log = logging.getLogger('sos_ui')
@@ -156,6 +150,27 @@ class SoSPrepper():
                 key, value = [x.strip() for x in line.split('=', 1)]
                 if key.lower() in keys:
                     yield value
+
+    def item_kinds(self, parser):
+        """The kind of each item this prepper gives the map of ``parser``
+        that is not a plain item, see ``SoSMap.add_item()``: 'domain' for
+        those in its set of ``domains``.
+
+        :param parser: The _name_ of the parser the items are for
+        :type parser:  ``str``
+
+        :rtype:     ``{item: kind}``
+        """
+        return {item: 'domain' for item in self.domains.get(parser, ())}
+
+    def kept_items(self):
+        """The items, in lower case, the map of each kind is to give no
+        value and keep as written, see ``SoSMap.keep()``. The base prepper
+        keeps none.
+
+        :rtype:     ``{parser kind: set}``
+        """
+        return {}
 
     def get_audit_items(self, line):
         """The items one line of the audit log gives this prepper's map:
