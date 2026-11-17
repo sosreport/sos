@@ -7,11 +7,14 @@
 # See the LICENSE file in the source distribution for further information.
 
 import re
+import shutil
+import tempfile
 import unittest
 from ipaddress import ip_address, ip_interface, ip_network
 from unittest import mock
 
-from sos.cleaner.mapfile import FORMAT
+from sos.cleaner.mapfile import FORMAT, merge_section
+from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
 from sos.cleaner.parsers.keyword_parser import SoSKeywordParser
@@ -22,7 +25,10 @@ from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.mappings.username_map import SoSUsernameMap
-from tests.unittests.cleaner_tests.cleaner_utils import _fold_in
+from sos.cleaner.mappings import LineTokens, SoSMap
+from sos.cleaner.parsers import SoSCleanerParser, _moved_spans
+from tests.unittests.cleaner_tests.cleaner_utils import (_fold_in,
+                                                         _in_place_cleaner)
 
 
 class CleanerMapTests(unittest.TestCase):
@@ -321,7 +327,9 @@ class CleanerMapTests(unittest.TestCase):
     def test_hostname_dotted_regex_item_escaping(self):
         reg = self.host_map.get_regex_result('192.168.7.100')
         self.assertTrue(reg.search('ping 192.168.7.100 ok'))
-        self.assertTrue(reg.search('ping 192_168_7_100 ok'))
+        # a name joined with '_' is looked up instead, see
+        # SkippedFileTests.test_names_joined_with_underscores
+        self.assertFalse(reg.search('ping 192_168_7_100 ok'))
         self.assertFalse(reg.search('ping 192x168x7x100 ok'))
 
     def test_hostname_counter_numeric_sort(self):
@@ -467,22 +475,13 @@ class MapSectionTests(unittest.TestCase):
                 # allocates as a new one does
                 fresh = map_cls()
                 self.assertEqual(loaded.dataset, {})
-                self.assertEqual(loaded.values, set())
+                self.assertEqual(loaded.values, {})
                 self.assertEqual(loaded.export_section(),
                                  fresh.export_section())
                 for item in ('10.73.1.0/24', '10.73.1.5', 'fd73:2::9',
                              'zerocool.example.com', 'de:ad:be:ef:ca:fe',
                              'cereal'):
                     self.assertEqual(loaded.add(item), fresh.add(item))
-
-    def test_rebuilt_refuses_a_section_it_cannot_load(self):
-        ip_map = SoSIPMap()
-        ip_map.get('10.73.1.0/24')
-        section = ip_map.export_section()
-        section['entries']['10.73.2.0/24'] = None
-        with self.assertRaises(ValueError) as err:
-            ip_map.rebuilt(section)
-        self.assertIn('unreadable entry', str(err.exception))
 
     def test_map_section_upgrade_hook_migrates(self):
         class UpgradingKeywordMap(SoSKeywordMap):
@@ -714,6 +713,339 @@ class MapBadItemTests(unittest.TestCase):
         self.assertIn('crashoverride', logs.output[0])
         self.assertNotIn('crashoverride', entries)
         self.assertEqual(entries, {'acidburn': 'obfuscatedword0'})
+
+
+class AllocationFailureTests(unittest.TestCase):
+    """A loaded value at the end of a range leaves the rest of it free,
+    and an item that cannot be given a value all the same is left as
+    written, counted and named, never silently."""
+
+    def test_a_loaded_value_at_the_end_of_a_range_leaves_its_start(self):
+        ip_map = SoSIPMap()
+        ip_map.load_config({'10.9.9.9': '99.255.255.254'}, {})
+        self.assertEqual(ip_map.get('10.1.1.1'), '98.0.0.1')
+        mac_map = SoSMacMap()
+        mac_map.load_config({'aa:bb:cc:dd:ee:ff': '53:4f:53:ff:ff:ff'}, {})
+        self.assertEqual(mac_map.get('aa:bb:cc:dd:ee:01'),
+                         '53:4f:53:00:00:01')
+        self.assertEqual(ip_map.unallocated, {})
+        self.assertEqual(mac_map.unallocated, {})
+
+    def test_an_item_with_no_value_left_is_counted(self):
+        ip_map = SoSIPMap()
+        with mock.patch('sos.cleaner.mappings.ip_map.SINGLE_END',
+                        int(ip_address('98.0.0.3'))):
+            given = [ip_map.get(f'10.0.0.{n}') for n in range(1, 4)]
+            self.assertEqual(given, ['98.0.0.1', '98.0.0.2', '98.0.0.3'])
+            self.assertEqual(ip_map.get('10.0.0.4'), '10.0.0.4')
+            self.assertEqual(ip_map.get('10.0.0.4'), '10.0.0.4')
+        self.assertEqual(list(ip_map.unallocated), ['10.0.0.4'])
+        self.assertIn('IPv4PoolExhausted', ip_map.unallocated['10.0.0.4'])
+        self.assertNotIn('10.0.0.4', ip_map.dataset)
+
+    def test_an_item_left_without_a_value_makes_the_run_incomplete(self):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        cleaner, parsers = _in_place_cleaner(self, workdir, start=False,
+                                             quiet=True)
+        self.assertFalse(cleaner.incomplete)
+        mac_map = parsers['mac_map'].mapping
+        with mock.patch.object(SoSMacMap, 'sanitize_item',
+                               side_effect=RuntimeError('out of hextets')):
+            self.assertEqual(mac_map.get('aa:bb:cc:dd:ee:01'),
+                             'aa:bb:cc:dd:ee:01')
+        self.assertTrue(cleaner.incomplete)
+        self.assertIn('1 items could not be given an obfuscated value and '
+                      'were left as written wherever they stand: '
+                      'aa:bb:cc:dd:ee:01.', cleaner.incomplete_msg())
+        # taken into the map another run's entries rebuild
+        mac_map.fold_in({'version': 1, 'entries': {
+            'aa:bb:cc:dd:ee:02': '53:4f:53:00:00:09'}})
+        self.assertIn('aa:bb:cc:dd:ee:01', cleaner.unallocated)
+
+
+class FoldInPlaceTests(unittest.TestCase):
+    """Another run's entries are loaded onto a map as it stands: the map
+    keeps all it held and set, and allocates from there as a map loaded
+    from the merged section would."""
+
+    def test_a_domain_loaded_while_a_round_opens_stays_a_domain(self):
+        hosts = SoSHostnameParser({}).mapping
+        hosts.add_domain('example.com')
+
+        def round_opens():
+            # another run committed an entry since this run read the file
+            held = hosts.export_section()
+            hosts.fold_in(merge_section(held, {
+                'version': held['version'],
+                'entries': dict(held['entries'], **{
+                    'zerocool.org': 'obfuscateddomain7.org'})}))
+
+        hosts.before_allocate = round_opens
+        hosts.add_domain('corp.example.com')
+        self.assertEqual(hosts.dataset['zerocool.org'],
+                         'obfuscateddomain7.org')
+        self.assertEqual(hosts.dataset['corp.example.com'],
+                         'obfuscateddomain8.com')
+        # no host 'corp', which would be replaced wherever it stands
+        self.assertNotIn('corp', hosts.dataset)
+
+    def test_a_folded_map_allocates_as_a_loaded_one(self):
+        cases = [
+            (SoSIPMap, ['10.73.1.0/24', '10.73.1.5', '192.168.9.9'],
+             ['10.80.0.0/16', '10.80.3.4', '172.16.5.5'],
+             ['10.73.1.6', '10.90.0.0/24', '10.90.0.7', '192.168.9.10',
+              '10.80.3.5']),
+            (SoSIPv6Map, ['fd73:2::/64', 'fd73:2::5', '2001:db8:9::9'],
+             ['2001:db8:1::/64', '2001:db8:1::9', 'fd73:3::1'],
+             ['fd73:2::6', 'fd73:4::/64', '2001:db8:7::1', '2001:db8:1::a']),
+            (SoSHostnameMap, ['gibson.example.com', 'plague.example.com'],
+             ['cereal.example.com', 'nikon.ellingson.example.com'],
+             ['joey.example.com', 'razor.ellingson.example.com',
+              'blade.example.com']),
+            (SoSMacMap, ['52:54:00:12:34:56'], ['52:54:00:ab:cd:ef'],
+             ['52:54:00:00:00:01', '52:54:00:ab:cd:ef']),
+            (SoSKeywordMap, ['ellingson'], ['davinci'], ['gibson', 'davinci']),
+            (SoSUsernameMap, ['zerocool'], ['acidburn'],
+             ['cereal', 'acidburn']),
+        ]
+        for cls, ours, theirs, after in cases:
+            with self.subTest(map=cls.__name__):
+                mine = cls()
+                if cls is SoSHostnameMap:
+                    mine.add_domain('example.com')
+                for item in ours:
+                    mine.get(item)
+                # the other run reads what this one committed, then gives
+                # its own items values
+                other = cls(config=mine.export_section())
+                for item in theirs:
+                    other.get(item)
+                merged = merge_section(mine.export_section(),
+                                       other.export_section())
+                before = set(mine.dataset)
+                gained = mine.fold_in(merged)
+                loaded = cls(config=merged)
+                self.assertTrue(gained)
+                self.assertEqual(gained, len(set(mine.dataset) - before))
+                self.assertEqual(set(mine.dataset), set(loaded.dataset))
+                self.assertEqual([mine.get(item) for item in after],
+                                 [loaded.get(item) for item in after])
+                self.assertEqual(mine.unallocated, {})
+
+    def test_a_nested_network_another_run_placed_is_folded_in(self):
+        mine = SoSIPMap()
+        parent = ip_network(mine.get('10.20.0.0/16'))
+        other = SoSIPMap(config=mine.export_section())
+        child = ip_network(other.get('10.20.5.0/24'))
+        self.assertTrue(child.subnet_of(parent))
+        _fold_in(mine, other)
+        loaded = SoSIPMap(config=mine.export_section())
+        for item in ('10.20.9.0/24', '10.20.0.7', '10.20.5.9', '10.20.0.8'):
+            self.assertEqual(mine.get(item), loaded.get(item))
+        # no host of the parent is given an address in the child's block
+        hosts = [ip_address(mine.get(f'10.20.0.{n}')) for n in range(9, 40)]
+        self.assertFalse([host for host in hosts if host in child])
+        self.assertEqual(mine.unallocated, {})
+
+    def test_folding_in_the_same_section_twice_gains_nothing(self):
+        mine = SoSIPMap()
+        mine.get('10.20.0.0/16')
+        other = SoSIPMap(config=mine.export_section())
+        other.get('10.20.5.0/24')
+        other.get('10.30.0.1')
+        merged = merge_section(mine.export_section(),
+                               other.export_section())
+        self.assertEqual(mine.fold_in(merged), 2)
+        state = (dict(mine.dataset), list(mine._occupied),
+                 {k: list(v) for k, v in mine._children.items()})
+        self.assertEqual(mine.fold_in(merged), 0)
+        self.assertEqual((dict(mine.dataset), list(mine._occupied),
+                          {k: list(v) for k, v in mine._children.items()}),
+                         state)
+
+
+class _CountingMap(SoSMap):
+    """serialN for each item, counting from 0 whatever a mapping file
+    holds, as a map without its own load_config() would"""
+
+    def __init__(self, *args, **kwargs):
+        self.count = 0
+        super().__init__(*args, **kwargs)
+
+    def sanitize_item(self, item):
+        value = f"serial{self.count}"
+        self.count += 1
+        return value
+
+
+class MapRuleTests(unittest.TestCase):
+    """The base classes hold every parser and map to what the cleaner
+    relies on: a parser has a map of its own, and no value is the item
+    itself, a real item or another item's value. An item refused a value
+    is left as written and counted, so the run exits 3 and names it."""
+
+    def test_a_parser_without_a_map_class_is_refused(self):
+        class SerialParser(SoSCleanerParser):
+            name = 'Serial Parser'
+            regex_pattern = re.compile(r'\b(SN-[A-Z0-9]{8})\b')
+            map_file_key = 'serial_map'
+
+        with self.assertRaises(TypeError):
+            SerialParser({})
+
+    def test_a_map_with_no_values_to_give_counts_the_item(self):
+        # pylint: disable-next=abstract-method
+        class NoValues(SoSMap):
+            pass
+
+        no_values = NoValues()
+        self.assertEqual(no_values.get('SN-7G4K2Q9X'), 'SN-7G4K2Q9X')
+        self.assertIn('NotImplementedError',
+                      no_values.unallocated['SN-7G4K2Q9X'])
+        self.assertEqual(no_values.dataset, {})
+
+    def test_a_value_that_is_the_item_is_refused(self):
+        class Same(SoSMap):
+            def sanitize_item(self, item):
+                return item
+
+        same = Same()
+        self.assertEqual(same.get('SN-7G4K2Q9X'), 'SN-7G4K2Q9X')
+        self.assertIn('the item itself', same.unallocated['SN-7G4K2Q9X'])
+        self.assertEqual(same.export_entries(), {})
+
+    def test_a_count_a_load_did_not_carry_on_is_refused(self):
+        serials = _CountingMap(config={'version': 1, 'entries': {
+            'SN-7G4K2Q9X': 'serial0'}})
+        self.assertEqual(serials.get('SN-AAAAAAAA'), 'SN-AAAAAAAA')
+        self.assertIn('another item holds it already',
+                      serials.unallocated['SN-AAAAAAAA'])
+        self.assertNotIn('SN-AAAAAAAA', serials.dataset)
+        # the next count is free
+        self.assertEqual(serials.get('SN-BBBBBBBB'), 'serial1')
+
+    def test_a_value_that_is_a_real_item_is_refused(self):
+        serials = _CountingMap()
+        serials.reserve(['serial0'])
+        self.assertEqual(serials.get('SN-7G4K2Q9X'), 'SN-7G4K2Q9X')
+        self.assertIn('a real item', serials.unallocated['SN-7G4K2Q9X'])
+
+    def test_names_cut_short_share_the_domains_unknown_value(self):
+        names = SoSHostnameMap()
+        names.add_domain('example.com')
+        shared = names.get('mx.example.com')
+        self.assertEqual(shared, 'unknown.obfuscateddomain0.com')
+        self.assertEqual(names.get('ns.example.com'), shared)
+        self.assertEqual(names.unallocated, {})
+        self.assertEqual(names.get('example.com'), 'obfuscateddomain0.com')
+
+    def test_a_refused_name_leaves_no_entry(self):
+        names = SoSHostnameMap()
+        names.add_domain('example.com')
+        names.reserve(['unknown.obfuscateddomain0.com'])
+        self.assertEqual(names.get('ns.example.com'), 'ns.example.com')
+        self.assertIn('a real item', names.unallocated['ns.example.com'])
+        self.assertNotIn('ns.example.com', names.dataset)
+        self.assertNotIn('ns.example.com', names.export_entries())
+
+
+class ValueEqualItemTests(unittest.TestCase):
+    """In a report sos clean has not cleaned, an item equal to a value is
+    a real item and is given its own value, while the values a parser
+    writes in a line are not looked at again. In one it has cleaned, the
+    item is taken for the value and left as written."""
+
+    @staticmethod
+    def _frozen(parser, line, real):
+        parser.mapping.values_real = real
+        parser.mapping.freeze()
+        try:
+            return (parser.parse_line(line, LineTokens(line))[0],
+                    dict(parser.mapping.misses))
+        finally:
+            parser.mapping.thaw()
+
+    def test_an_address_equal_to_a_value_gets_its_own(self):
+        for parser, real in ((SoSIPParser(config={}), '10.0.0.1'),
+                             (SoSIPv6Parser(config={}), '2001:db8:1::5'),
+                             (SoSMacParser(config={}), '52:54:00:12:34:56')):
+            with self.subTest(parser=parser.name):
+                with parser.mapping.values_as_real():
+                    fake = parser.mapping.get(real)
+                    own = parser.mapping.get(fake)
+                self.assertNotIn(own, (real, fake))
+                line = f"from {real} to {fake} and {real}"
+                self.assertEqual(self._frozen(parser, line, True),
+                                 (f"from {fake} to {own} and {fake}", {}))
+                self.assertEqual(self._frozen(parser, line, False),
+                                 (f"from {fake} to {fake} and {fake}", {}))
+
+    def test_a_value_in_another_form_is_left_only_where_cleaned(self):
+        ip_parser = SoSIPParser(config={})
+        mac_parser = SoSMacParser(config={})
+        with ip_parser.mapping.values_as_real(), \
+                mac_parser.mapping.values_as_real():
+            fake = ip_parser.mapping.get('10.0.0.1')
+            own = ip_parser.mapping.get(fake)
+            fake_mac = mac_parser.mapping.get('52:54:00:12:34:56')
+            own_mac = mac_parser.mapping.get(fake_mac)
+
+        def little(address):
+            return bytes(int(part) for part in
+                         address.split('.'))[::-1].hex().upper()
+
+        tcp = ('   3: {}:A08C 0A000062:0050 06 00000000:00000000 '
+               '03:000000AA 00000000     0        0 0 3 0000000089e0ced8')
+        name = 'E: ID_NET_NAME_MAC=enx{}'
+        for parser, line, cleaned in (
+                (ip_parser, tcp.format(little(fake)),
+                 tcp.format(little(own))),
+                (mac_parser, name.format(fake_mac.replace(':', '')),
+                 name.format(own_mac.replace(':', '')))):
+            with self.subTest(parser=parser.name):
+                self.assertEqual(self._frozen(parser, line, True),
+                                 (cleaned, {}))
+                self.assertEqual(self._frozen(parser, line, False),
+                                 (line, {}))
+
+    def test_in_a_cleaned_report_a_value_is_given_nothing(self):
+        ip_map = SoSIPMap()
+        fake = ip_map.get('10.0.0.1')
+        self.assertIsNone(ip_map.candidate(fake))
+        self.assertEqual(ip_map.get(fake), fake)
+        self.assertNotIn(fake, ip_map.dataset)
+        ip_map.values_real = True
+        self.assertEqual(ip_map.candidate(fake), fake)
+
+    def test_a_short_name_equal_to_a_value_is_looked_for_after_a_load(self):
+        hosts = SoSHostnameParser(config={})
+        hosts.mapping.add('example.com')
+        fake = hosts.mapping.get('web.example.com')
+        short = fake.split('.')[0]
+        # a host whose short name is the value web's was given
+        hosts.mapping.get(f"{short}.example.com")
+        loaded = SoSHostnameParser(
+            config={'hostname_map': hosts.mapping.export_section()})
+        loaded.generate_item_regexes()
+        own = loaded.mapping.dataset[short]
+        self.assertNotEqual(own, short)
+        line = f"web.example.com {short}"
+        self.assertEqual(self._frozen(loaded, line, True),
+                         (f"{fake} {own}", {}))
+        self.assertEqual(self._frozen(loaded, line, False),
+                         (f"{fake} {short}", {}))
+
+    def test_the_spans_written_move_with_each_value(self):
+        for written, applied, moved in (
+                ([(5, 14)], [(0, 3, 'XXXXX')], [(0, 5), (7, 16)]),
+                # a value over the end of one written before joins it
+                ([(5, 14)], [(10, 20, 'YY')], [(5, 12)]),
+                ([(5, 14)], [(3, 20, 'Z')], [(3, 4)]),
+                ([(5, 14)], [(14, 16, 'QQQ')], [(5, 17)]),
+                ([], [(1, 2, 'aa'), (4, 6, 'b')], [(1, 3), (5, 6)])):
+            with self.subTest(written=written, applied=applied):
+                self.assertEqual(_moved_spans(written, applied), moved)
 
 
 class MapAllocationTests(unittest.TestCase):

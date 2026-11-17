@@ -174,6 +174,20 @@ class _ArchiveFixture():
             cleaner.obfuscate_report(archive)
         return archive
 
+    @staticmethod
+    def _misses(cleaner):
+        """Every ``pass_two_misses`` written to the manifest, in order."""
+        section = cleaner.cleaner_md.add_section.return_value
+        return [call.args[1] for call in section.add_field.call_args_list
+                if call.args[0] == 'pass_two_misses']
+
+    @staticmethod
+    def _tree_of(root):
+        tree = {}
+        for path, state in _ArchiveFixture._snapshot(root).items():
+            tree[os.path.relpath(path, root)] = state
+        return tree
+
 
 def _certificate_to_text(_archive, fname):
     """What converting a certificate writes, without openssl."""

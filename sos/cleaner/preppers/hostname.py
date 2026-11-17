@@ -64,6 +64,10 @@ class HostnamePrepper(SoSPrepper):
     audit_logs_re = r'\shostname=(' + hostname_re.pattern + r')'
 
     local_hostnames = []
+    # one label, as resolv.conf may name a domain: elsewhere, as in sssd's
+    # 'domains = default', such a word names no domain
+    label_re = re.compile(r'[a-zA-Z][a-zA-Z0-9-]*')
+    single_labels = set()
 
     # the sssd settings that name domains and realms, and those that name
     # hosts, the servers
@@ -179,8 +183,13 @@ class HostnamePrepper(SoSPrepper):
                 directive = parts[0].lower()
                 if directive in ('domain', 'search'):
                     for domain in parts[1:]:
-                        if self.hostname_re.fullmatch(domain.strip()):
-                            items.append(self._domain(domain.strip()))
+                        domain = domain.strip().rstrip('.')
+                        if self.hostname_re.fullmatch(domain):
+                            items.append(self._domain(domain))
+                        elif self.label_re.fullmatch(domain):
+                            # 'search lan': the hosts are named 'x.lan'
+                            self.single_labels.add(domain.lower())
+                            items.append(self._domain(domain))
         except Exception as pump_up_the_jam:
             self.log_debug(
                 f"Failed to parse etc/resolv.conf: {pump_up_the_jam}"
@@ -517,6 +526,7 @@ class HostnamePrepper(SoSPrepper):
     def _get_items_for_hostname(self, archive):
         items = []
         self.local_hostnames = []
+        self.single_labels = set()
         for name in self._own_names(archive):
             labels = name.split('.')
             # the short name, which is the whole of a name without a domain
@@ -559,6 +569,11 @@ class HostnamePrepper(SoSPrepper):
             items.extend(i for i in _source(archive)
                          if not self.is_vendor_domain(i))
 
+        for name in [name for name in self.domains['hostname']
+                     if '.' not in name.rstrip('.') and
+                     name.lower() not in self.single_labels]:
+            self.domains['hostname'].discard(name)
+            items = [item for item in items if item != name]
         # a domain longer than the one its organization registered, such
         # as corp.example.com, names that one too: its other hosts are the
         # organization's as well. It is loaded whole, as its own

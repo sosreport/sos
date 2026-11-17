@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
-from ipaddress import ip_address, ip_network
+from ipaddress import ip_address, ip_interface, ip_network
 from os.path import join
 from unittest import mock
 
@@ -24,7 +24,6 @@ from sos.cleaner import SoSCleaner
 from sos.cleaner.mapfile import MapFile, FORMAT
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.mappings.ip_map import SoSIPMap
-from sos.cleaner.mappings.mac_map import SoSMacMap
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
@@ -49,8 +48,8 @@ class AllocationRoundTests(_ArchiveFixture, unittest.TestCase):
                 result.add(key, item, (f"file{num:03}", 1, 0))
         cleaner = self._cleaner(tempfile.mkdtemp(), known=known, start=True)
         self.addCleanup(shutil.rmtree, os.path.dirname(cleaner.tmpdir))
-        proposal = cleaner.allocate_round(result)
-        return proposal, {p.map_file_key: p.mapping for p in cleaner.parsers}
+        summary = cleaner.allocate_round(result)
+        return summary, {p.map_file_key: p.mapping for p in cleaner.parsers}
 
     def test_order_puts_networks_first_and_names_before_longer_names(self):
         result = ScanResult()
@@ -75,20 +74,67 @@ class AllocationRoundTests(_ArchiveFixture, unittest.TestCase):
                 ('ipv6_map', 'fd12:3456:789a::/48', 'fd12:3456:789a::5')):
             for items in ([network, address], [address, network]):
                 with self.subTest(items=items):
-                    proposal, maps = self._round({key: items})
+                    summary, maps = self._round({key: items})
                     dataset = maps[key].dataset
                     self.assertIn(ip_address(dataset[address]),
                                   ip_network(dataset[network]))
-                    self.assertEqual(set(proposal.summary[key]),
+                    self.assertEqual(set(summary[key]),
                                      {network, address})
+
+    def test_a_round_places_networks_inside_the_networks_holding_them(self):
+        # as fib_trie lists them: a trie node inside the interface's
+        # network, a host with its prefix, then addresses in and out of
+        # the node
+        items = ['192.168.1.0/26', '192.168.1.50/24', '192.168.1.0/24',
+                 '192.168.1.1', '192.168.1.200', '192.168.1.255']
+        _, maps = self._round({'ip_map': items})
+        given = maps['ip_map'].dataset
+        outer = ip_network(given['192.168.1.0/24'])
+        inner = ip_network(given['192.168.1.0/26'])
+        self.assertTrue(inner.subnet_of(outer))
+        # sharing its network address, as the real one does
+        self.assertEqual(inner.network_address, outer.network_address)
+        for host in ('192.168.1.50', '192.168.1.1'):
+            self.assertIn(ip_address(maps['ip_map'].get(host)), inner)
+        self.assertIn(ip_interface(given['192.168.1.50/24']).ip, inner)
+        # the /24's own hosts are given past the /26's block
+        self.assertIn(ip_address(given['192.168.1.200']), outer)
+        self.assertNotIn(ip_address(given['192.168.1.200']), inner)
+        self.assertEqual(given['192.168.1.255'],
+                         str(outer.broadcast_address))
+
+    def test_a_subnet_takes_the_block_of_its_preloaded_hosts(self):
+        cleaner = self._cleaner(tempfile.mkdtemp(), start=True)
+        self.addCleanup(shutil.rmtree, os.path.dirname(cleaner.tmpdir))
+        names = {p.map_file_key: p.mapping for p in cleaner.parsers}['ip_map']
+        # the preload gives the host its value with its prefix; then
+        # 'ip route', fib_trie's /28 node and its first address, and
+        # 'route -n', which writes the network bare
+        names.get('10.44.12.5/24')
+        result = ScanResult()
+        for num, item in enumerate(('10.44.12.0/24', '10.44.12.0/28',
+                                    '10.44.12.0', '10.44.12.5',
+                                    '10.44.12.255')):
+            result.add('ip_map', item, ('fib_trie', num, 0))
+        cleaner.allocate_round(result)
+        outer = ip_network(names.get('10.44.12.0/24'))
+        node = ip_network(names.get('10.44.12.0/28'))
+        self.assertEqual(node.network_address, outer.network_address)
+        self.assertEqual(names.get('10.44.12.0'), str(outer.network_address))
+        self.assertIn(ip_address(names.get('10.44.12.5')), node)
+        # a block that holds another network's host is not taken
+        names.get('10.44.12.20/24')
+        node = ip_network(names.get('10.44.12.16/28'))
+        self.assertIn(ip_address(names.get('10.44.12.20')), outer)
+        self.assertNotIn(ip_address(names.get('10.44.12.5')), node)
 
     def test_hostnames_give_one_map_in_any_order(self):
         names = ['www.gibson.example.com', 'db-gibson.example.com',
                  'GIBSON.EXAMPLE.COM', 'gibson.example.com']
         sections = []
         for items in (names, names[::-1]):
-            proposal, _ = self._round({'hostname_map': items})
-            sections.append(proposal.sections['hostname_map'])
+            _, maps = self._round({'hostname_map': items})
+            sections.append(maps['hostname_map'].export_section())
         self.assertEqual(sections[0], sections[1])
         entries = sections[0]['entries']
         # the shorter name is allocated first and stays a host, and a
@@ -157,30 +203,6 @@ class LockedRoundTests(unittest.TestCase):
             content = json.load(mf)['maps']
         return {key: content[key]['entries']
                 for key in ('hostname_map', 'ip_map', 'mac_map')}
-
-    def test_fold_in_avoids_and_learns_values_other_runs_committed(self):
-        other = {'hostname_map': SoSHostnameMap(), 'ip_map': SoSIPMap(),
-                 'mac_map': SoSMacMap(), 'keyword_map': SoSKeywordMap()}
-        theirs = (('hostname_map', 'example.com'),
-                  ('hostname_map', 'acidburn.example.com'),
-                  ('ip_map', '10.0.0.9'), ('mac_map', '52:54:00:00:00:09'),
-                  ('keyword_map', 'ellingson'))
-        for key, item in theirs:
-            other[key].add(item)
-        cleaner, parsers = _in_place_cleaner(self, self._workdir(),
-                                             no_update=True)
-        cleaner.fold_in({k: m.export_section() for k, m in other.items()})
-        for key, item in theirs:
-            self.assertEqual(parsers[key].mapping.dataset[item],
-                             other[key].dataset[item])
-        for key, item in (('hostname_map', 'zerocool.example.com'),
-                          ('ip_map', '10.0.0.8'),
-                          ('mac_map', '52:54:00:00:00:08'),
-                          ('keyword_map', 'plague')):
-            with self.subTest(key=key):
-                value = parsers[key].mapping.get(item)
-                self.assertNotEqual(value, item)
-                self.assertNotIn(value, other[key].dataset.values())
 
     def test_a_file_that_could_not_be_backed_up_is_never_rewritten(self):
         workdir = self._workdir()
@@ -296,10 +318,10 @@ class LockedRoundTests(unittest.TestCase):
             allocate = SoSCleaner.allocate_round
 
             def slow(this, result):
-                proposal = allocate(this, result)
+                summary = allocate(this, result)
                 allocated.set()
                 time.sleep(delay)
-                return proposal
+                return summary
             with mock.patch.object(SoSCleaner, 'allocate_round', slow):
                 cleaner.execute()
         else:
@@ -570,11 +592,15 @@ class RealItemValueTests(_ArchiveFixture, unittest.TestCase):
         ipv6.reserve([plain.upper()])
         self.assertNotEqual(ipv6.get('2001:db8:1::5'), plain)
 
-    def test_reserved_items_survive_a_rebuilt_map(self):
+    def test_reserved_items_survive_a_fold_in(self):
         _map = SoSUsernameMap()
         _map.reserve(['obfuscateduser0'])
-        fresh = _map.rebuilt({'version': 1, 'entries': {}})
-        self.assertEqual(fresh.get('zerocool'), 'obfuscateduser1')
+        _map.fold_in({'version': 1, 'entries': {'joey': 'obfuscateduser3'}})
+        self.assertEqual(_map.get('zerocool'), 'obfuscateduser4')
+        self.assertEqual(_map.get('acidburn'), 'obfuscateduser5')
+        _map.reserve(['obfuscateduser6'])
+        _map.fold_in({'version': 1, 'entries': {}})
+        self.assertEqual(_map.get('cereal'), 'obfuscateduser7')
 
     def test_round_gives_no_value_that_is_an_item_of_the_round(self):
         result = ScanResult()

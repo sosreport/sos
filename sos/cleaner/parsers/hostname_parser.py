@@ -37,14 +37,11 @@ class SoSHostnameParser(SoSCleanerParser):
         r'(?<![\w-])((?:dc=[a-z0-9-]+\s*,\s*)+dc=[a-z0-9-]+)(?![\w-])',
         re.I)
 
-    def parse_line(self, line, tokens=None):
-        """This will be called for every line in every file we process, so that
-        every parser has a chance to scrub everything.
-
-        We are overriding parent method since we need to swap ordering of
+    def _parse_stages(self, line, tokens):
+        """We are overriding parent method since we need to swap ordering of
         _parse_line_with_compiled_regexes and _parse_line calls.
         """
-        count = 0
+        line, count = self._parse_known_forms(line)
         line, _count = self._parse_line(line)
         count += _count
         if self.compile_regexes:
@@ -55,10 +52,15 @@ class SoSHostnameParser(SoSCleanerParser):
 
     def _matches(self, line):
         """The matches of the pattern and, where there are any, of the
-        runs of dc= components that write a domain as an LDAP DN, in
-        order: of two that overlap, the one that starts first.
+        runs of dc= components that write a domain as an LDAP DN and of
+        the names the map knows that hold a '_', in order: of two that
+        overlap, the one that starts first.
         """
         dns = list(self.dn_pattern.finditer(line)) if '=' in line else []
+        named = self.mapping.underscore_names() if '_' in line else None
+        if named is not None:
+            # first, of two that start in one place
+            dns = list(named.finditer(line)) + dns
         if not dns:
             return self.regex_pattern.finditer(line)
         found = []
@@ -71,7 +73,47 @@ class SoSHostnameParser(SoSCleanerParser):
         return found
 
     def _parse_name(self, name):
-        return self._replace_matches(name, self.mapping.get_in_name)
+        name, count = self._parse_known_forms(name)
+        name, more = self._replace_matches(name, self.mapping.get_in_name)
+        return name, count + more
+
+    def prepare_lookups(self):
+        for sep in self.mapping.joined_separators:
+            self.mapping.joined_values(sep)
+        self.mapping.reversed_domains()
+        self.mapping.underscore_names()
+
+    def _parse_known_forms(self, line):
+        """Replace the names and domains the map knows where they are
+        written in another form, by lookup alone: with '_' or '-' in place
+        of each '.', as in 'gibson_acme_com', or escaped, as in
+        'gibson\\.acme\\.com', the longest one that a run of labels joined
+        so ends in; and a domain written from its top-level domain, as
+        'com.acme' in a Java package's name.
+        """
+        found = []
+        for sep in self.mapping.joined_separators:
+            if sep not in line:
+                continue
+            pattern, table, gate = self.mapping.joined_values(sep)
+            if pattern is None or not gate.search(line):
+                continue
+            for match in pattern.finditer(line):
+                labels = match.group().split(sep)
+                start = match.start()
+                for first in range(len(labels) - 1):
+                    value = table.get(sep.join(labels[first:]).lower())
+                    if value is not None:
+                        found.append((start, match.end(), value))
+                        break
+                    start += len(labels[first]) + len(sep)
+        if '.' in line:
+            pattern, table = self.mapping.reversed_domains()
+            if pattern is not None:
+                found.extend((match.start(), match.end(),
+                              table[match.group().lower()])
+                             for match in pattern.finditer(line))
+        return self._put_values(line, found)
 
     def scan_name(self, name):
         return self._scan_matches(name, self.mapping.candidate_in_name)

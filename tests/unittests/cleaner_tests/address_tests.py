@@ -6,10 +6,347 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import ipaddress
+import random
 import time
 import unittest
+from os.path import join
 
-from sos.cleaner.parsers.mac_parser import SoSMacParser
+from sos.cleaner.parsers.ip_parser import SoSIPParser
+from sos.cleaner.parsers.mac_parser import SoSMacParser, eui64_mac, with_eui64
+from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser
+from tests.unittests.cleaner_tests.cleaner_utils import _ArchiveFixture
+
+
+class AddressPatternTests(unittest.TestCase):
+    """The address parsers' patterns and finders, on the forms logs and
+    command output write addresses in, and the time they take on lines
+    built to be slow."""
+
+    EMBEDDED_LINES = [
+        'nat64 peer 2a02:1234:5678:9abc::10.20.30.50 end',
+        'full 2a02:1234:5678:9abc:0:0:10.20.30.51 end',
+        'inner fd12::7:0:10.20.30.52 end',
+        'mapped ::ffff:10.20.30.53 end',
+        'nat64 64:ff9b::10.20.30.54 end',
+        'inet6 2a02:1234:5678:9abc::5/64',
+    ]
+
+    @staticmethod
+    def _both_passes(lines, ipv6_first):
+        """``lines`` cleaned by the IPv4 and IPv6 parsers: scanned, given
+        values, then replaced in the order given; and the misses."""
+        parsers = [SoSIPParser(config={}), SoSIPv6Parser(config={})]
+        for line in lines:
+            for parser in parsers:
+                for item, _ in parser.scan_line(line):
+                    parser.mapping.get(item)
+        if ipv6_first:
+            parsers.reverse()
+        cleaned = []
+        for parser in parsers:
+            parser.mapping.freeze()
+        for line in lines:
+            for parser in parsers:
+                line = parser.parse_line(line)[0]
+            cleaned.append(line)
+        return cleaned, [parser.mapping.thaw() for parser in parsers]
+
+    def test_an_ipv4_address_in_an_ipv6_one(self):
+        # its first 96 bits are the IPv6 map's and its last 32 the IPv4
+        # map's, so neither parser leaves the other's part as it was
+        cleaned, misses = self._both_passes(self.EMBEDDED_LINES, False)
+        self.assertEqual((cleaned, misses),
+                         self._both_passes(self.EMBEDDED_LINES, True))
+        self.assertEqual(misses, [{}, {}])
+        for line in cleaned:
+            with self.subTest(line=line):
+                self.assertNotIn('10.20.30.', line)
+                self.assertNotIn('2a02', line)
+                self.assertNotIn('fd12', line)
+        # the parts that say nothing of a site are kept
+        self.assertTrue(cleaned[3].startswith('mapped ::ffff:'))
+        self.assertTrue(cleaned[4].startswith('nat64 64:ff9b::'))
+        addresses = [line.split()[-2] for line in cleaned[:3]]
+        for address in addresses:
+            with self.subTest(address=address):
+                self.assertIsInstance(ipaddress.ip_address(address),
+                                      ipaddress.IPv6Address)
+        # the same real /96, the same fake one
+        self.assertEqual(addresses[0].rsplit(':', 1)[0],
+                         addresses[1].rsplit(':', 1)[0])
+
+    def test_an_ipv6_address_with_a_port_after_a_dot(self):
+        lines = ['12:00:01 IP6 2a02:1234:5678:9abc::5.22 > '
+                 '2a02:1234:5678:9abc::9.51234: Flags [P.]',
+                 '100000 4 tcp6 2a02:1234:5678:9abc::5.0.111 portmapper',
+                 'inet6 2a02:1234:5678:9abc::5/64']
+        cleaned, misses = self._both_passes(lines, False)
+        self.assertEqual(misses, [{}, {}])
+        for line in cleaned:
+            with self.subTest(line=line):
+                self.assertNotIn('2a02', line)
+        # the address, and not the port, as ip(8) writes it alone
+        host = cleaned[2].split()[1].split('/')[0]
+        self.assertIn(f" {host}.22 > ", cleaned[0])
+        self.assertIn(f" {host}.0.111 ", cleaned[1])
+        self.assertRegex(cleaned[0], r' [0-9a-f:]+\.51234: ')
+
+    def test_netstat_ipv6_sockets_keep_their_ports(self):
+        lines = ['tcp6       0      0 2a02:1234:5678:9abc::5:22      '
+                 '2a02:1234:5678:9abc::9:51234 ESTABLISHED 812/sshd',
+                 'udp6       0      0 2a02:1234:5678:9abc::5:123     :::*',
+                 'tcp6       0      0 :::22                   :::*'
+                 '                    LISTEN',
+                 'inet6 2a02:1234:5678:9abc::5/64',
+                 'inet6 2a02:1234:5678:9abc::9/64']
+        cleaned, misses = self._both_passes(lines, True)
+        self.assertEqual(misses, [{}, {}])
+        host, peer = (line.split()[1].split('/')[0] for line in cleaned[3:])
+        self.assertEqual(cleaned[0].split()[3:6],
+                         [f"{host}:22", f"{peer}:51234", 'ESTABLISHED'])
+        self.assertEqual(cleaned[1].split()[3:], [f"{host}:123", ':::*'])
+        self.assertEqual(cleaned[2], lines[2])
+        self.assertNotIn('2a02', ' '.join(cleaned))
+
+    def test_ipv6_addresses_beside_colons(self):
+        lines = ['ip=[2a02:1234:5678:9abc::5]::[2a02:1234:5678:9abc::1]:64:'
+                 'gibson:eth0:none',
+                 'dns=2a02:1234:5678:9abc::53;::1;',
+                 'IP Address:2A02:1234:5678:9ABC:0:0:0:5, '
+                 'IP Address:2a02:1234:5678:9abc::7',
+                 'ipv6:2a02:1234:5678:9abc::8 and v6:2a02:1234:5678:9abc::9',
+                 'inet6 2a02:1234:5678:9abc::5/64']
+        cleaned, misses = self._both_passes(lines, False)
+        self.assertEqual(misses, [{}, {}])
+        self.assertNotIn('2a02', ' '.join(cleaned).lower())
+        host = cleaned[-1].split()[1].split('/')[0]
+        self.assertTrue(cleaned[0].startswith(f"ip=[{host}]::["))
+        self.assertTrue(cleaned[1].endswith(';::1;'))
+        self.assertEqual(cleaned[2].split(',')[0], f"IP Address:{host}")
+        # after a word before the colon, not a group of the same address
+        parser = SoSIPv6Parser(config={})
+        for line, found in (('SomeFuncUsed::ADiffFunc and std::cout', []),
+                            ('at 12:34:56 and abc:1::5', ['abc:1::5']),
+                            ('release 1.2:abcd::1', [])):
+            with self.subTest(line=line):
+                self.assertEqual(parser.matches_as_written(line), found)
+
+    def test_unspecified_and_loopback_kept_however_written(self):
+        # a cgroup v2 line names its hierarchy 0, and '0::' is '::'
+        lines = ['      1       0 root     root     0::/init.scope',
+                 '0::/system.slice/sshd.service',
+                 'inet6 0:0:0:0:0:0:0:1/128 scope host',
+                 'default from 0::/0 via 2a02:1234:5678:9abc::1',
+                 'inet6 2a02:1234:5678:9abc::5/64']
+        cleaned, misses = self._both_passes(lines, False)
+        self.assertEqual(misses, [{}, {}])
+        self.assertEqual(cleaned[:3], lines[:3])
+        self.assertTrue(cleaned[3].startswith('default from 0::/0 via '))
+        self.assertNotIn('2a02', ' '.join(cleaned).lower())
+
+    def test_address_after_a_colon_follows_a_label(self):
+        parser = SoSIPv6Parser(config={})
+        for line, found in (
+                ('addr:2a02:1234::5 and IPv6-Addr:2a02::6',
+                 ['2a02:1234::5', '2a02::6']),
+                # records whose fields are empty
+                ('chrony:x:992:987::/var/lib/chrony', []),
+                ('root:!locked::0:99999:7:::', []),
+                ('dead:x:bad:beef::/:/sbin/nologin', []),
+                # a word longer than a label is no label
+                ('x' * 33 + ':2a02::1', [])):
+            with self.subTest(line=line):
+                self.assertEqual([item for item, _ in parser.scan_line(line)],
+                                 found)
+
+
+class PrefilterTests(unittest.TestCase):
+    """The address parsers run their patterns only on lines a cheaper
+    test passes, and that test passes every line the pattern matches in"""
+
+    # a time of day, a date and a version: what most lines have
+    PLAIN_LINES = [
+        'up 12:30:45 load 0.52',
+        'Nov 11 08:15:02 ellingson kernel: link up',
+        '2026-11-14T08:15:02.123456+00:00 gibson sshd[1995]: ok',
+        'kernel 6.12.5 on x86_64, 1.5 GiB',
+    ]
+    MATCHES = {
+        SoSIPParser: [
+            'inet 10.1.2.3/24 brd 10.1.2.255', 'from=10.1.2.4', '10.1.2.5',
+            'range 10.1.2.6-10.1.2.9 end', 'x10.1.2.7:22',
+        ],
+        SoSIPv6Parser: [
+            'addr fd12:3456:789a::1 end',
+            'full fd12:3456:789a:0:0:0:0:2 end',
+            'long 2001:0db8:0000:0000:0000:0000:0000:0003 end',
+            'net fd12:3456:789a::/64 end',
+            'host fd12:3456:789a::5/64 end',
+            'url http://[fd12:3456:789a::6]:8080/ end',
+            'upper FD12:3456:789A::7 end',
+            'after a run and a slash eth0:1/2001:db8:5::9/64 end',
+            'fd12::1', 'range fd12::1-fd12::9', 'a:b:c:d:e:f:1:2',
+        ],
+        SoSMacParser: [
+            'link/ether 52:54:00:12:34:56 brd ff:ff:ff:ff:ff:ff',
+            'mac 52-54-00-12-34-57 seen',
+            'id 52_54_00_12_34_58 end',
+            'seven 52:54:00:12:34:56:79 end',
+            'eight 52:54:00:12:34:56:78:9a end',
+            'quad abcd:ef01:2345:6789 end',
+            'quaddash abcd-ef01-2345-678a end',
+            'first x52:54:00:12:34:5b end',
+            '52:54:00:12:34:56', '_52:54:00:12:34:56', 'x52-54-00-12-34-56',
+            'abcd:ef01:2345:6789', 'abcd-ef01-2345-6789',
+            '01-52-54-00-12-34-56', '12:30:45 52:54:00:12:34:56',
+            '00:01:00:01:2c:5f:a0:b1:52:54:00:12:34:56',
+        ],
+    }
+    # what the generated strings are made of: the groups, then the
+    # separators, most of them ones an address has
+    PIECES = {
+        SoSIPParser: (['1', '10', '255', '1000', 'a'],
+                      ['.'] * 12 + ['-', '/', ':', ' ']),
+        SoSIPv6Parser: (['fd12', '0', '1', 'ABCD', 'g'],
+                        [':'] * 12 + ['::', '::', '.', '-', '/', ' ']),
+        SoSMacParser: (['52', 'aa', '0F', '52', 'abcd', '5', 'g'],
+                       [':'] * 16 + ['-'] * 4 + ['_', '_', '::', '.', ' ']),
+    }
+
+    @staticmethod
+    def passes(parser, line):
+        if isinstance(parser, SoSMacParser):
+            return parser._first_start(line) is not None
+        return parser._may_match(line)
+
+    def _strings(self, cls, count):
+        # weighted so that matches are common
+        razor = random.Random(1995)
+        groups, seps = self.PIECES[cls]
+        for _ in range(count):
+            yield ''.join(razor.choice(groups) + razor.choice(seps)
+                          for _ in range(razor.randint(2, 14)))
+
+    def test_plain_lines_are_stopped_and_hold_no_match(self):
+        for cls in self.MATCHES:
+            parser = cls(config={})
+            for line in self.PLAIN_LINES:
+                with self.subTest(parser=parser.name, line=line):
+                    self.assertIsNone(parser.regex_pattern.search(line))
+                    self.assertEqual(parser.scan_line(line), [])
+                    self.assertEqual(parser.parse_line(line), (line, 0))
+        # all but the version, whose dots could be an address's
+        for cls in self.MATCHES:
+            parser = cls(config={})
+            for line in self.PLAIN_LINES[:3]:
+                self.assertFalse(self.passes(parser, line), line)
+
+    def test_lines_with_a_match_pass(self):
+        for cls, lines in self.MATCHES.items():
+            parser = cls(config={})
+            for line in lines + [line.upper() for line in lines]:
+                with self.subTest(parser=parser.name, line=line):
+                    self.assertIsNotNone(parser.regex_pattern.search(line))
+                    self.assertTrue(self.passes(parser, line))
+                    self.assertTrue(parser.scan_line(line))
+
+    def test_no_generated_string_with_a_match_is_stopped(self):
+        for cls in self.MATCHES:
+            parser = cls(config={})
+            hits = 0
+            for text in self._strings(cls, 20000):
+                if parser.regex_pattern.search(text):
+                    hits += 1
+                    self.assertTrue(self.passes(parser, text), text)
+            self.assertGreater(hits, 100, parser.name)
+
+    def test_mac_pattern_finds_the_same_from_where_it_starts(self):
+        parser = SoSMacParser(config={})
+        lines = self.MATCHES[SoSMacParser] + [
+            f"{pad}{line} and {line}" for line in self.MATCHES[SoSMacParser]
+            for pad in ('', 'a', 'ab:', '12:30:45 ', 'time 08:15:02: ')]
+        for text in lines + list(self._strings(SoSMacParser, 20000)):
+            first = parser._first_start(text)
+            if first is None:
+                self.assertIsNone(parser.regex_pattern.search(text), text)
+                continue
+            self.assertEqual(parser._mac_items(text, first),
+                             parser._mac_items(text, 0), text)
+
+
+class RememberedAnswerTests(unittest.TestCase):
+    """A worker keeps what the IPv4 and IPv6 maps answer for the text of
+    a match, and the answers are those asking again would give"""
+
+    KNOWN = [
+        'inet 10.1.2.3/24 brd 10.1.2.255 scope global',
+        'addr fd12:3456:789a::1 end',
+        'net fd12:3456:789a::/64 via 10.9.9.1',
+    ]
+    LINES = KNOWN + [
+        'from 10.1.2.3 port 22 and 10.1.2.4', '10.9.9.1 10.9.9.2 10.9.9.1',
+        '127.0.0.1 localhost', 'version 1.2.3.4.5', '300.1.2.3 =10.1.2.3',
+        'range 10.1.2.6-10.1.2.9 and fd12::1-fd12::9',
+        'upper FD12:3456:789A::1 and fd12:3456:789a::2/64',
+        'fe80::1 dev eth0', 'route ::/0', 'gibson 1::2::3 end',
+        # a miss beside a key
+        'known fd12:3456:789a::1 not fd12:3456:789a::77',
+        'time 12:30:45 up',
+    ]
+
+    def _pair(self, cls):
+        """Two parsers that know the same items, the second remembering"""
+        pair = cls(config={}), cls(config={})
+        for parser in pair:
+            for line in self.KNOWN:
+                parser.parse_line(line)
+        pair[1].remember()
+        return pair
+
+    def test_remembered_scan_is_the_scan(self):
+        # with every answer kept, and with a few
+        for cls, limit in ((SoSIPParser, SoSIPParser.ANSWER_LIMIT),
+                           (SoSIPv6Parser, SoSIPv6Parser.ANSWER_LIMIT),
+                           (SoSIPParser, 3), (SoSIPv6Parser, 3)):
+            plain, keeping = self._pair(cls)
+            keeping.ANSWER_LIMIT = limit
+            found = 0
+            for line in self.LINES * 2:
+                items = plain.scan_line(line)
+                found += len(items)
+                self.assertEqual(keeping.scan_line(line), items, line)
+                self.assertLessEqual(len(keeping._answers), limit)
+            self.assertTrue(found, plain.name)
+            self.assertTrue(keeping._answers, plain.name)
+
+    def test_remembered_second_pass_is_the_second_pass(self):
+        for cls in (SoSIPParser, SoSIPv6Parser):
+            plain, keeping = self._pair(cls)
+            for parser in (plain, keeping):
+                parser.mapping.freeze()
+            for at, line in enumerate(self.LINES * 2):
+                for parser in (plain, keeping):
+                    parser.mapping.miss_context = f"file{at}"
+                self.assertEqual(keeping.parse_line(line),
+                                 plain.parse_line(line), line)
+            self.assertTrue(keeping._answers, plain.name)
+            misses = plain.mapping.thaw()
+            self.assertTrue(misses, plain.name)
+            # each miss noted once, under the file that had it first
+            self.assertEqual(keeping.mapping.thaw(), misses)
+
+    def test_answers_of_one_pass_do_not_answer_the_other(self):
+        for cls in (SoSIPParser, SoSIPv6Parser):
+            plain, keeping = self._pair(cls)
+            for line in self.LINES:
+                self.assertEqual(keeping.scan_line(line),
+                                 plain.scan_line(line), line)
+            for parser in (plain, keeping):
+                parser.mapping.freeze()
+            for line in self.LINES:
+                self.assertEqual(keeping.parse_line(line),
+                                 plain.parse_line(line), line)
 
 
 class RunawayLineTests(unittest.TestCase):
@@ -17,11 +354,15 @@ class RunawayLineTests(unittest.TestCase):
     too long to read"""
 
     def test_they_are_read_in_linear_time(self):
+        addresses = SoSIPv6Parser(config={})
         macs = SoSMacParser(config={})
         macs.mapping.get(MacLongRunTests.MAC)
         macs.generate_item_regexes()
         octets = 'x ' + ':'.join(['6b'] * 20000) + ':6 end'
         for read, line, expected in (
+                (lambda line: len(addresses.scan_line(line)),
+                 'x' * 16384 + ' ' + ' '.join(f"ip:2a02:1234::{n:x}"
+                                              for n in range(4000)), 4000),
                 (macs.parse_line, octets, (octets, 0)),
                 (macs.scan_line, octets, [])):
             with self.subTest(line=line[:20]):
@@ -66,6 +407,36 @@ class MacLongRunTests(unittest.TestCase):
             parser.parse_line(f'link/ether {self.MAC} brd')[0],
             f'link/ether {self.FAKE} brd')
         return parser
+
+    def test_an_address_after_a_word_of_hex_digits_is_replaced(self):
+        parser = self._parser()
+        dashed, dashes = (mac.replace(':', '-')
+                          for mac in (self.MAC, self.FAKE))
+        upper, upper_fake = self.MAC.upper(), self.FAKE.upper()
+        for line, cleaned in (
+                # the pattern takes the word for the start of a longer run
+                (f'fdb add:{self.MAC} vlan 1', f'fdb add:{self.FAKE} vlan 1'),
+                (f'x a:{self.MAC} y', f'x a:{self.FAKE} y'),
+                (f'vlan-1-{dashed} y', f'vlan-1-{dashes} y'),
+                (f'x cafe-{upper} y', f'x cafe-{upper_fake} y'),
+                # a word's last two letters are no octet
+                (f'Wired_{self.MAC} added', f'Wired_{self.FAKE} added'),
+                (f'failed:{self.MAC} x', f'failed:{self.FAKE} x'),
+                (f'device-{self.MAC} x', f'device-{self.FAKE} x')):
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line)[0], cleaned)
+                name = line.split()[1]
+                self.assertEqual(parser.parse_string_for_keys(name),
+                                 cleaned.split()[1])
+        self.assertEqual(parser.scan_line('Wired_52:54:00:aa:bb:cd added'),
+                         [('52:54:00:aa:bb:cd', 6)])
+        # where the pattern finds nothing, only what the map knows is
+        self.assertEqual(parser.parse_line('fdb add:52:54:00:aa:bb:cc')[0],
+                         'fdb add:52:54:00:aa:bb:cc')
+        self.assertEqual(list(parser.mapping.dataset), [self.MAC])
+        # an octet before an address that is no word's end is one of seven
+        self.assertEqual(parser.scan_line(f'x be:{self.MAC} y'),
+                         [(f'be:{self.MAC}', 2)])
 
     def test_long_runs_that_hold_no_address_are_left_whole(self):
         parser = self._parser()
@@ -253,3 +624,245 @@ class MacLongRunTests(unittest.TestCase):
         self.assertEqual(scanner.mapping.misses, {})
         for line in self.NOT_ADDRESSES:
             self.assertEqual(scanner.parse_line(line)[0], line)
+
+
+class LinkLocalMacTests(_ArchiveFixture, unittest.TestCase):
+    """A link-local IPv6 address whose interface ID was formed from a MAC
+    address by EUI-64 names that MAC; its interface ID is formed from the
+    MAC's value instead, so the two still agree"""
+
+    MAC = '52:54:00:12:34:56'
+    LINK_LOCAL = 'fe80::5054:ff:fe12:3456'
+
+    def test_interface_id_follows_the_fake_mac(self):
+        parser = SoSMacParser(config={})
+        line, _ = parser.parse_line(
+            f'inet6 {self.LINK_LOCAL}/64 scope link\n')
+        fake = parser.mapping.dataset[self.MAC]
+        self.assertTrue(fake.startswith('53:4f:53'))
+        self.assertEqual(line, f'inet6 {with_eui64(self.LINK_LOCAL, fake)}'
+                               '/64 scope link\n')
+        self.assertEqual(eui64_mac(line.split()[1].split('/')[0]), fake)
+        self.assertEqual(parser.parse_line(f'link/ether {self.MAC} brd')[0],
+                         f'link/ether {fake} brd')
+        # an address already cleaned is left as it is
+        self.assertEqual(parser.parse_line(line), (line, 1))
+
+    def test_spellings_and_zones_keep_their_form(self):
+        parser = SoSMacParser(config={})
+        fake = parser.mapping.get(self.MAC)
+        iid = with_eui64(self.LINK_LOCAL, fake).split('::')[1]
+        for written, cleaned in (
+                (f'{self.LINK_LOCAL}%eth0', f'fe80::{iid}%eth0'),
+                ('FE80::5054:FF:FE12:3456', f'fe80::{iid}'),
+                ('fe80:0000:0000:0000:5054:00ff:fe12:3456',
+                 ipaddress.IPv6Address(f'fe80::{iid}').exploded)):
+            with self.subTest(written=written):
+                self.assertEqual(parser.parse_line(f'via {written} dev')[0],
+                                 f'via {cleaned} dev')
+
+    def test_only_eui64_link_local_addresses_are_taken(self):
+        parser = SoSMacParser(config={})
+        for line in ('fe80::1 is the router',
+                     'fe80::8d4c:13ff:1a2b:3c4d/64 is stable privacy',
+                     '2001:db8::5054:ff:fe12:3456 is no link-local'):
+            with self.subTest(line=line):
+                self.assertEqual(parser.scan_line(line), [])
+                self.assertEqual(parser.parse_line(line)[0], line)
+        self.assertEqual(parser.mapping.dataset, {})
+
+    def test_both_passes_clean_a_mac_seen_only_in_an_address(self):
+        workdir, root = self._fixture({
+            'sos_commands/networking/ip_-6_neigh':
+                f'{self.LINK_LOCAL} dev eth0 router STALE\n',
+            'sos_commands/networking/ip_-o_addr':
+                f'2: eth0 inet6 {self.LINK_LOCAL}/64 scope link\n',
+        })
+        cleaner = self._cleaner(workdir, start=True)
+        cleaner.generate_parser_item_regexes()
+        _ArchiveFixture._clean_with(cleaner, root)
+        macs = {p.map_file_key: p for p in cleaner.parsers}['mac_map']
+        fake = macs.mapping.dataset[self.MAC]
+        cleaned = with_eui64(self.LINK_LOCAL, fake)
+        for name in ('ip_-6_neigh', 'ip_-o_addr'):
+            with open(join(root, 'sos_commands/networking', name),
+                      encoding='utf-8') as f:
+                content = f.read()
+            self.assertNotIn(self.LINK_LOCAL, content)
+            self.assertIn(cleaned, content)
+        self.assertEqual(_ArchiveFixture._misses(cleaner), [{}])
+        cleaner.finalize()
+
+    def test_netstat_link_local_sockets_without_a_zone(self):
+        parser = SoSMacParser(config={})
+        line = (f'tcp6       0      0 {self.LINK_LOCAL}:22      '
+                'fe80::5054:ff:fe12:9999:51234 ESTABLISHED')
+        self.assertEqual([mac for mac, _ in parser.scan_line(line)],
+                         [self.MAC, '52:54:00:12:99:99'])
+        cleaned = parser.parse_line(line)[0]
+        local, remote = cleaned.split()[3:5]
+        self.assertEqual(local, with_eui64(
+            self.LINK_LOCAL, parser.mapping.dataset[self.MAC]) + ':22')
+        self.assertTrue(remote.endswith(':51234'))
+        self.assertNotIn('5054', cleaned)
+
+    def test_pass_one_finds_the_mac_of_a_link_local_address(self):
+        parser = SoSMacParser(config={})
+        line = f'neighbor {self.LINK_LOCAL} reachable'
+        self.assertEqual(parser.scan_line(line),
+                         [(self.MAC, line.index('fe80'))])
+        # an address cleaned already gives nothing to allocate
+        parser.mapping.get(self.MAC)
+        cleaned = parser.parse_line(line)[0]
+        self.assertEqual(parser.scan_line(cleaned), [])
+
+
+class CompactIPv6Tests(_ArchiveFixture, unittest.TestCase):
+    """/proc/net/if_inet6 and ipv6_route write an address as 32 hex
+    digits; it gets the value it gets as ip(8) writes it"""
+
+    IF_INET6 = 'fd120000000000015054000000123456 02 40 00 00   eth0\n'
+    LINK_LOCAL = 'fe80000000000000505400fffe123456 02 40 20 80   eth0\n'
+    ROUTE = ('00000000000000000000000000000000 00 '
+             '00000000000000000000000000000000 00 '
+             'fd120000000000010000000000000001 00000064 00000005 00000000 '
+             '00000003   eth0\n')
+    HASH = 'd41d8cd98f00b204e9800998ecf8427e  etc/fstab\n'
+
+    def test_compact_addresses_take_the_values_of_ip_forms(self):
+        parser = SoSIPv6Parser(config={})
+        addr = parser.parse_line(
+            'inet6 fd12::1:5054:0:12:3456/64 scope global\n')[0]
+        fake = addr.split()[1]
+        line = parser.parse_line(self.IF_INET6)[0]
+        self.assertEqual(
+            line.split()[0],
+            f"{int(ipaddress.IPv6Interface(fake).ip):032x}")
+        self.assertEqual(line.split()[1:], self.IF_INET6.split()[1:])
+        hop = parser.parse_line(self.ROUTE)[0].split()[4]
+        self.assertEqual(ipaddress.IPv6Address(int(hop, 16)),
+                         ipaddress.IPv6Address(
+                             parser.mapping.get('fd12:0:0:1::1')))
+        for kept in (self.LINK_LOCAL, self.HASH):
+            self.assertEqual(parser.parse_line(kept)[0], kept)
+        # cleaned once, the line is left as it is
+        self.assertEqual(parser.parse_line(line)[0], line)
+
+    def test_pass_one_finds_compact_addresses(self):
+        parser = SoSIPv6Parser(config={})
+        self.assertEqual(parser.scan_line(self.IF_INET6),
+                         [('fd12::1:5054:0:12:3456/64', 0)])
+        self.assertEqual(parser.scan_line(self.ROUTE),
+                         [('fd12:0:0:1::1', 72)])
+        self.assertEqual(parser.scan_line(self.HASH), [])
+        # an interface index from 0x100 takes more than two digits
+        self.assertEqual(parser.scan_line(
+            'fd120000000000015054000000123457 1a3 40 00 00 veth9f2\n'),
+            [('fd12::1:5054:0:12:3457/64', 0)])
+
+    def test_compact_link_local_follows_the_fake_mac(self):
+        parser = SoSMacParser(config={})
+        self.assertEqual(parser.scan_line(self.LINK_LOCAL),
+                         [('52:54:00:12:34:56', 0)])
+        fake = parser.mapping.get('52:54:00:12:34:56')
+        line = parser.parse_line(self.LINK_LOCAL)[0]
+        address = ipaddress.IPv6Address(int(line.split()[0], 16))
+        self.assertEqual(eui64_mac(address.compressed), fake)
+        self.assertEqual(line.split()[1:], self.LINK_LOCAL.split()[1:])
+
+    def test_both_passes_clean_proc_net(self):
+        workdir, root = self._fixture({
+            'proc/988/net/if_inet6': self.IF_INET6 + self.LINK_LOCAL,
+            'proc/988/net/ipv6_route': self.ROUTE,
+            'sos_commands/networking/ip_-o_addr':
+                '2: eth0 inet6 fd12::1:5054:0:12:3456/64 scope global\n',
+        })
+        cleaner = self._cleaner(workdir, start=True)
+        cleaner.generate_parser_item_regexes()
+        _ArchiveFixture._clean_with(cleaner, root)
+        with open(join(root, 'proc/988/net/if_inet6'),
+                  encoding='utf-8') as f:
+            content = f.read()
+        for real in ('fd12000000000001', '505400fffe123456'):
+            self.assertNotIn(real, content)
+        with open(join(root, 'proc/988/net/ipv6_route'),
+                  encoding='utf-8') as f:
+            self.assertNotIn('fd12', f.read())
+        self.assertEqual(_ArchiveFixture._misses(cleaner), [{}])
+        cleaner.finalize()
+
+
+class OIDRunTests(unittest.TestCase):
+    """A run of five or more numbers that starts as an OID does is not
+    taken for an address and what follows it, unless its numbers can only
+    be an address and a port. One that may be either, an address with a
+    port up to 255 or an RPC universal address, has its address replaced
+    only if the map knows it.
+    """
+
+    def setUp(self):
+        self.parser = SoSIPParser(config={})
+
+    def test_oids_are_kept(self):
+        for oid in ('1.3.6.1.4.1.2021.8.1', '1.3.6.1.4.1.311.21.7',
+                    '1.3.6.1.4.1.44947.1.1.1', '1.3.6.1.2.1.1.5.0',
+                    '2.23.140.1.2.1', '2.23.140.1.1', '1.3.132.0.34',
+                    '2.5.29.32.0', '2.3.4.5.70000', '1.3.6.1234.5000',
+                    '1.2.840.1.5', '2.16.840.1.113883.3'):
+            with self.subTest(oid=oid):
+                line = f"Policy: {oid}\n"
+                self.assertEqual(self.parser.scan_line(line), [])
+                self.assertEqual(self.parser.parse_line(line)[0], line)
+        self.assertEqual(self.parser.mapping.dataset, {})
+
+    def test_an_address_with_a_port_above_255_is_obfuscated(self):
+        line = 'IP 2.3.4.5.51234 > 1.20.30.40.40000: Flags'
+        self.assertEqual([item for item, _ in self.parser.scan_line(line)],
+                         ['2.3.4.5', '1.20.30.40'])
+        get = self.parser.mapping.get
+        self.assertEqual(
+            self.parser.parse_line(line)[0],
+            f"IP {get('2.3.4.5')}.51234 > {get('1.20.30.40')}.40000: Flags")
+
+    def test_an_address_with_a_low_port_is_replaced_only_if_known(self):
+        lines = ('IP 2.3.4.5.22 > x', 'tcp 2.3.4.6.8.1 nfs')
+        for line in lines:
+            self.assertEqual(self.parser.scan_line(line), [])
+            self.assertEqual(self.parser.parse_line(line)[0], line)
+        self.assertEqual(self.parser.mapping.dataset, {})
+        self.parser.parse_line('inet 2.3.4.5 and 2.3.4.6')
+        get = self.parser.mapping.get
+        fakes = (get('2.3.4.5'), get('2.3.4.6'))
+        self.parser.mapping.freeze()
+        self.addCleanup(self.parser.mapping.thaw)
+        self.parser.mapping.miss_context = 'var/log/messages'
+        self.assertEqual(self.parser.parse_line(lines[0])[0],
+                         f"IP {fakes[0]}.22 > x")
+        self.assertEqual(self.parser.parse_line(lines[1])[0],
+                         f"tcp {fakes[1]}.8.1 nfs")
+        # one the map does not know is left, and is no miss
+        self.assertEqual(self.parser.parse_line('IP 2.3.4.7.22 > x')[0],
+                         'IP 2.3.4.7.22 > x')
+        self.assertEqual(self.parser.mapping.misses, {})
+
+    def test_an_oid_is_kept_even_where_its_start_is_known(self):
+        self.parser.parse_line('peer 1.3.6.1 and 2.3.4.5 up')
+        self.assertIn('1.3.6.1', self.parser.mapping.dataset)
+        self.assertIn('2.3.4.5', self.parser.mapping.dataset)
+        # seven numbers, or six that are no universal address
+        for oid in ('1.3.6.1.4.1.2021', '2.3.4.5.300.1'):
+            with self.subTest(oid=oid):
+                self.assertEqual(self.parser.parse_line(f"oid {oid}")[0],
+                                 f"oid {oid}")
+
+    def test_other_runs_are_taken_as_before(self):
+        for line, address in (('IP 10.0.0.1.22 > x', '10.0.0.1'),
+                              ('udp 192.168.1.5.0.111 rpcbind',
+                               '192.168.1.5'),
+                              ('at 1.200.3.4.22', '1.200.3.4')):
+            with self.subTest(line=line):
+                cleaned = self.parser.parse_line(line)[0]
+                self.assertEqual(
+                    cleaned,
+                    line.replace(address, self.parser.mapping.get(address)))
+                self.assertNotIn(address, cleaned)

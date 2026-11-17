@@ -30,7 +30,7 @@ class SoSHostnameMap(SoSMap):
     """
 
     ignore_matches = [
-        'localhost',
+        'localhost$',
         '.*localdomain.*',
         r'^com\..*'
     ]
@@ -42,12 +42,14 @@ class SoSHostnameMap(SoSMap):
     # 'www.myhost.example.com' reads as the web name of 'myhost', or else
     # with the rest as a domain. Obfuscating the word itself would also
     # replace it wherever it appears. A host whose own short name is one of
-    # these keeps that short name.
+    # these keeps that short name. 'localhost', which names no host of its
+    # own, is kept the same way.
     skip_keys = [
         'www',
         'api',
         'ldap',
         'ldaps',
+        'localhost',
     ]
 
     # Words a file is named by before the host it holds, as in the
@@ -82,6 +84,13 @@ class SoSHostnameMap(SoSMap):
         'wiki', 'zabbix',
     ))
 
+    # single labels no site's own domain is: public and reserved top-level
+    # domains, of which every country's has two letters
+    public_labels = frozenset((
+        'arpa', 'biz', 'com', 'edu', 'gov', 'info', 'int', 'local',
+        'localdomain', 'localhost', 'mil', 'net', 'org'))
+    _label_re = re.compile(r'[a-z][a-z0-9-]*[a-z0-9]')
+
     ignore_short_items = True
     match_full_words_only = True
     # short names are found by token lookup rather than by running one
@@ -90,7 +99,6 @@ class SoSHostnameMap(SoSMap):
     # wall-clock on archives with thousands of them
     use_token_lookup = True
     strict_token_lookup = True
-    kept_in_fold = SoSMap.kept_in_fold + ('_known_names',)
 
     def __init__(self, *args, **kwargs):
         # per-instance state; as class attributes these were shared by
@@ -105,6 +113,8 @@ class SoSHostnameMap(SoSMap):
         self._known_names = set()
         # set by add_domain() while it gives a domain its value
         self._loading_domain = False
+        # domains of one label, as 'lan' in resolv.conf's 'search lan'
+        self._single_labels = set()
         # each key in lower case, to the key: names are looked up in any
         # case, and those a mapping file has in another are found too
         self._lowered = {}
@@ -154,11 +164,21 @@ class SoSHostnameMap(SoSMap):
         :param domain:  The domain, in any case
         :type domain:   ``str``
 
+        A domain of one label, as 'lan', has no value: it is kept, as a
+        top-level domain is, and a name under it, as 'razorblade.lan', is
+        given one as a name in a domain. The word alone is not replaced.
+
         :returns:       Its value, or ``domain`` when it has no two labels
         :rtype:         ``str``
         """
         domain = domain.rstrip('.')
-        if '.' not in domain or '' in domain.split('.'):
+        if '.' not in domain:
+            label = domain.lower()
+            if self._label_re.fullmatch(label) and \
+                    label not in self.public_labels:
+                self._single_labels.add(label)
+            return domain
+        if '' in domain.split('.'):
             return domain
         self._loading_domain = True
         try:
@@ -247,18 +267,86 @@ class SoSHostnameMap(SoSMap):
         # Original hostname behavior: negative lookahead on both sides
         return rf'(?<![a-z0-9]){item}(?![a-z0-9])'
 
-    def get_regex_escape(self, item):
-        """Override the base get_regex_escape() to provide a regex that, if
-        this is an FQDN or a straight domain, will include an underscore
-        formatted regex as well.
+    # what a name is written with in place of its dots: as a file or
+    # resource name, 'gibson_example_com' or 'gibson-example-com', and
+    # escaped in a pattern, 'gibson\.example\.com'
+    joined_separators = ('_', '-', '\\.')
+
+    def joined_values(self, sep):
+        """The names and domains the map knows as they are written with
+        ``sep`` in place of each '.', in lower case, real to fake; a
+        pattern for a run of labels joined so that ends in one of their
+        top-level domains; and one for a separator before such a domain,
+        which a line must hold for the first to be run on it. The patterns
+        are None where the map knows no name.
+
+        :rtype: ``tuple``, ``(re.Pattern, dict, re.Pattern)``
         """
-        # Build core allowing '.' or '_' at dot positions
-        if "." in item:
-            parts = [re.escape(p) for p in item.split('.')]
-            item = r'(?:\.|_)'.join(parts)
-        else:
-            item = re.escape(item)
-        return item
+        return self.lookup_table(f'joined{sep}',
+                                 lambda: self._joined_table(sep))
+
+    def _joined_table(self, sep):
+        table = {}
+        tlds = set()
+        for real, fake in self.dataset.items():
+            if '.' in real:
+                table.setdefault(real.lower().replace('.', sep),
+                                 fake.replace('.', sep))
+                tlds.add(re.escape(real.rsplit('.', 1)[1].lower()))
+        if not table:
+            return None, table, None
+        # a label of a name joined with '-' holds none
+        label = '[0-9a-z]' if sep == '-' else '[0-9a-z-]'
+        tlds = '|'.join(sorted(tlds))
+        sep = re.escape(sep)
+        return (re.compile(rf'(?<!{label})(?:{label}+{sep})+(?:{tlds})'
+                           rf'(?!{label})', re.I),
+                table,
+                re.compile(rf'{sep}(?:{tlds})(?!{label})', re.I))
+
+    def reversed_domains(self):
+        """The domains the map knows written label by label from the
+        top-level domain, as a Java package or an iSCSI name writes them:
+        'com.ellingson' for 'ellingson.com', real to fake in lower case,
+        and a pattern for them; None for the pattern where there are none.
+
+        :rtype: ``tuple``, ``(re.Pattern, dict)``
+        """
+        return self.lookup_table('reversed', self._reversed_table)
+
+    def _reversed_table(self):
+        table = {}
+        for dname, tlds in self._domain_tlds.items():
+            for tld in tlds:
+                fake = self.dataset.get(f"{dname}.{tld}")
+                if fake is not None:
+                    table['.'.join(reversed(f"{dname}.{tld}".split('.')))] = \
+                        '.'.join(reversed(fake.split('.')))
+        if not table:
+            return None, table
+        names = '|'.join(map(re.escape, sorted(table, key=len, reverse=True)))
+        return re.compile(rf'(?<![0-9a-z-])(?:{names})(?![0-9a-z-])',
+                          re.I), table
+
+    def underscore_names(self):
+        """A pattern for the names the map knows that hold a '_', as
+        'gibson_01.example.com', in any case, the name being group 1: the
+        parser's own pattern takes a '_' for a separator, and would find
+        '01.example.com' in it. None where there are none.
+
+        :rtype: ``re.Pattern``
+        """
+        return self.lookup_table('underscore', self._underscore_pattern)
+
+    def _underscore_pattern(self):
+        names = sorted({key.lower() for key in self.dataset if '_' in key},
+                       key=len, reverse=True)
+        if not names:
+            return None
+        # after a word and a '_' too, as the parser's pattern takes one
+        names = '|'.join(map(re.escape, names))
+        return re.compile(rf'(?:(?<![\w.-])|(?<=[0-9a-z]_))({names})(?![\w-])',
+                          re.I)
 
     _host_re = re.compile(r'^host(\d+)$')
     # the value of a host's name, as against a domain's
@@ -315,14 +403,14 @@ class SoSHostnameMap(SoSMap):
                         (self._host_re.match(v) for v in self.hosts.values())
                         if m), default=None)
         if host_max is not None:
-            self.host_count = host_max + 1
+            self.host_count = max(self.host_count, host_max + 1)
 
         dom_max = max((int(m.group(1)) for m in
                        (self._domain_re.match(v)
                         for v in self._domains.values())
                        if m), default=None)
         if dom_max is not None:
-            self.domain_count = dom_max + 1
+            self.domain_count = max(self.domain_count, dom_max + 1)
 
     def domain_name_in_loaded_domains(self, domain):
         """Check if a potential domain is in one of the domains we've loaded
@@ -348,6 +436,8 @@ class SoSHostnameMap(SoSMap):
         """
         labels = name.split('.')
         tld = labels.pop()
+        if tld in self._single_labels and all(labels):
+            return True
         return any(tld in self._domain_tlds.get('.'.join(labels[start:]), ())
                    for start in range(len(labels)))
 
@@ -499,11 +589,16 @@ class SoSHostnameMap(SoSMap):
                     # off obfuscation of unrelated bits and paths
                     ob_hostname = 'unknown'
                 ob_domain = self.sanitize_domain(domain)
-                self.insert_to_dataset(item, ob_domain)
                 ob_item = '.'.join([ob_hostname, ob_domain])
         if all(h.isupper() for h in host):
             ob_item = ob_item.upper()
         return ob_item
+
+    def shared_value(self, value):
+        """'unknown' under a domain's value, which every name in the domain
+        whose first label is cut short is given, see ``sanitize_item()``.
+        """
+        return value.lower().startswith('unknown.')
 
     def sanitize_short_name(self, hostname):
         """Obfuscate the short name of the host with an incremented counter

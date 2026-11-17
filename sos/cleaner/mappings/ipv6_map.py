@@ -8,6 +8,7 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import bisect
 import ipaddress
 import logging
 
@@ -81,6 +82,9 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
         self._occupied = []
         self._net_cursor = {}     # (prefix int, prefixlen) -> next value
         self._single_cursor = {GLOBAL_PREFIX: 0, PRIVATE_PREFIX: 0}
+        # every real address under either prefix, sorted, as a real ULA
+        # can be: no fake network may hold one
+        self._real_under = []
         self.fallback = []
         for prefix in (GLOBAL_PREFIX, PRIVATE_PREFIX):
             # the single block from its first address, prefix:ffff:: with
@@ -112,13 +116,40 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
             addr = ipaddress.IPv6Interface(item)
         except ValueError:
             return False
-        if addr.ip.is_link_local:
+        if addr.ip.is_link_local or addr.ip.is_loopback or \
+                addr.ip.is_unspecified:
             # link-local addresses are not sensitive and are important for
-            # problem analysis, so preserve them as they are
+            # problem analysis, so preserve them as they are; the loopback
+            # and unspecified addresses, in any spelling, name no host
             return True
         # a provider or site prefix names no host
         return '/' in item and addr.ip == addr.network.network_address \
             and addr.network.prefixlen <= UNCHANGED_PREFIXLEN
+
+    def reserve(self, items):
+        super().reserve(items)
+        for item in items:
+            self._note_real(item)
+
+    def _note_real(self, item):
+        """Note the address of ``item``, a real item, if it is under a fake
+        prefix, see ``_first_real()``: one the run reserves, and one a
+        mapping file holds, which no value may be given either."""
+        try:
+            addr = int(ipaddress.IPv6Interface(item).ip)
+        except ValueError:
+            return
+        i = bisect.bisect_left(self._real_under, addr)
+        if addr & PREFIX_MASK in (GLOBAL_PREFIX, PRIVATE_PREFIX) and \
+                self._real_under[i:i + 1] != [addr]:
+            self._real_under.insert(i, addr)
+
+    def _first_real(self, start, end):
+        """The first real address from ``start`` to ``end``, or None."""
+        i = bisect.bisect_left(self._real_under, start)
+        if i < len(self._real_under) and self._real_under[i] <= end:
+            return self._real_under[i]
+        return None
 
     def sanitize_item(self, item):
         """Given an IPv6 address, obfuscate it as a network or as a host of
@@ -151,6 +182,17 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
                     ipaddress.IPv6Network((ip, 64), strict=False))
             fake = self._host_in(net, ip)
         return fake
+
+    def known(self, item):
+        value = self.dataset.get(item)
+        if value is None:
+            value = self.dataset.get(item.lower())
+        if value is None and '/' not in item:
+            try:
+                value = self._known_host(ipaddress.IPv6Address(item))
+            except ValueError:
+                return None
+        return value
 
     def real_forms(self, item):
         # the address as found, and as an allocated address is spelled
@@ -222,6 +264,10 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
             try:
                 fake_int = self._allocate_network(prefix, network.prefixlen)
                 net = ObfuscatedIPv6Network(network, fake_int)
+                refused = self.refusal(str(network), net.obfuscated_address)
+                if refused:
+                    raise ValueError(f"refused '{net.obfuscated_address}' for "
+                                     f"{network}: {refused}")
                 self._index_network(net)
             except IPv6PoolExhausted as err:
                 single = self._new_single(prefix)
@@ -273,15 +319,18 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
             start = prefix | (cursor << shift)
             end = start | ((1 << shift) - 1)
             blocker = self._blocker(start, end)
-            if blocker is None:
+            real = self._first_real(start, end)
+            if blocker is None and real is None:
                 self._occupy(start, end)
                 self._net_cursor[key] = cursor + 1
                 return start
             # jump past the occupied range, whether it lies inside the
-            # candidate or around it: its last address, less the prefix and
-            # shifted right past the host bits, is the number of the /plen
-            # it ends in, and the next number is past it
-            cursor = ((blocker[1] - prefix) >> shift) + 1
+            # candidate or around it, or past the real address: its last
+            # address, less the prefix and shifted right past the host
+            # bits, is the number of the /plen it ends in, and the next
+            # number is past it
+            past = max(blocker[1] if blocker else 0, real or 0)
+            cursor = ((past - prefix) >> shift) + 1
         raise IPv6PoolExhausted(
             f"no fake /{plen} left under "
             f"{ipaddress.IPv6Address(prefix).compressed}/{PREFIX_BITS}")
@@ -323,29 +372,21 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
         Each key of ``entries`` is a real network, each value its obfuscated
         network and the hosts seen inside it.
         """
-        self.fallback = list((section or {}).get('fallback', []))
+        self.fallback = list(dict.fromkeys(
+            self.fallback + list((section or {}).get('fallback', []))))
         fallen = set(self.fallback)
         for network, entry in entries.items():
             real = ipaddress.IPv6Network(network)
             fake_int = int(ipaddress.IPv6Interface(entry['obfuscated']).ip)
-            net = ObfuscatedIPv6Network(real, fake_int,
-                                        fallen=network in fallen)
-            self.networks[real] = net
-            self.insert_to_dataset(str(real), net.obfuscated_address)
-            if net.fallen:
-                self._note_single(fake_int)
-            else:
-                self._index_network(net)
-                # from the network's address to its last, with every host
-                # bit set (capacity - 1 is 128 - prefixlen one bits)
-                self._occupy(fake_int, fake_int | (net.capacity - 1))
-                key = (net.prefix, net.prefixlen)
-                # the network's number under its prefix, as
-                # _allocate_network() counts, and the next one after it
-                cursor = ((fake_int - net.prefix) >> (128 - net.prefixlen)) + 1
-                self._net_cursor[key] = max(self._net_cursor.get(key, 1),
-                                            cursor)
+            self._note_real(network)
+            net = self.networks.get(real)
+            if net is None:
+                net = self._load_network(real, fake_int, network in fallen)
             for host, fake_host in entry['hosts'].items():
+                self._note_real(host)
+                if host in net.hosts:
+                    # held from an earlier load, or given by the run
+                    continue
                 net.hosts[host] = fake_host
                 self._hosts[host] = fake_host
                 self.insert_to_dataset(host, fake_host)
@@ -357,6 +398,27 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
                 else:
                     self._note_single(fake)
 
+    def _load_network(self, real, fake_int, fallen):
+        """Take in a loaded network the map does not hold, and occupy its
+        fake range.
+        """
+        net = ObfuscatedIPv6Network(real, fake_int, fallen=fallen)
+        self.networks[real] = net
+        self.insert_to_dataset(str(real), net.obfuscated_address)
+        if net.fallen:
+            self._note_single(fake_int)
+            return net
+        self._index_network(net)
+        # from the network's address to its last, with every host bit set
+        # (capacity - 1 is 128 - prefixlen one bits)
+        self._occupy(fake_int, fake_int | (net.capacity - 1))
+        key = (net.prefix, net.prefixlen)
+        # the network's number under its prefix, as _allocate_network()
+        # counts, and the next one after it
+        cursor = ((fake_int - net.prefix) >> (128 - net.prefixlen)) + 1
+        self._net_cursor[key] = max(self._net_cursor.get(key, 1), cursor)
+        return net
+
     def export_entries(self):
         """Each network with its obfuscated network and hosts, in the shape
         ``load_config`` reads back. Every value is checked to parse; a
@@ -367,9 +429,18 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
             ipaddress.IPv6Interface(net.obfuscated_address)
             for fake_host in net.hosts.values():
                 ipaddress.IPv6Address(fake_host)
+            held = [str(net.real)] if \
+                net.obfuscated_address == str(net.real) else []
+            held += [host for host, fake in net.hosts.items() if host == fake]
+            for item in held:
+                soslog.warning(f"[cleaner] {self.cname} holds '{item}' as "
+                               f"its own obfuscation; not writing it")
+            if held[:1] == [str(net.real)]:
+                continue
             entries[str(net.real)] = {
                 'obfuscated': net.obfuscated_address,
-                'hosts': dict(net.hosts),
+                'hosts': {host: fake for host, fake in net.hosts.items()
+                          if host != fake},
             }
         return entries
 

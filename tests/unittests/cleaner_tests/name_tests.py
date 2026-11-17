@@ -261,16 +261,16 @@ class ShortNameTests(unittest.TestCase):
             _, said, _ = self._clean()
         self.assertFalse([line for line in said if 'three char' in line])
 
-    def test_given_items_reach_a_rebuilt_map(self):
+    def test_given_items_survive_a_fold_in(self):
         _map = SoSUsernameMap()
         self.assertTrue(_map.too_short('joe'))
         _map.given_items = frozenset(['joe'])
         self.assertFalse(_map.too_short('joe'))
         self.assertTrue(_map.too_short('amy'))
         self.assertFalse(SoSKeywordMap().too_short('hp'))
-        fresh = _map.rebuilt({'version': 1, 'entries': {}})
-        self.assertEqual(fresh.add('joe'), 'obfuscateduser0')
-        self.assertEqual(fresh.add('amy'), 'amy')
+        _map.fold_in({'version': 1, 'entries': {}})
+        self.assertEqual(_map.add('joe'), 'obfuscateduser0')
+        self.assertEqual(_map.add('amy'), 'amy')
 
     def test_short_name_from_the_mapping_file_is_replaced_when_given(self):
         # the pair is loaded before the cleaner tells the map what the
