@@ -16,6 +16,8 @@ from os.path import join
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser, eui64_mac, with_eui64
 from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser
+from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
+from sos.cleaner.engine.scan import ScanResult, allocation_order
 from tests.unittests.cleaner_tests.cleaner_utils import _ArchiveFixture
 
 
@@ -77,6 +79,100 @@ class AddressPatternTests(unittest.TestCase):
         self.assertEqual(addresses[0].rsplit(':', 1)[0],
                          addresses[1].rsplit(':', 1)[0])
 
+    def test_an_ipv4_address_in_an_ipv6_one_stays_in_its_network(self):
+        # the /96 an embedded form gives is seen before the /64 holding it
+        lines = ['IPV6ADDR=2001:db8:11:12::10.11.12.13/64',
+                 'IPV6_DEFAULTGW=2001:db8:11:12::1',
+                 'inet6 2001:db8:11:12::a0b:c0d/64 scope global',
+                 'from 2001:db8:11:12::77 via 2001:db8:11:12:0:1:10.11.12.1']
+        parsers = [SoSIPParser(config={}), SoSIPv6Parser(config={})]
+        result = ScanResult()
+        for lineno, line in enumerate(lines):
+            for parser in parsers:
+                for item, column in parser.scan_line(line):
+                    result.add(parser.map_file_key, item,
+                               ('ifcfg', lineno, column))
+        maps = {parser.map_file_key: parser.mapping for parser in parsers}
+        # as an allocation round takes them
+        for key, item in allocation_order(result, maps):
+            maps[key].get(item)
+        mapping = maps['ipv6_map']
+        network = ipaddress.IPv6Network(
+            mapping.dataset['2001:db8:11:12::/64'])
+
+        def inside(value):
+            return ipaddress.IPv6Interface(value).network.subnet_of(
+                network) if '/' in value else \
+                ipaddress.IPv6Address(value) in network
+
+        sixes = ('2001:db8:11:12::/96', '2001:db8:11:12:0:1::/96')
+        for item in sixes + ('2001:db8:11:12::1', '2001:db8:11:12::77'):
+            with self.subTest(item=item):
+                self.assertTrue(inside(mapping.dataset[item]))
+        self.assertNotEqual(*(mapping.dataset[item] for item in sixes))
+        # a later run places one more beside them, and a /96 of its own
+        # where this run would, whichever order the file holds them in
+        section = mapping.export_section()
+        for entries in (section['entries'],
+                        dict(reversed(section['entries'].items()))):
+            again = SoSIPv6Map(config=dict(section, entries=entries))
+            self.assertFalse(again.section_discarded)
+            spans = again._occupied
+            self.assertFalse([pair for pair in zip(spans, spans[1:])
+                              if pair[0][1] >= pair[1][0]])
+            value = again.get('2001:db8:11:12:0:2::/96')
+            self.assertTrue(inside(value))
+            self.assertNotIn(value, [again.dataset[item] for item in sixes])
+            self.assertEqual(again.get('2001:db8:99::/96'),
+                             mapping.get('2001:db8:99::/96'))
+
+    def test_names_for_reverse_dns(self):
+        lines = ['inet 10.11.12.13/24 brd 10.11.12.255',
+                 'inet6 2001:db8:12::5/48',
+                 '10.11.0.0/16 via 10.11.12.1 dev eth0',
+                 'zone "12.11.10.in-addr.arpa" IN { type master; };',
+                 'query: 13.12.11.10.in-addr.arpa IN PTR +',
+                 'zone "2.1.0.0.8.b.d.0.1.0.0.2.ip6.arpa" IN {',
+                 '5.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.'
+                 '2.1.0.0.8.b.d.0.1.0.0.2.ip6.arpa. PTR gibson.',
+                 'automatic empty zone: 11.10.IN-ADDR.ARPA',
+                 'zone 2.1.0.0.8.B.D.0.1.0.0.2.IP6.ARPA/IN: loaded',
+                 # after a '/'
+                 'server=/12.11.10.in-addr.arpa/10.11.12.1',
+                 'local=/2.1.0.0.8.b.d.0.1.0.0.2.ip6.arpa/',
+                 'file "/var/named/12.11.10.in-addr.arpa.zone";',
+                 # RFC 2317: the prefix length is no octet
+                 '0/26.12.11.10.in-addr.arpa. IN NS ns1.',
+                 # a /8 the map does not know, and what says nothing of a
+                 # site
+                 'automatic empty zone: 10.IN-ADDR.ARPA',
+                 'automatic empty zone: D.F.IP6.ARPA']
+        cleaned, misses = self._both_passes(lines, False)
+        self.assertEqual((cleaned, misses), self._both_passes(lines, True))
+        self.assertEqual(misses, [{}, {}])
+        host = cleaned[0].split()[1].split('/')[0].split('.')
+        six = ipaddress.IPv6Interface(cleaned[1].split()[1]).ip
+        nibbles = f"{int(six):032x}"
+        sixteen = cleaned[2].split('/')[0].split('.')
+        zone = '.'.join(host[2::-1])
+        self.assertEqual(cleaned[3:13], [
+            f'zone "{zone}.in-addr.arpa" IN {{ type master; }};',
+            f"query: {'.'.join(host[::-1])}.in-addr.arpa IN PTR +",
+            f'zone "{".".join(nibbles[11::-1])}.ip6.arpa" IN {{',
+            f"{'.'.join(nibbles[::-1])}.ip6.arpa. PTR gibson.",
+            f"automatic empty zone: {'.'.join(sixteen[1::-1])}.IN-ADDR.ARPA",
+            f"zone {'.'.join(nibbles[11::-1]).upper()}.IP6.ARPA/IN: loaded",
+            f"server=/{zone}.in-addr.arpa/{cleaned[2].split()[2]}",
+            f"local=/{'.'.join(nibbles[11::-1])}.ip6.arpa/",
+            f'file "/var/named/{zone}.in-addr.arpa.zone";',
+            f"0/26.{zone}.in-addr.arpa. IN NS ns1."])
+        self.assertEqual(cleaned[13:], lines[13:])
+        # the octets and digits of such a name are no address of their own
+        self.assertEqual(SoSIPParser(config={}).scan_line(lines[4]),
+                         [('10.11.12.13', 7)])
+        self.assertEqual(SoSIPParser(config={}).scan_line(
+            '4.3.2.1.b.d.0.1.0.0.2.ip6.arpa. IN NS ns1.'), [])
+
     def test_an_ipv6_address_with_a_port_after_a_dot(self):
         lines = ['12:00:01 IP6 2a02:1234:5678:9abc::5.22 > '
                  '2a02:1234:5678:9abc::9.51234: Flags [P.]',
@@ -109,6 +205,71 @@ class AddressPatternTests(unittest.TestCase):
         self.assertEqual(cleaned[1].split()[3:], [f"{host}:123", ':::*'])
         self.assertEqual(cleaned[2], lines[2])
         self.assertNotIn('2a02', ' '.join(cleaned))
+
+    def test_ss_ipv6_sockets_without_brackets_keep_their_ports(self):
+        # as iproute2 wrote them before it put the address in brackets
+        lines = ['tcp    ESTAB      0      0      2a02:1234:5678:9abc::5:22 '
+                 '     2a02:1234:5678:9abc::9:51234     users:(("sshd"))',
+                 'ESTAB      0      0      2a02:1234:5678:9abc::5:443 '
+                 '   2a02:1234:5678:9abc::1:8443',
+                 'LISTEN     0      128    :::22                 :::*',
+                 'tcp    ESTAB  0  0  [2a02:1234:5678:9abc::5]:22  '
+                 '[2a02:1234:5678:9abc::9]:4022',
+                 'inet6 2a02:1234:5678:9abc::5/64',
+                 'inet6 2a02:1234:5678:9abc::9/64',
+                 'inet6 2a02:1234:5678:9abc::1/64']
+        cleaned, misses = self._both_passes(lines, True)
+        self.assertEqual(misses, [{}, {}])
+        self.assertEqual(cleaned, self._both_passes(lines, False)[0])
+        host, peer, gateway = (line.split()[1].split('/')[0]
+                               for line in cleaned[4:])
+        self.assertEqual(cleaned[0].split()[4:6],
+                         [f"{host}:22", f"{peer}:51234"])
+        self.assertEqual(cleaned[1].split()[3:],
+                         [f"{host}:443", f"{gateway}:8443"])
+        self.assertEqual(cleaned[2], lines[2])
+        self.assertEqual(cleaned[3].split()[4:],
+                         [f"[{host}]:22", f"[{peer}]:4022"])
+        items = ('2a02:1234:5678:9abc::5', '2a02:1234:5678:9abc::1')
+        self.assertEqual(SoSIPv6Parser(config={}).scan_line(lines[1]),
+                         [(item, lines[1].index(item)) for item in items])
+
+    def test_an_ipv6_address_in_full_with_a_port(self):
+        # nine groups with no '::' are an address and a port, as Java
+        # writes a socket address
+        lines = ['Accepted connection from /2a02:1234:5678:9abc:0:0:0:5:51234',
+                 'peer=/2a02:1234:5678:9abc:0:0:0:9%eth0:8080, closed',
+                 'inet6 2a02:1234:5678:9abc::5/64',
+                 'inet6 2a02:1234:5678:9abc::9/64']
+        cleaned, misses = self._both_passes(lines, False)
+        self.assertEqual(misses, [{}, {}])
+
+        def in_full(address):
+            return ':'.join(f"{int(group, 16):x}" for group in
+                            ipaddress.IPv6Address(address).exploded
+                            .split(':'))
+
+        host, peer = (line.split()[1].split('/')[0] for line in cleaned[2:])
+        self.assertEqual(cleaned[:2], [
+            f"Accepted connection from /{in_full(host)}:51234",
+            f"peer=/{in_full(peer)}%eth0:8080, closed"])
+
+    def test_bytes_written_as_hex_are_no_address_with_a_port(self):
+        # the last line of a 1024-bit modulus and a serial of nine bytes,
+        # as openssl prints a certificate, and old ss output
+        lines = ['    53:4f:00:00:01:00:00:00:01:09',
+                 '        5e:a1:7c:00:3b:44:90:1d:12',
+                 'Serial Number: 0a:0b:0c:0d:0e:0f:10:11:65535',
+                 'ESTAB 0 0 2a02:1234:5678:9abc:0:0:0:5:22 '
+                 '2a02:1234:5678:9abc:0:0:0:6:4022',
+                 'inet6 2a02:1234:5678:9abc::5/64']
+        cleaned, misses = self._both_passes(lines, False)
+        self.assertEqual(misses, [{}, {}])
+        self.assertEqual(cleaned[:3], lines[:3])
+        self.assertNotIn('2a02', ' '.join(cleaned[3:]))
+        # a socket column, as netstat writes it
+        host = cleaned[-1].split()[1].split('/')[0]
+        self.assertEqual(cleaned[3].split()[3], f"{host}:22")
 
     def test_ipv6_addresses_beside_colons(self):
         lines = ['ip=[2a02:1234:5678:9abc::5]::[2a02:1234:5678:9abc::1]:64:'

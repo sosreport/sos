@@ -175,29 +175,105 @@ def compact_form(value):
 # a row of netstat's IPv6 sockets: the protocol, the receive and send
 # queues, then the local and the foreign address, each with its port
 _NETSTAT6 = re.compile(r'^(?:tcp|udp|udpl|raw)6 +\d+ +\d+ +(\S+) +(\S+)')
+# a row of ss's sockets: the protocol where it lists more than one, the
+# state, the receive and send queues, then the local and the peer address,
+# each with its port. Before iproute2 put an IPv6 address in brackets, as
+# on RHEL 7, the port followed the address after a colon alone
+_SS = re.compile(
+    r'^(?:(?:tcp|udp|raw|sctp|dccp|mptcp) +)?'
+    r'(?:ESTAB|LISTEN|UNCONN|SYN-SENT|SYN-RECV|FIN-WAIT-[12]|TIME-WAIT|'
+    r'CLOSE-WAIT|LAST-ACK|CLOSING|CLOSED|UNKNOWN) +\d+ +\d+ +(\S+) +(\S+)')
+_SS_START = ('tcp', 'udp', 'raw', 'sctp', 'dccp', 'mptcp', 'ESTAB', 'LISTEN',
+             'UNCONN', 'SYN-', 'FIN-', 'TIME-', 'CLOS', 'LAST-', 'UNKNOWN')
 
 
-def netstat_addresses(line):
-    """The addresses of a row of netstat's IPv6 sockets, as ``(start, end,
-    address)``: each column up to the colon before its port, and before
-    the zone of a link-local address. The pattern cannot part a port from
-    the address, as '2001:db8::5:22' is an address too. Any other line
-    has none.
+def _socket_columns(nikon):
+    """The address of each socket column of ``nikon``, a match of
+    _NETSTAT6 or _SS, as ``(start, end, address)``: the column up to the
+    colon before its port, and before the zone of a link-local address. A
+    column in brackets, or with an IPv4 address, is the pattern's.
     """
-    if not line.startswith(('tcp6', 'udp6', 'udpl6', 'raw6')):
-        return []
-    nikon = _NETSTAT6.match(line)
-    if nikon is None:
-        return []
     found = []
     for group in (1, 2):
         address, _, port = nikon.group(group).rpartition(':')
         address = address.split('%')[0]
-        if ':' in address and '.' not in address and \
-                (port.isdigit() or port == '*'):
+        if ':' in address and '.' not in address and '[' not in address \
+                and (port.isdigit() or port == '*'):
             start = nikon.start(group)
             found.append((start, start + len(address), address))
     return found
+
+
+def netstat_addresses(line):
+    """The addresses of a row of netstat's IPv6 sockets, or of ss's, as
+    ``(start, end, address)``, see _socket_columns(). The pattern cannot
+    part a port from the address, as '2001:db8::5:22' is an address too.
+    Any other line has none.
+    """
+    if line.startswith(('tcp6', 'udp6', 'udpl6', 'raw6')):
+        row = _NETSTAT6.match(line)
+    elif line.startswith(_SS_START):
+        row = _SS.match(line)
+    else:
+        return []
+    return [] if row is None else _socket_columns(row)
+
+
+# an address in full, eight groups, then a colon and a port, as Java
+# writes a socket address, '/2001:db8:0:0:0:0:0:5:51234': nine groups with
+# no '::' are no address, so the last is a port. Eight groups of two hex
+# digits each are bytes, as a certificate's modulus or serial is written
+_FULL_WITH_PORT = re.compile(
+    r'(?<![\w:.-])(?!(?:[0-9a-fA-F]{2}:){8})'
+    r'((?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4})'
+    r'(?:%[\w.-]+)?:[0-9]{1,5}(?![\w:]|\.[0-9])')
+
+
+def full_with_port(line):
+    """The ``(start, end, address)`` of each address in full with a port
+    after it in ``line``, see _FULL_WITH_PORT: a word of the line with
+    eight colons."""
+    if line.count(':') < 8 or \
+            all(word.count(':') < 8 for word in line.split()):
+        return []
+    return [(match.start(1), match.end(1), match.group(1))
+            for match in _FULL_WITH_PORT.finditer(line)]
+
+
+# a name for reverse DNS: an address's 32 hex digits in reverse order, a
+# label each, or, for a zone, the first of a network's, as
+# '2.1.0.0.8.b.d.0.1.0.0.2.ip6.arpa' for 2001:db8:12::/48, also after a
+# '/', as in dnsmasq's 'local=/2.1.0.0.8.b.d.0.1.0.0.2.ip6.arpa/'
+_REVERSE = re.compile(
+    r'(?<![\w-])((?:[0-9a-f]\.){0,31}[0-9a-f])\.ip6\.arpa(?![\w-])',
+    re.IGNORECASE)
+
+
+def reverse_addresses(line):
+    """The ``(start, end, item)`` of the address or network each name for
+    reverse DNS in ``line`` holds, see _REVERSE, with the span of its
+    digits. The map keeps what says nothing of a site, as the zones of
+    fd00::/8 and fe80::/10 that DNS servers name.
+    """
+    if 'arpa' not in line and 'ARPA' not in line:
+        return []
+    found = []
+    for phreak in _REVERSE.finditer(line):
+        digits = phreak.group(1)[::-2]
+        item = _compact_item(digits.ljust(32, '0'))
+        if len(digits) < 32:
+            item += f"/{4 * len(digits)}"
+        found.append((phreak.start(1), phreak.end(1), item))
+    return found
+
+
+def _reverse_value(value, written):
+    """What pass two writes in place of the digits of a name for reverse
+    DNS: as many of the value's, in reverse order and the case written."""
+    digits = compact_form(value)[:len(written) // 2 + 1]
+    if written.upper() == written:
+        digits = digits.upper()
+    return '.'.join(reversed(digits))
 
 
 def _compact_value(value, _written):
@@ -216,8 +292,16 @@ def _embedded_value(value, _written):
 
 def _netstat_value(value, _written):
     """What pass two writes in place of the address of a socket column of
-    a netstat row: its value, keeping the zone and port as written."""
+    a netstat or ss row: its value, keeping the zone and port as written."""
     return value
+
+
+def _full_value(value, _written):
+    """What pass two writes in place of an address in full before a port:
+    the value in full, each group without its leading zeros, as Java
+    writes it."""
+    return ':'.join(f"{int(group, 16):x}" for group in
+                    ipaddress.IPv6Address(value).exploded.split(':'))
 
 
 class SoSIPv6Parser(SoSCleanerParser):
@@ -301,7 +385,9 @@ class SoSIPv6Parser(SoSCleanerParser):
     def finders(self):
         return (Finder(compact_addresses, _compact_value, True),
                 Finder(embedded_addresses, _embedded_value, False),
-                Finder(netstat_addresses, _netstat_value, False))
+                Finder(netstat_addresses, _netstat_value, False),
+                Finder(full_with_port, _full_value, False),
+                Finder(reverse_addresses, _reverse_value, False))
 
     def _parse_known_forms(self, line):
         found = []

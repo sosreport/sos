@@ -52,6 +52,20 @@ _REFERENCE_ID = re.compile(r'^Reference ID\s*: ([0-9A-F]{8}) \(([^)]*)\)')
 # leading zeros, which from 1.0.0.0 up is seven or eight digits
 _FLOW_HEX = re.compile(
     r'(?:\breg[0-9]+=|\b(?:load|set_field):)0x([0-9a-f]{7,8})(?![0-9a-zA-Z])')
+# a name for reverse DNS: an address's octets in reverse order, or, for a
+# zone, the first one, two or three of a network's, as
+# 'zone "12.11.10.in-addr.arpa"' for 10.11.12.0/24, and after a '/', as in
+# dnsmasq's 'server=/12.11.10.in-addr.arpa/', but not after the prefix
+# length of an RFC 2317 zone, '0/26.12.11.10.in-addr.arpa'
+_REVERSE = re.compile(
+    r'(?<![\w-])(?<![0-9]/)'
+    r'((?:[0-9]{1,3}\.){0,3}[0-9]{1,3})\.in-addr\.arpa(?![\w-])',
+    re.IGNORECASE)
+# the end of a name for reverse DNS, this one or SoSIPv6Parser's, after an
+# address the pattern took: it is no address there
+_REVERSE_END = re.compile(r'(?:\.[0-9a-f])*\.(?:in-addr|ip6)\.arpa(?![\w-])',
+                          re.IGNORECASE)
+_ARPA = re.compile(r'\.arpa', re.IGNORECASE)
 # a run of numbers joined by dots
 _RUN = re.compile(r'[0-9]+(?:\.[0-9]+)*')
 # what _run_kind() finds an address that starts a longer run to be
@@ -100,6 +114,41 @@ def _hex(address, _written=None):
     chronyc writes in hex, see SoSIPParser._chrony_items()."""
     return bytes(int(part) for part in
                  address.split('/')[0].split('.')).hex().upper()
+
+
+def _reverse_items(line):
+    """The ``(start, end, item)`` of the address or network each name for
+    reverse DNS in ``line`` holds, see _REVERSE, with the span of its
+    octets."""
+    if not _ARPA.search(line):
+        return []
+    found = []
+    for match in _REVERSE.finditer(line):
+        octets = [int(octet) for octet in match.group(1).split('.')]
+        if max(octets) > 255:
+            continue
+        item = '.'.join(str(octet) for octet in reversed(octets))
+        if len(octets) < 4:
+            item += '.0' * (4 - len(octets)) + f"/{8 * len(octets)}"
+        found.append((match.start(1), match.end(1), item))
+    return found
+
+
+def _reverse_hosts(line):
+    """The addresses, and the /24 networks of zones, that names for
+    reverse DNS in ``line`` hold, see _reverse_items(). A zone of a /16 or
+    a /8 is only looked up, by SoSIPParser._known_zones(): DNS servers
+    name the zones of every private and reserved one, which would each
+    take as much of the fake range."""
+    return [found for found in _reverse_items(line)
+            if not found[2].endswith(('/8', '/16'))]
+
+
+def _reverse_value(value, written):
+    """What pass two writes in place of the octets of a name for reverse
+    DNS: as many of the value's, in reverse order."""
+    count = written.count('.') + 1
+    return '.'.join(reversed(value.split('/')[0].split('.')[:count]))
 
 
 def _hex_items(line):
@@ -226,6 +275,8 @@ class SoSIPParser(SoSCleanerParser):
         after = line[match.end(1):match.end(1) + 1]
         if not after or after not in '.0123456789':
             return True
+        if after == '.' and _REVERSE_END.match(line, match.end(1)):
+            return False
         return _run_kind(line, match.start(1)) in (None, ADDRESS)
 
     def _may_match(self, line):
@@ -235,7 +286,8 @@ class SoSIPParser(SoSCleanerParser):
         self.mapping.hex_values()
 
     def _parse_known_forms(self, line):
-        found = self._known_hex(line) + self._flow_hex(line)
+        found = (self._known_hex(line) + self._flow_hex(line) +
+                 self._known_zones(line))
         if self._may_match(line):
             for match in self._known_after.finditer(line):
                 found.extend(self._known_address(match))
@@ -320,6 +372,19 @@ class SoSIPParser(SoSCleanerParser):
                               f"{int(fake, 16):x}"))
         return found
 
+    def _known_zones(self, line):
+        """The ``(start, end, value)`` of the octets of each name for
+        reverse DNS of a /16 or /8 zone, see _reverse_hosts(), if the map
+        knows its network."""
+        found = []
+        for start, end, item in _reverse_items(line):
+            if item.endswith(('/8', '/16')):
+                value = self.mapping.known(item)
+                if value is not None:
+                    found.append((start, end,
+                                  _reverse_value(value, line[start:end])))
+        return found
+
     def _chrony_items(self, line):
         """The ``(start, end, address)`` of each address chronyc writes in
         hex, in network byte order, in ``line``: the address of a source,
@@ -339,4 +404,5 @@ class SoSIPParser(SoSCleanerParser):
         return [(entry.start(1), entry.end(1), _dotted(entry.group(1)))]
 
     def finders(self):
-        return (Finder(self._chrony_items, _hex, False),)
+        return (Finder(self._chrony_items, _hex, False),
+                Finder(_reverse_hosts, _reverse_value, False))
