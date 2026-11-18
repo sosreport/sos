@@ -426,7 +426,7 @@ class UsernameTests(unittest.TestCase):
             self.assertNotIn(name, users.dataset)
             self.assertIn(name, users.kept_names)
         # an owner of that name, with the id of a person, keeps it too
-        ledger = cleaner.dress_ledger(MemberLedger())
+        ledger = cleaner.context.dress_ledger(MemberLedger())
         self.assertEqual(ledger.written_name('gibsonos', FIRST_USER_ID),
                          'gibsonos')
         self.assertEqual(ledger.written_name('GIBSONOS', FIRST_USER_ID), '')

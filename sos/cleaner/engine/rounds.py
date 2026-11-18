@@ -57,12 +57,6 @@ class AllocationRounds():
         self.log_error = log_error
         # set by start() until stop()
         self.started = False
-        # whether a pass two has begun, which the reports cleaned after it
-        # do not change; and the items a round gave a value after that
-        # which the reports already cleaned may hold as written, see
-        # SoSMap.late_items()
-        self.pass_two_started = False
-        self.late_names = set()
         self._enabled = False
         # the open round, as the ExitStack that holds its lock
         self._open = None
@@ -244,7 +238,7 @@ class AllocationRounds():
             raise ValueError(f"sections changed by another run cannot be "
                              f"loaded: {garbage}")
 
-    def allocate(self, result):
+    def allocate(self, result, real=None):
         """Give every candidate pass one found its value, in the parent and
         in the order of ``allocation_order()``, so the values follow where
         items are first seen rather than the order workers meet them. Each
@@ -260,8 +254,15 @@ class AllocationRounds():
                         first seen where they are
         :type result:   ``ScanResult``
 
-        :returns:   Per map key, every key the round added, each with
-                    where the candidate that added it was first seen
+        :param real:    For the items of archives that differ in whether a
+                        text equal to a value is taken for one: given an
+                        item's position, the ``values_real`` the maps take
+                        it with, see ``SoSMap.taken_as_fake()``. Without
+                        it, the maps' own
+        :type real:     ``callable``
+
+        :returns:   Per map key, every key the round added, each with the
+                    position of the candidate that added it
         :rtype:     ``dict``
         """
         maps = {p.map_file_key: p.mapping for p in self.parsers}
@@ -271,24 +272,38 @@ class AllocationRounds():
             for item, position in list(found.items()):
                 for implied in maps[key].implied_items(item):
                     result.add(key, implied, position)
-            if found:
-                # no item of the round is given a value another is
-                maps[key].reserve(list(found))
+            # no item of the round is given a value another is; but what a
+            # node cleaned before holds may be a value itself, and is no
+            # real item
+            mine = [item for item, position in found.items()
+                    if real is None or real(position)]
+            if mine:
+                maps[key].reserve(mine)
         summary = {}
-        for key, item in allocation_order(result, maps):
-            mapping = maps.get(key)
-            if mapping is None or mapping.candidate(item) is None:
-                continue
-            count = len(mapping.dataset)
-            kind = result.kind(key, item)
-            if kind is None:
-                mapping.get(item)
-            else:
-                mapping.add_item(item, kind)
-            for new in added_keys(mapping, count):
-                summary.setdefault(key, {}).setdefault(
-                    new, result.items[key][item][0])
-        if self.pass_two_started:
-            for key, found in summary.items():
-                self.late_names.update(maps[key].late_items(found))
+        with contextlib.ExitStack() as stack:
+            if real is not None:
+                # given back as they were when the round ends
+                for mapping in maps.values():
+                    stack.enter_context(
+                        mapping.values_as_real(mapping.values_real))
+            taken = None
+            for key, item in allocation_order(result, maps):
+                mapping = maps.get(key)
+                if mapping is None:
+                    continue
+                position = result.items[key][item]
+                if real is not None and real(position) != taken:
+                    taken = real(position)
+                    for each in maps.values():
+                        each.values_real = taken
+                if mapping.candidate(item) is None:
+                    continue
+                count = len(mapping.dataset)
+                kind = result.kind(key, item)
+                if kind is None:
+                    mapping.get(item)
+                else:
+                    mapping.add_item(item, kind)
+                for new in added_keys(mapping, count):
+                    summary.setdefault(key, {}).setdefault(new, position)
         return summary

@@ -11,16 +11,21 @@
 # pylint: disable=no-member
 
 import bisect
+import collections
 import contextlib
 import math
 import re
 
 from sos.cleaner.mappings import SoSMap
 
-
-def _as_written(text):
-    """A lookup that answers every match with the match itself"""
-    return text
+# a way a parser finds items other than its pattern, see finders():
+# find(line) gives (start, end, item, ...) for each item in the line;
+# write(value, written, ...) gives the text pass two writes in place of
+# what was written there, given what find() gave after the item, or is
+# None where pass two leaves the item to _parse_known_forms(); counts_all
+# is whether pass two counts every item it finds, or only those it
+# replaces
+Finder = collections.namedtuple('Finder', 'find write counts_all')
 
 
 def _moved_spans(written, applied):
@@ -98,6 +103,24 @@ class SoSCleanerParser():
     :cvar map_file_key: The key in the ``map_file`` to read when loading
                         previous obfuscation matches
     :vartype map_file_key: ``str``
+
+    Writing a parser and its map:
+
+    1. Set ``name``, ``map_file_key``, ``map_class`` and ``regex_pattern``,
+       whose group 1 is the item, and ``parser_skip_files``.
+    2. List the ways items are found besides the pattern in ``finders()``,
+       never in ``scan_line()`` or ``_parse_line()``, so that pass one finds
+       every item pass two replaces.
+    3. For a costly pattern, give ``_may_match()`` a cheaper test every
+       match passes.
+    4. Replace forms that are only looked up, never given a value, in
+       ``_parse_known_forms()``, with its tables made in
+       ``prepare_lookups()``.
+    5. Give the map ``sanitize_item()`` and the hooks of ``SoSMap`` its
+       policy needs, and add it to the test that holds every map's
+       ``candidate()`` to its ``get()``.
+    6. Add the parser's forms to the tests of text that must stay as
+       written.
     """
 
     name = 'Undefined Parser'
@@ -116,11 +139,6 @@ class SoSCleanerParser():
     # whether the map replaces the owner and group names of archive
     # members, see SoSCleaner.owner_name()
     cleans_owner_names = False
-    # whether the reports of a sos collect archive are read for the
-    # parser's matches before any is cleaned, see
-    # sos.cleaner.engine.harvest: for a map that writes a match by what a
-    # longer one, perhaps first seen in a later report, has taught it
-    reads_ahead = False
 
     def __init__(self, config, skip_cleaning_files=[],
                  strict_tokenisation=False):
@@ -135,6 +153,7 @@ class SoSCleanerParser():
         # sorted (start, end) spans; None outside parse_line() and
         # parse_string_for_keys()
         self._written = None
+        self._finders = tuple(self.finders())
         self._generate_skip_regexes()
 
     def remember(self):
@@ -411,7 +430,8 @@ class SoSCleanerParser():
 
     def _parse_line(self, line):
         """Check the provided line against the parser regex patterns to try
-        and discover _new_ items to obfuscate
+        and discover _new_ items to obfuscate: each of ``finders()`` in
+        turn, then the pattern, on the line as the one before left it.
 
         :param line: The line to parse for possible matches for obfuscation
         :type line: ``str``
@@ -419,9 +439,66 @@ class SoSCleanerParser():
         :returns: The obfsucated line, and the number of changes made
         :rtype: ``tuple``, ``(str, int))``
         """
-        if not self._may_match(line):
-            return line, 0
+        line, count = self._run_finders(line)
+        if self._may_match(line):
+            line, more = self._replace_pattern(line)
+            count += more
+        return line, count
+
+    def finders(self):
+        """The ways the parser finds items other than its pattern, as
+        ``Finder``s, in the order pass two runs them, all before the
+        pattern. Pass one runs the same ones, and asks the map for the
+        candidate of each item they find, so that the two passes cannot
+        find different items. Parsers whose items also stand where, or in
+        forms, the pattern does not take override this.
+
+        :rtype: ``tuple``
+        """
+        return ()
+
+    def _run_finders(self, line):
+        """Pass two's run of ``finders()``: each writes the value of what it
+        finds in its place, on the line as the one before left it.
+
+        :returns: The line, and the number of items counted
+        :rtype: ``tuple``, ``(str, int)``
+        """
+        count = 0
+        for finder in self._finders:
+            if finder.write is None:
+                continue
+            found = []
+            seen = 0
+            for start, end, item, *how in finder.find(line):
+                if self._is_written(start, end):
+                    continue
+                seen += 1
+                value = self._ask(self.mapping.get, item, item)
+                if value != item:
+                    found.append((start, end, finder.write(
+                        value, line[start:end], *how)))
+            line, applied = self._put_values(line, found)
+            count += seen if finder.counts_all else applied
+        return line, count
+
+    def _replace_pattern(self, line):
+        """Pass two's run of the parser's pattern, on a line that may hold
+        a match of it. Parsers that read their pattern's matches otherwise
+        override this and ``_scan_pattern()`` together.
+
+        :returns: The line, and the number of matches
+        :rtype: ``tuple``, ``(str, int)``
+        """
         return self._replace_matches(line, self.mapping.get)
+
+    def _scan_pattern(self, line):
+        """Pass one's run of the parser's pattern: the ``(item, column)``
+        of each match the map would allocate.
+
+        :rtype: ``list``
+        """
+        return self._scan_matches(line, self.mapping.candidate)
 
     def _may_match(self, line):  # pylint: disable=unused-argument
         """Whether the parser's pattern can match anywhere in ``line``.
@@ -515,21 +592,18 @@ class SoSCleanerParser():
         :type line:     ``str``
 
         :returns:   ``(item, column)`` for each, the item as the map would
-                    store it
+                    store it, in the order of their columns
         :rtype:     ``list``
         """
-        return self._scan_matches(line, self.mapping.candidate)
-
-    def matches_as_written(self, line):
-        """Every match of the pattern in ``line``, as written, that is not
-        one of the map's own values: what ``scan_line()`` would ask the
-        map about, for a reader that cannot ask it yet. Each comes with its
-        kind, see ``match_kind()``.
-
-        :rtype:     ``list`` of ``(str, str or None)``
-        """
-        return [(item, self.match_kind(line, column))
-                for item, column in self._scan_matches(line, _as_written)]
+        found = self._scan_pattern(line)
+        for finder in self._finders:
+            for start, _, item, *_ in finder.find(line):
+                item = self._ask(self.mapping.candidate, item, None)
+                if item is not None:
+                    found.append((item, start))
+        if self._finders:
+            found.sort(key=lambda item: item[1])
+        return found
 
     def match_kind(self, line, start):  # pylint: disable=unused-argument
         """The kind of the item a match that starts at ``start`` in

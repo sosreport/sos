@@ -20,6 +20,7 @@ from datetime import datetime
 from multiprocessing import connection
 
 from sos.cleaner.archives import extract_archive
+from sos.cleaner.engine.context import ArchiveCounts
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
 from sos.cleaner.engine.scan import ScanResult, skipped_by_all
 from sos.cleaner.engine.workers import Step, WorkerPool
@@ -41,6 +42,59 @@ def _pack_node(archive, method, threads):
 def link_name(archive, symlink):
     """The path of ``symlink`` in ``archive``, from the archive's root."""
     return symlink.split(archive.extracted_path)[1].lstrip('/')
+
+
+def renamed_directories(archive):
+    """The directories of ``archive`` the parent renames after pass two,
+    as ``(dirpath, name)``, in the order it renames them: the deepest
+    first, and those of one directory in name order, so that of two names
+    that obfuscate to one the same one is given it on every run. Pass one
+    scans the same names.
+    """
+    for dirpath in sorted(archive.get_directory_list(), reverse=True):
+        for name in sorted(os.listdir(dirpath)):
+            if os.path.isdir(os.path.join(dirpath, name)):
+                yield dirpath, name
+
+
+def renamed_symlinks(archive, parsers):
+    """The symlinks of ``archive`` the parent renames after pass two, as
+    ``(symlink, name, skipped)``, ``name`` its path from the archive's
+    root. Pass two leaves the name of one ``skipped`` alone, as renaming
+    it would break it where its target was not cleaned, and pass one does
+    not scan it either.
+    """
+    for symlink in archive.get_symlinks():
+        name = link_name(archive, symlink)
+        yield symlink, name, skipped_by_all(parsers, name)
+
+
+def scan_names(archive, parsers, result):
+    """Pass one over the names the parent renames after pass two: the
+    archive's own name, every directory name, and each symlink's path and
+    target, as ``ArchiveRun.rename()`` hands them to the maps.
+
+    :param parsers:     The run's parsers
+    :type parsers:      ``list``
+
+    :param result:      Where the items go
+    :type result:       ``ScanResult``
+    """
+    engine = archive.engine
+    engine.scan_name(archive.archive_name, '', result)
+    for dirpath, _name in renamed_directories(archive):
+        engine.scan_name(
+            _name,
+            os.path.relpath(os.path.join(dirpath, _name),
+                            archive.extracted_path),
+            result
+        )
+    for symlink, _sym, skipped in renamed_symlinks(archive, parsers):
+        if skipped:
+            continue
+        engine.scan_name(_sym, _sym, result)
+        engine.scan_name(os.readlink(symlink), _sym, result,
+                         column=len(_sym) + 1)
 
 
 def free_path(dirpath, name):
@@ -66,13 +120,14 @@ def archive_worker(pool):
     the renames it made, see ``note_rename()``.
     """
     arc = pool.archive
+    engine = arc.engine
     result = ScanResult() if pool.task == 'scan' else None
     if pool.task == 'obfuscate':
         arc.renames = []
-        for parser in arc.parsers:
+        for parser in engine.parsers:
             parser.mapping.freeze()
     # no map changes in this process from here on
-    for parser in arc.parsers:
+    for parser in engine.parsers:
         parser.mapping.values_real = not arc.cleaned_before
         parser.remember()
     try:
@@ -83,8 +138,8 @@ def archive_worker(pool):
                     result = (arc.files_obfuscated_count,
                               arc.total_sub_count, arc.removed_file_count,
                               {p.map_file_key: p.mapping.misses
-                               for p in arc.parsers if p.mapping.misses},
-                              arc.failed_files, arc.renames)
+                               for p in engine.parsers if p.mapping.misses},
+                              engine.failed_files, arc.renames)
                 try:
                     pool.send(result)
                 except OSError as e:
@@ -95,9 +150,9 @@ def archive_worker(pool):
                 break
             file, size = item
             if pool.task == 'scan':
-                arc.scan_arc_file(file, result)
+                engine.scan_arc_file(file, result)
             else:
-                arc.obfuscate_arc_file(file)
+                engine.obfuscate_arc_file(file)
             pool.file_done(size)
     except KeyboardInterrupt:
         # catch user's interruption cleanly in the child process
@@ -127,31 +182,36 @@ class ArchiveRun():
     In order: ``begin()``; the extraction; pass one, then
     ``end_pass_one()``; ``allocate()``, the allocation round; pass two,
     then ``end_pass_two()``; the repack, or ``repack_failed()``; and
-    ``complete()``. A dry run's archive is done after the round. An
-    archive whose step fails is given up, see ``give_up()``, and the
-    others go on.
+    ``complete()``. A dry run's archive is done after the round. A report
+    of a sos collect archive, and its own files, come with pass one and
+    the round done, see ``CollectScan``: ``ready_pass_two()`` follows the
+    extraction. An archive whose step fails is given up, see
+    ``give_up()``, and the others go on.
 
-    :param cleaner:     The cleaner whose archive it is
-    :type cleaner:      ``SoSCleaner``
+    :param context:     What the run it is part of works with
+    :type context:      ``RunContext``
 
     :param index:       Its place in the pipeline
     :type index:        ``int``
 
     :param archive:     The archive or directory
     :type archive:      ``SoSObfuscationArchive``
+
+    :param outer:       Whether it is a sos collect archive's own files,
+                        cleaned after its reports and packed with them by
+                        ``rebuild_nested_archive()``
+    :type outer:        ``bool``
     """
 
     (WAITING, EXTRACTING, EXTRACTED, SCANNING, SCANNED, REWRITING, PACKING,
      DONE, FAILED) = range(9)
 
-    def __init__(self, cleaner, index, archive):
-        self.cleaner = cleaner
+    def __init__(self, context, index, archive, outer=False):
+        self.context = context
         self.index = index
         self.archive = archive
-        self.dry = cleaner.dry_run
-        # the files of a sos collect archive itself, cleaned after its
-        # nodes and packed with them by rebuild_nested_archive()
-        self.outer = archive is cleaner.nested_archive
+        self.dry = context.options.dry_run
+        self.outer = outer
         self.stage = self.WAITING
         # the extraction or repack running, or the pool scanning or
         # rewriting its files
@@ -159,9 +219,13 @@ class ArchiveRun():
         self.pool = None
         # what pass one found, until the allocation round has used it
         self.result = None
+        # the classification of its files the collect's scan gave, which
+        # takes the place of pass one and the round
+        self.found = None
         self.md = None
         self.started = None
-        self.counts = (0, 0, 0)
+        # what end_pass_two() counted, for complete()
+        self.counts = None
         self.size = 0
         # the threads its pack step compresses with, while it packs
         self.pack_threads = 0
@@ -191,9 +255,9 @@ class ArchiveRun():
         """
         if not self.outer:
             verb = 'Scanning' if self.dry else 'Obfuscating'
-            self.cleaner.ui_log.info(f"{verb} {self.archive.archive_path}")
+            self.context.ui_log.info(f"{verb} {self.archive.archive_path}")
         if not self.dry:
-            self.md = self.cleaner.cleaner_md.add_section(
+            self.md = self.context.manifest.add_section(
                 self.archive.archive_name)
             self.started = datetime.now()
             self.md.add_field('start_time', self.started)
@@ -222,71 +286,58 @@ class ArchiveRun():
         result = ScanResult()
         for part in parts:
             result.merge(part)
-        with self.cleaner.rounds.values_as_found(self.archive):
+        with self.context.rounds.values_as_found(self.archive):
             self.scan_names(result)
         self.result = result
 
     def scan_names(self, result):
-        """Pass one over the names the parent renames after the workers:
-        the archive's own name, every directory name, and each symlink's
-        path and target, as ``rename()`` hands them to the maps.
+        """Pass one over the names the parent renames after the workers,
+        see ``scan_names()``.
 
         :param result:      Where the items go
         :type result:       ``ScanResult``
         """
-        archive = self.archive
-        archive.scan_name(archive.archive_name, '', result)
-        for dirpath in archive.get_directory_list():
-            for _name in os.listdir(dirpath):
-                _dirname = os.path.join(dirpath, _name)
-                if os.path.isdir(_dirname):
-                    archive.scan_name(
-                        _name,
-                        os.path.relpath(_dirname, archive.extracted_path),
-                        result
-                    )
-        for symlink in archive.get_symlinks():
-            _sym = link_name(archive, symlink)
-            if skipped_by_all(self.cleaner.parsers, _sym):
-                continue
-            archive.scan_name(_sym, _sym, result)
-            archive.scan_name(os.readlink(symlink), _sym, result,
-                              column=len(_sym) + 1)
+        scan_names(self.archive, self.context.parsers, result)
 
     def allocate(self):
         """The allocation round for what pass one found. It readies the
         archive for pass two, or for a dry run ends with it: what the round
-        gave new values is added to the cleaner's ``proposed``, with where
-        it was first seen as a path that starts with the archive's name,
-        and the archive's extraction is removed, so that a collect has one
-        node extracted at a time.
+        gave new values is proposed, see ``RunResults.propose()``, with
+        where it was first seen as a path that starts with the archive's
+        name, and the archive's extraction is removed.
 
         :returns:   Whether pass two follows
         :rtype:     ``bool``
         """
-        rounds = self.cleaner.rounds
+        rounds = self.context.rounds
         result, self.result = self.result, None
         with rounds.locked(), rounds.values_as_found(self.archive):
             summary = rounds.allocate(result)
         if self.dry:
             for key, booty in summary.items():
-                for item, path in booty.items():
-                    self.cleaner.proposed.setdefault(key, {}).setdefault(
-                        item, os.path.join(self.archive.archive_name, path))
+                for item, position in booty.items():
+                    self.context.results.propose(
+                        key, item, os.path.join(self.archive.archive_name,
+                                                position[0]))
             self.archive.report_msg("Scan completed")
             self.remove_extraction()
             return False
+        self.ready_pass_two(result.files)
+        return True
+
+    def ready_pass_two(self, files):
+        """Ready the archive for pass two, with ``files``, the
+        classification pass one gave each file, ``{path: FileAction}``.
+        """
         self.archive.report_msg("Beginning obfuscation...")
-        rounds.pass_two_started = True
         if not self.archive.is_tarfile:
             # cleaned where it is, not in an extraction of ours
-            self.cleaner.changed_in_place = True
+            self.context.results.changed_in_place = True
             # before any value is written, as a run that stops part
             # way leaves them in it
             self.archive.note_cleaned()
-        self.archive.file_actions = result.files
-        self.cleaner.prepare_lookups()
-        return True
+        self.archive.engine.file_actions = files
+        self.context.prepare_lookups()
 
     def end_pass_two(self, parts):
         """What follows the workers of pass two: add up what they sent,
@@ -296,12 +347,13 @@ class ArchiveRun():
         :param parts:   What each worker sent, see ``archive_worker()``
         :type parts:    ``list``
 
-        :returns:   The archive's obfuscated name
-        :rtype:     ``str``
+        :returns:   The archive's obfuscated name, and what pass two
+                    counted
+        :rtype:     ``tuple``, ``(str, ArchiveCounts)``
         """
         archive = self.archive
-        cleaner = self.cleaner
-        archive.file_actions = None
+        context = self.context
+        archive.engine.file_actions = None
         files_obfuscated_count = total_sub_count = removed_file_count = 0
         misses = {}
         failed = []
@@ -316,19 +368,18 @@ class ArchiveRun():
                 archive.ledger.note_rename(parent, new_name, old_name,
                                            current=current)
         unrenamed = []
-        with cleaner.rounds.values_as_found(archive):
+        with context.rounds.values_as_found(archive):
             top_name = self.rename(misses, unrenamed)
-            cleaner.dress_ledger(archive.ledger)
+            context.dress_ledger(archive.ledger)
         archive.note_cleaned()
         # under the names the renames gave them, and with the owner names
         # the maps write
         archive.repack_dirs()
-        self.report_misses(misses)
-        self.report_unrenamed(unrenamed)
-        cleaner.report_failed_files(archive, self.md, failed)
-        self.counts = (files_obfuscated_count, total_sub_count,
-                       removed_file_count)
-        return top_name
+        self.counts = ArchiveCounts(
+            files_obfuscated_count, total_sub_count, removed_file_count,
+            self.report_misses(misses), self.report_unrenamed(unrenamed),
+            context.report_failed_files(archive, self.md, failed))
+        return top_name, self.counts
 
     def rename(self, misses, unrenamed):
         """The renames pass two leaves to the parent: directory names and
@@ -348,14 +399,14 @@ class ArchiveRun():
 
         :raises CleanerFatalError: if the archive's name cannot be cleaned
         """
-        parsers = self.cleaner.parsers
+        parsers = self.context.parsers
         for parser in parsers:
             parser.mapping.freeze()
         try:
             unrenamed.extend(self.rename_directories())
             unrenamed.extend(self.rename_symlinks())
-            self.archive.set_miss_context('')
-            return self.cleaner.obfuscate_string(self.archive.archive_name)
+            self.archive.engine.set_miss_context('')
+            return self.context.obfuscate_string(self.archive.archive_name)
         finally:
             add_misses(misses, {p.map_file_key: p.mapping.thaw()
                                 for p in parsers})
@@ -372,37 +423,34 @@ class ArchiveRun():
         :rtype:     ``list``
         """
         archive = self.archive
-        cleaner = self.cleaner
-        cleaner.log_info("Obfuscating symlink names",
+        context = self.context
+        context.log_info("Obfuscating symlink names",
                          caller=archive.archive_name)
         unrenamed = []
-        for symlink in archive.get_symlinks():
-            # relative name of the symlink in the archive
-            _sym = link_name(archive, symlink)
+        for symlink, _sym, skipped in renamed_symlinks(archive,
+                                                       context.parsers):
             try:
-                # don't obfuscate symlinks for files that we skipped the first
-                # obfuscation of, as that would create broken links
-                if skipped_by_all(cleaner.parsers, _sym):
-                    cleaner.log_debug(
+                if skipped:
+                    context.log_debug(
                         f"Skipping obfuscation of symlink {_sym} due to skip "
                         f"pattern match"
                     )
                     continue
-                cleaner.log_debug(f"Obfuscating symlink {_sym}",
+                context.log_debug(f"Obfuscating symlink {_sym}",
                                   caller=archive.archive_name)
                 # current target of symlink, again relative to the archive
                 _target = os.readlink(symlink)
-                archive.set_miss_context(_sym)
+                archive.engine.set_miss_context(_sym)
                 # get the potentially renamed symlink name, this time the full
                 # path as it exists on disk
                 _ob_sym_name = os.path.join(
                     archive.extracted_path,
-                    archive.fit_path_name_max(cleaner.obfuscate_name(_sym),
+                    archive.fit_path_name_max(context.obfuscate_name(_sym),
                                               _sym)
                 )
                 # get the potentially renamed relative target filename
                 _ob_target = archive.fit_path_name_max(
-                    cleaner.obfuscate_name(_target), _target
+                    context.obfuscate_name(_target), _target
                 )
 
                 # if either the symlink name or the target name has changed,
@@ -418,7 +466,7 @@ class ArchiveRun():
                 raise
             except Exception as err:
                 unrenamed.append(_sym)
-                cleaner.log_debug(f"could not rename symlink '{_sym}': {err}",
+                context.log_debug(f"could not rename symlink '{_sym}': {err}",
                                   caller=archive.archive_name)
         return unrenamed
 
@@ -436,89 +484,86 @@ class ArchiveRun():
         :rtype:     ``list``
         """
         archive = self.archive
-        cleaner = self.cleaner
-        cleaner.log_info("Obfuscating directory names in archive "
+        context = self.context
+        context.log_info("Obfuscating directory names in archive "
                          f"{archive.archive_name}")
         unrenamed = []
-        for dirpath in sorted(archive.get_directory_list(), reverse=True):
-            # in name order, so that of two names that obfuscate to one
-            # the same one is given it on every run
-            for _name in sorted(os.listdir(dirpath)):
-                _dirname = os.path.join(dirpath, _name)
-                if os.path.isdir(_dirname):
-                    rel_dir = os.path.relpath(_dirname,
-                                              archive.extracted_path)
-                    archive.set_miss_context(rel_dir)
-                    try:
-                        _ob_dirname = archive.fit_name_max(
-                            cleaner.obfuscate_name(_name)
-                        )
-                    except CleanerFatalError:
-                        raise
-                    except Exception as err:
-                        unrenamed.append(rel_dir)
-                        cleaner.log_debug(f"could not obfuscate the name of "
-                                          f"directory '{rel_dir}': {err}",
-                                          caller=archive.archive_name)
-                        continue
-                    if _ob_dirname != _name:
-                        _ob_path = free_path(dirpath, _ob_dirname)
-                        try:
-                            os.rename(_dirname, _ob_path)
-                            archive.note_rename(os.path.dirname(rel_dir),
-                                                os.path.basename(_ob_path),
-                                                _name)
-                        except OSError as err:
-                            unrenamed.append(rel_dir)
-                            cleaner.log_debug(f"could not rename directory "
-                                              f"'{rel_dir}': {err}",
-                                              caller=archive.archive_name)
+        for dirpath, _name in renamed_directories(archive):
+            _dirname = os.path.join(dirpath, _name)
+            rel_dir = os.path.relpath(_dirname, archive.extracted_path)
+            archive.engine.set_miss_context(rel_dir)
+            try:
+                _ob_dirname = archive.fit_name_max(
+                    context.obfuscate_name(_name)
+                )
+            except CleanerFatalError:
+                raise
+            except Exception as err:
+                unrenamed.append(rel_dir)
+                context.log_debug(f"could not obfuscate the name of "
+                                  f"directory '{rel_dir}': {err}",
+                                  caller=archive.archive_name)
+                continue
+            if _ob_dirname != _name:
+                _ob_path = free_path(dirpath, _ob_dirname)
+                try:
+                    os.rename(_dirname, _ob_path)
+                    archive.note_rename(os.path.dirname(rel_dir),
+                                        os.path.basename(_ob_path), _name)
+                except OSError as err:
+                    unrenamed.append(rel_dir)
+                    context.log_debug(f"could not rename directory "
+                                      f"'{rel_dir}': {err}",
+                                      caller=archive.archive_name)
         return unrenamed
 
     def report_misses(self, misses):
         """Report the items pass two found that pass one did not, which
         were left as written: their number as a warning on the console and
         in the log, the items at debug, and their number per map in the
-        archive's manifest section. They are added to the cleaner's
-        ``missed``.
+        archive's manifest section.
+
+        :returns:   How many there are
+        :rtype:     ``int``
         """
-        cleaner = self.cleaner
+        context = self.context
         archive = self.archive
         counts = {key: len(found) for key, found in sorted(misses.items())
                   if found}
         self.md.add_field('pass_two_misses', counts)
-        if not counts:
-            return
         total = sum(counts.values())
-        cleaner.missed += total
+        if not total:
+            return 0
         msg = (f"{total} items found only by the second pass "
                f"were left as written: {counts}")
         # the sos log's own warnings are echoed to the console
-        cleaner.ui_log.warning(f"WARNING: {archive.ui_name}: {msg}")
-        cleaner.log_info(msg, caller=archive.archive_name)
+        context.ui_log.warning(f"WARNING: {archive.ui_name}: {msg}")
+        context.log_info(msg, caller=archive.archive_name)
         for key, found in sorted(misses.items()):
             for item, path in sorted(found.items()):
-                cleaner.log_debug(f"missed {key} item '{item}' in '{path}'",
+                context.log_debug(f"missed {key} item '{item}' in '{path}'",
                                   caller=archive.archive_name)
+        return total
 
     def report_unrenamed(self, unrenamed):
         """Report the directories and symlinks of the archive that could
         not be renamed and keep names that were to be obfuscated: their
         number as a warning on the console, in the log and in the archive's
         manifest section. ``rename_directories()`` and
-        ``rename_symlinks()`` log each at debug. They are added to the
-        cleaner's ``unrenamed``.
+        ``rename_symlinks()`` log each at debug.
+
+        :returns:   How many there are
+        :rtype:     ``int``
         """
-        cleaner = self.cleaner
+        context = self.context
         archive = self.archive
         self.md.add_field('paths_not_renamed', len(unrenamed))
-        if not unrenamed:
-            return
-        cleaner.unrenamed += len(unrenamed)
-        msg = (f"{len(unrenamed)} directories or symlinks could not be "
-               f"renamed and keep names that were to be obfuscated")
-        cleaner.ui_log.warning(f"WARNING: {archive.ui_name}: {msg}")
-        cleaner.log_info(msg, caller=archive.archive_name)
+        if unrenamed:
+            msg = (f"{len(unrenamed)} directories or symlinks could not be "
+                   f"renamed and keep names that were to be obfuscated")
+            context.ui_log.warning(f"WARNING: {archive.ui_name}: {msg}")
+            context.log_info(msg, caller=archive.archive_name)
+        return len(unrenamed)
 
     def repack_failed(self, err):
         """Say that the archive was cleaned but could not be repacked,
@@ -532,24 +577,23 @@ class ArchiveRun():
         if system_failure(err):
             raise CleanerFatalError(
                 f"{name}: failed to re-compress: {err}") from err
-        self.cleaner.log_debug(f"Archive {name} failed to compress: {err}")
+        self.context.log_debug(f"Archive {name} failed to compress: {err}")
         self.archive.report_msg(f"Failed to re-compress archive: {err}")
-        self.cleaner.report_errors.append(
+        self.context.results.report_errors.append(
             f"{name}: failed to re-compress: {err}")
 
     def complete(self):
         """Close the manifest section of an archive that was cleaned, and
         say so."""
-        files_obfuscated_count, total_sub_count, removed_file_count = \
-            self.counts
+        counts = self.counts
         end_time = datetime.now()
         self.md.add_field('end_time', end_time)
         self.md.add_field('run_time', end_time - self.started)
-        self.md.add_field('files_obfuscated', files_obfuscated_count)
-        self.md.add_field('total_substitutions', total_sub_count)
+        self.md.add_field('files_obfuscated', counts.files_obfuscated)
+        self.md.add_field('total_substitutions', counts.substitutions)
         rmsg = ''
-        if removed_file_count:
-            rmsg = f" [removed {removed_file_count} unprocessable files]"
+        if counts.removed_files:
+            rmsg = f" [removed {counts.removed_files} unprocessable files]"
         self.archive.report_msg(f"Obfuscation completed{rmsg}")
 
     def give_up(self, why, said=False):
@@ -568,13 +612,14 @@ class ArchiveRun():
         if self.outer and not self.dry:
             self.archive.report_msg(self.failed_msg)
             raise CleanerFatalError(f"{name}: {why}")
+        results = self.context.results
         if not said:
-            self.cleaner.ui_log.info(
+            self.context.ui_log.info(
                 f"Exception while processing {name}: {why}")
-            self.cleaner.report_errors.append(f"{name}: {why}")
+            results.report_errors.append(f"{name}: {why}")
         if self.dry:
-            self.cleaner.unscanned.append(name)
-        self.archive.file_actions = None
+            results.unscanned.append(name)
+        self.archive.engine.file_actions = None
         self.pool = self.step = self.result = None
         self.remove_extraction()
         self.stage = self.FAILED
@@ -589,7 +634,7 @@ class ArchiveRun():
         try:
             archive.remove_extracted_path()
         except OSError as err:
-            self.cleaner.log_debug(
+            self.context.log_debug(
                 f"Failed to remove extraction directory: {err}",
                 caller=archive.archive_name)
         archive.remove_extraction_dir()
@@ -601,42 +646,49 @@ class ArchivePipeline():
     The nodes of a sos collect archive go two at a time unless
     --no-overlap says otherwise; any other archive goes alone.
 
-    Two at a time, the next node is extracted and scanned while the
-    current one is rewritten and packed, by these rules, which leave
-    every process seeing the maps it would see with one node at a time,
-    so that the output is the same:
+    The nodes come scanned and the maps do not change while they are
+    cleaned, see ``CollectScan``, so whatever order their steps take,
+    every process sees the maps the round left. Two at a time, the next
+    node is extracted while the current one is rewritten and packed, and
+    each starts pass two once it is extracted. A node counts as extracted
+    from the start of its extraction until its repack has removed it.
+    ``--jobs`` bounds the worker processes of every pool together. A
+    worker is forked for one pool and exits when that pool has no file
+    left to take; the parent then starts one where files are waiting, for
+    the older node first. An extraction or a repack is one more process
+    each.
 
-    - a node's pass one starts after the allocation round of the node
-      before it, since what a scan takes for a candidate depends on what
-      the maps hold;
-    - a node's allocation round runs after the parent's renames of the
-      node before it, which use the maps as that node's round left them;
-    - a node's pass two starts after its own round.
-
-    A node counts as extracted from the start of its extraction until its
-    repack has removed it. ``--jobs`` bounds the worker processes of every
-    pool together. A worker is forked for one pool and exits when that
-    pool has no file left to take; the parent then starts one where files
-    are waiting, for the older node first. An extraction or a repack is
-    one more process each.
-
-    :param cleaner:     The cleaner whose archives they are
-    :type cleaner:      ``SoSCleaner``
+    :param context:     What the run works with
+    :type context:      ``RunContext``
 
     :param archives:    The archives, in the order to clean them
     :type archives:     ``list``
 
     :param at_once:     How many may be extracted at one time
     :type at_once:      ``int``
+
+    :param scan:        What scanned the archives already, if anything
+    :type scan:         ``CollectScan``
+
+    :param outer:       The sos collect archive whose own files are among
+                        ``archives``, if any
+    :type outer:        ``SoSCollectorArchive``
     """
 
-    def __init__(self, cleaner, archives, at_once=1):
-        self.cleaner = cleaner
+    def __init__(self, context, archives, at_once=1, scan=None,
+                 outer=None):
+        self.context = context
+        self.results = context.results
         self.at_once = at_once
-        self.jobs = max(cleaner.opts.jobs, 1)
-        self.runs = [ArchiveRun(cleaner, index, archive)
+        self.jobs = context.options.jobs
+        self.runs = [ArchiveRun(context, index, archive,
+                                outer=archive is outer)
                      for index, archive in enumerate(archives)]
-        self.children = cleaner.children
+        self.scan = scan
+        if scan is not None:
+            for run in self.runs:
+                run.found = scan.files.get(run.archive)
+        self.children = context.children
         self.peak_nodes = 0
         self.peak_bytes = 0
         self._bar = None
@@ -647,7 +699,7 @@ class ArchivePipeline():
         return sum(1 for run in self.runs if run.on_disk)
 
     def run(self):
-        """Clean every archive. Those cleaned are added to the cleaner's
+        """Clean every archive. Those cleaned are added to the run's
         ``completed_reports`` in order; one that could not be is reported
         and left out, see ``ArchiveRun.give_up()``.
 
@@ -657,6 +709,7 @@ class ArchivePipeline():
                                    process is stopped first
         """
         try:
+            self._settle_scanned()
             while not all(run.over for run in self.runs):
                 if self._advance():
                     continue
@@ -669,16 +722,29 @@ class ArchivePipeline():
                 self._show_progress()
         except BaseException:
             self._hide_bar()
-            self.cleaner.stop_workers()
+            self.children.stop()
             raise
-        self.cleaner.completed_reports.extend(
+        self.results.completed_reports.extend(
             run.archive for run in self.runs if run.cleaned)
         if len(self.runs) > 1:
-            self.cleaner.log_info(
+            self.context.log_info(
                 f"At most {self.peak_nodes} nodes were extracted at one "
                 f"time, with {get_human_readable(self.peak_bytes)} of files")
 
     # what moves the archives on
+
+    def _settle_scanned(self):
+        """Give up each archive the collect's scan could not scan, and in
+        a dry run, end each it did: its round is done.
+        """
+        if self.scan is None:
+            return
+        for run in self.runs:
+            why = self.scan.failed.get(run.archive)
+            if why is not None:
+                run.give_up(why)
+            elif run.found is not None and run.dry:
+                run.stage = ArchiveRun.DONE
 
     def _advance(self):
         """Start whatever may start now.
@@ -696,13 +762,11 @@ class ArchivePipeline():
             self._node_step(run, self._start_extract)
             moved = True
         for run in self.runs:
-            earlier = self.runs[:run.index]
-            if run.stage == ArchiveRun.EXTRACTED and all(
-                    other.stage >= ArchiveRun.REWRITING for other in earlier):
-                self._node_step(run, self._start_scan)
+            if run.stage == ArchiveRun.EXTRACTED:
+                self._node_step(run, self._start_scan if run.found is None
+                                else self._rewrite)
                 moved = True
-            elif run.stage == ArchiveRun.SCANNED and all(
-                    other.stage >= ArchiveRun.PACKING for other in earlier):
+            elif run.stage == ArchiveRun.SCANNED:
                 self._node_step(run, self._allocate)
                 moved = True
         return self._fill_slots() or moved
@@ -715,16 +779,25 @@ class ArchivePipeline():
             sum(run.pack_threads for run in self.runs
                 if run.stage == ArchiveRun.PACKING)
 
+    def _held(self):
+        """How many slots are held for packs about to start: one for each
+        node whose workers have all taken their last file and gone, while
+        what they sent is not all heard"""
+        return sum(1 for run in self.runs
+                   if run.pool is not None and not run.outer and
+                   run.pool.task == 'obfuscate' and run.pool.processes and
+                   run.pool.pending == 0 and run.pool.alive == 0)
+
     def _fill_slots(self):
         """Start workers while fewer than ``--jobs`` workers and pack
         threads are at work, for the older archive's pool first, and no
         more for a pool than it has files not done. None is started for a
         pool with a worker that is gone and not heard from: if it sent
         nothing, its file will never be done, and starting others in its
-        place would not end.
+        place would not end, nor for a slot held, see ``_held()``.
         """
         runs = [run for run in self.runs if run.pool is not None]
-        free = self.jobs - self._busy()
+        free = self.jobs - self._busy() - self._held()
         started = False
         for run in runs:
             pool = run.pool
@@ -787,7 +860,19 @@ class ArchivePipeline():
         if not run.allocate():
             run.stage = ArchiveRun.DONE
             return
+        self._start_rewrite(run)
+
+    def _rewrite(self, run):
+        run.ready_pass_two(run.found)
+        self._start_rewrite(run)
+
+    def _start_rewrite(self, run):
         run.pool = self._pool(run, 'obfuscate')
+        if run.found is not None:
+            run.size = run.pool.total_bytes
+            self.peak_bytes = max(
+                self.peak_bytes,
+                sum(other.size for other in self.runs if other.on_disk))
         run.stage = ArchiveRun.REWRITING
 
     # what the children send
@@ -806,7 +891,7 @@ class ArchivePipeline():
         outcome, value = sent
         if outcome == Step.SAID:
             self._hide_bar()
-            self.cleaner.soslog.log(*value)
+            self.context.soslog.log(*value)
             return
         run.step.process.join()
         run.step = None
@@ -885,7 +970,8 @@ class ArchivePipeline():
 
     def _rewritten(self, run, parts):
         archive = run.archive
-        top_name = run.end_pass_two(parts)
+        top_name, counts = run.end_pass_two(parts)
+        self.results.count(counts)
         method = None if run.outer else archive.get_compression()
         if not method:
             self._completed(run)
@@ -893,8 +979,10 @@ class ArchivePipeline():
         archive.report_msg("Re-compressing...")
         try:
             archive.rename_top_dir(top_name)
-            # what --jobs leaves beside the workers at work
-            run.pack_threads = max(1, self.jobs - self._busy())
+            # what --jobs leaves beside the workers at work and the packs
+            # about to start
+            run.pack_threads = max(1, self.jobs - self._busy() -
+                                   self._held())
             run.step = self.children.step(
                 _pack_node, (archive, method, run.pack_threads),
                 (run.index, 'pack'))
@@ -928,7 +1016,7 @@ class ArchivePipeline():
     # the progress line: one at a time, for the older archive's pool
 
     def _show_progress(self):
-        if self.cleaner.opts.quiet:
+        if self.context.options.quiet:
             return
         pool = next((run.pool for run in self.runs
                      if run.pool is not None and run.pool.total_bytes), None)

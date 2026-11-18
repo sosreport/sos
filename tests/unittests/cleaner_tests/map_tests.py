@@ -13,8 +13,8 @@ import unittest
 from ipaddress import ip_address, ip_interface, ip_network
 from unittest import mock
 
-from sos.cleaner import SoSCleaner
 from sos.cleaner.mapfile import FORMAT, merge_section
+from sos.cleaner.engine.context import RunContext
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
@@ -928,8 +928,8 @@ class MapHookTests(unittest.TestCase):
                 words = parser_cls({})
                 words.mapping.add('davinci')
                 words.generate_item_regexes()
-                cleaner = mock.Mock(parsers=[words, SoSHostnameParser({})])
-                self.assertEqual(SoSCleaner.owner_name(cleaner, 'davinci'),
+                context = mock.Mock(parsers=[words, SoSHostnameParser({})])
+                self.assertEqual(RunContext.owner_name(context, 'davinci'),
                                  written)
 
     def test_a_map_takes_only_the_kinds_of_item_it_has(self):

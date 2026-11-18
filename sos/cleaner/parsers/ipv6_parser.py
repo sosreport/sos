@@ -10,7 +10,7 @@
 
 import ipaddress
 import re
-from sos.cleaner.parsers import SoSCleanerParser
+from sos.cleaner.parsers import Finder, SoSCleanerParser
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 
 # /proc/net/if_inet6 and /proc/net/ipv6_route write an address as 32 hex
@@ -200,6 +200,26 @@ def netstat_addresses(line):
     return found
 
 
+def _compact_value(value, _written):
+    """What pass two writes in place of an address /proc/net writes in its
+    own form: the value of the same address as ip(8) writes it."""
+    return compact_form(value)
+
+
+def _embedded_value(value, _written):
+    """What pass two writes in place of an address whose last 32 bits are
+    an IPv4 address: the first 96 bits of the value of the /96 network
+    they give, as the IPv4 parser writes the rest, so the result is the
+    same whichever of the two runs first."""
+    return embedded_form(value)
+
+
+def _netstat_value(value, _written):
+    """What pass two writes in place of the address of a socket column of
+    a netstat row: its value, keeping the zone and port as written."""
+    return value
+
+
 class SoSIPv6Parser(SoSCleanerParser):
     """Parser for handling IPv6 networks and addresses"""
 
@@ -226,8 +246,15 @@ class SoSIPv6Parser(SoSCleanerParser):
         # However, this is modified to begin and end with a negative
         # lookbehind to ensure that a substring of 'ed::' is not extracted
         # from a log message such as 'SomeFuncUsed::ADiffFunc' that some
-        # components may log with. After a colon, see _matches().
-        rf"(?<![.\-\w]){_address}"
+        # components may log with. After a colon, see _matches(), which
+        # takes no address after one that follows what no label ends with,
+        # nor after a whole group: the pattern does not start there, as in
+        # a long run of groups it would at every one
+        rf"(?=[0-9a-fA-F:])(?<![.\-\w])(?<![^\w-]:)"
+        rf"(?<!(?<![\w-])[0-9a-fA-F]:)"
+        rf"(?<!(?<![\w-])[0-9a-fA-F]{{2}}:)"
+        rf"(?<!(?<![\w-])[0-9a-fA-F]{{3}}:)"
+        rf"(?<!(?<![\w-])[0-9a-fA-F]{{4}}:){_address}"
     )
     # what a match after a colon follows: a label, as in openssl's
     # 'IP Address:2001:db8::1', and not a field of a record, as the gid
@@ -247,14 +274,22 @@ class SoSIPv6Parser(SoSCleanerParser):
 
     def _matches(self, line):
         if netstat_addresses(line):
-            # the row's addresses are its columns, see _parse_netstat()
+            # the row's addresses are its columns, see netstat_addresses()
             return
+        dropped = False
         for match in self._matches_with_range_ends(line, self._range_end):
+            if match.re is self._range_end:
+                # the end of a range is taken only with its start
+                if not dropped:
+                    yield match
+                continue
             start = match.start(1)
+            dropped = False
             if start and line[start - 1] == ':':
                 label = self._label.search(line, max(0, start - 33),
                                            start - 1)
                 if not label or self._group.fullmatch(label.group()):
+                    dropped = True
                     continue
             yield match
 
@@ -263,57 +298,10 @@ class SoSIPv6Parser(SoSCleanerParser):
         # between them, or has '::' in it. A time of day has neither
         return '::' in line or line.count(':') >= 7
 
-    def _parse_line(self, line):
-        line, count = self._parse_compact(line)
-        line, more = self._parse_embedded(line)
-        count += more
-        line, more = self._parse_netstat(line)
-        count += more
-        if not self._may_match(line):
-            return line, count
-        line, more = self._replace_matches(line, self.mapping.get)
-        return line, count + more
-
-    def _parse_embedded(self, line):
-        """Replace the first 96 bits of each address whose last 32 are an
-        IPv4 address with those of the value of the /96 network they give.
-        The IPv4 address is the IPv4 parser's, so the result is the same
-        whichever of the two runs first.
-        """
-        found = []
-        for start, end, item in embedded_addresses(line):
-            if self._is_written(start, end):
-                continue
-            value = self._ask(self.mapping.get, item, item)
-            if value != item:
-                found.append((start, end, embedded_form(value)))
-        return self._put_values(line, found)
-
-    def _parse_netstat(self, line):
-        """Replace the address of each socket column of a netstat row,
-        and keep its zone and port as written."""
-        found = []
-        for start, end, item in netstat_addresses(line):
-            if self._is_written(start, end):
-                continue
-            value = self._ask(self.mapping.get, item, item)
-            if value != item:
-                found.append((start, end, value))
-        return self._put_values(line, found)
-
-    def _parse_compact(self, line):
-        """Replace the addresses /proc/net writes in its own form, with
-        the values the same addresses get as ip(8) writes them."""
-        found = []
-        count = 0
-        for start, end, item in compact_addresses(line):
-            if self._is_written(start, end):
-                continue
-            count += 1
-            value = self._ask(self.mapping.get, item, item)
-            if value != item:
-                found.append((start, end, compact_form(value)))
-        return self._put_values(line, found)[0], count
+    def finders(self):
+        return (Finder(compact_addresses, _compact_value, True),
+                Finder(embedded_addresses, _embedded_value, False),
+                Finder(netstat_addresses, _netstat_value, False))
 
     def _parse_known_forms(self, line):
         found = []
@@ -353,12 +341,3 @@ class SoSIPv6Parser(SoSCleanerParser):
             if value is not None:
                 found.append((match.start(1), match.end(1), value))
         return self._put_values(name, found)
-
-    def scan_line(self, line):
-        found = super().scan_line(line)
-        for start, _, item in compact_addresses(line) + \
-                embedded_addresses(line) + netstat_addresses(line):
-            item = self._ask(self.mapping.candidate, item, None)
-            if item is not None:
-                found.append((item, start))
-        return sorted(found, key=lambda item: item[1])

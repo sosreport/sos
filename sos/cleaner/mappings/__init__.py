@@ -120,6 +120,27 @@ class SoSMap():
     Each type of sanitization that SoSCleaner supports should have a
     corresponding SoSMap() object, to allow for easy retrieval of obfuscated
     items.
+
+    The hooks a map overrides to set its policy, by what they decide; the
+    rest of the class is machinery a map should not need to change:
+
+    - The value an item gets: ``sanitize_item()``, which every map must
+      define, ``validate_item()``, ``ignore_item()`` and ``ignore_matches``,
+      ``ignore_short_items``, ``shared_value()``, and what counts as a value
+      or a real item, ``value_key()``, ``is_real()`` and ``real_forms()``.
+    - What is answered without a value given: ``get()``, ``known()``,
+      ``candidate()`` and ``candidate_in_name()``. A map that changes
+      ``get()`` changes ``candidate()`` to match; the tests hold every
+      map's ``candidate()`` to what its ``get()`` allocates.
+    - The order values are given in: ``allocation_steps``, ``reserve()``,
+      ``keep()`` and ``mark_known()``.
+    - The mapping file: ``load_config()``, which carries a count of values
+      on past those the file holds, ``export_entries()``,
+      ``export_section()``, ``merge_entry()``, ``new_entries()``, and
+      ``version`` with ``upgrade()``.
+    - Lookups by compiled regex or by token: ``compile_regexes``,
+      ``match_full_words_only``, ``use_token_lookup``, ``skip_keys``,
+      ``add_regex_item()`` and ``get_regex_fullword()``.
     """
     # used for regex skips in parser.parse_line()
     ignore_matches = []
@@ -1004,16 +1025,6 @@ class SoSMap():
         if item not in self.dataset:
             return self.add(item)
         return self.dataset[item]
-
-    def late_items(self, items):  # pylint: disable=unused-argument
-        """Of ``items``, given values after pass two of a report began,
-        those the reports cleaned before may hold as written. None, for
-        the base map: its parser finds an item wherever it stands, so pass
-        one of an earlier report would have found it there.
-
-        :rtype:     ``list``
-        """
-        return []
 
     def candidate_in_name(self, item):
         """``candidate()`` for a match in a file or directory name."""

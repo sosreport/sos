@@ -7,6 +7,7 @@
 # See the LICENSE file in the source distribution for further information.
 
 import ipaddress
+import re
 import struct
 import time
 import unittest
@@ -15,8 +16,82 @@ from os.path import join
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser, with_eui64
 from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser, compact_form
+from sos.cleaner.parsers import Finder
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _run_cleaner)
+
+
+class FinderTests(unittest.TestCase):
+    """The ways a parser finds items other than its pattern are listed
+    once, and both passes run that list."""
+
+    class DashedIPv6Parser(SoSIPv6Parser):
+        """One more form: an address after 'v6addr=' with dashes for its
+        colons"""
+
+        def finders(self):
+            return super().finders() + (
+                Finder(self._dashed, self._as_dashed, False),)
+
+        @staticmethod
+        def _dashed(line):
+            return [(match.start(1), match.end(1),
+                     match.group(1).replace('-', ':'))
+                    for match in re.finditer(r'v6addr=([0-9a-f-]+)', line)]
+
+        @staticmethod
+        def _as_dashed(value, _written):
+            return value.replace(':', '-')
+
+    def test_a_finder_listed_is_run_by_both_passes(self):
+        parser = self.DashedIPv6Parser(config={})
+        line = 'libby0 v6addr=fd12-ab--7 up'
+        found = parser.scan_line(line)
+        self.assertEqual(found, [('fd12:ab::7', 14)])
+        for item, _ in found:
+            parser.mapping.get(item)
+        parser.mapping.freeze()
+        try:
+            cleaned, count = parser.parse_line(line)
+        finally:
+            misses = parser.mapping.thaw()
+        value = parser.mapping.dataset['fd12:ab::7']
+        self.assertEqual(cleaned,
+                         f"libby0 v6addr={value.replace(':', '-')} up")
+        self.assertEqual(count, 1)
+        self.assertEqual(misses, {})
+
+    def test_each_finder_of_a_parser_is_scanned_where_it_is_replaced(self):
+        lines = {
+            SoSIPParser: ['Reference ID    : 0A141E28 (time.example.net)'],
+            SoSIPv6Parser: [
+                'tcp6 0 0 fd12:3456:789a::5:22 fd12:3456:789a::6:4022 EST',
+                'nat64 peer 2a02:1234:5678:9abc::10.20.30.50 end',
+                '20010db8000000000000000000000009 01 40 00 80 eth0'],
+            SoSMacParser: [
+                'inet6 fe80::5054:ff:fe12:3456/64 scope link',
+                'dev enx525400123457 up',
+                'client-id 1:52:54:0:12:34:58;',
+                'Port GUID: 0x0002c903000a1b2c'],
+        }
+        for cls, cls_lines in lines.items():
+            parser = cls(config={})
+            with self.subTest(parser=parser.name):
+                # each finder finds an item in one of the lines
+                for finder in parser.finders():
+                    self.assertTrue(any(finder.find(line)
+                                        for line in cls_lines), finder)
+                for line in cls_lines:
+                    found = parser.scan_line(line)
+                    self.assertTrue(found, line)
+                    for item, _ in found:
+                        parser.mapping.get(item)
+                parser.mapping.freeze()
+                try:
+                    for line in cls_lines:
+                        self.assertNotEqual(parser.parse_line(line)[0], line)
+                finally:
+                    self.assertEqual(parser.mapping.thaw(), {})
 
 
 class KnownFormTests(unittest.TestCase):

@@ -519,6 +519,20 @@ class MatchSubstitutionTests(unittest.TestCase):
         self.assertEqual(parser.parse_line('fe80::1-2001:db8::9')[0],
                          f'fe80::1-{fake}')
 
+    def test_an_ipv6_range_is_taken_only_with_its_start(self):
+        parser = SoSIPv6Parser(config={})
+        for line, found in (
+                ('addr:fd12::5-fd12::9 x', ['fd12::5', 'fd12::9']),
+                # a start that is a field of a record, as chrony's gid is,
+                # or the end of a longer run, is no address, nor its end
+                ('chrony:x:992:fd12::5-fd12::9:/var', []),
+                ('run x::fd12::5-fd12::9 x', [])):
+            with self.subTest(line=line):
+                self.assertEqual([item for item, _ in parser.scan_line(line)],
+                                 found)
+                cleaned = parser.parse_line(line)[0]
+                self.assertEqual(cleaned == line, not found)
+
     def test_version_strings_are_not_ranges(self):
         parser = SoSIPParser(config={})
         for line in ('kernel-5.14.0-427.13.1.el9', 'v 1.2.3-4.5.6.7',

@@ -1,0 +1,242 @@
+# Copyright 2026 Jake Hunsaker <jacob.r.hunsaker@gmail.com>
+
+# This file is part of the sos project: https://github.com/sosreport/sos
+#
+# This copyrighted material is made available to anyone wishing to use,
+# modify, copy, or redistribute it subject to the terms and conditions of
+# version 2 of the GNU General Public License.
+#
+# See the LICENSE file in the source distribution for further information.
+
+"""What the parts of one run of the cleaner work with, in place of the
+cleaner itself: its settings, its parsers and their allocation rounds, its
+child processes, its logs, and where its parts put what they report back.
+``Prepping``, ``NodeHarvest``, ``CollectScan``, ``ArchivePipeline`` and
+``ArchiveRun`` take a ``RunContext``; the cleaner reads their results from
+its ``RunResults`` once they are done.
+"""
+
+from collections import namedtuple
+
+from sos.cleaner.exceptions import CleanerFatalError
+
+
+def cleaner_message(msg, caller=None):
+    """``msg`` as the cleaner logs it, tagged with ``caller`` if given."""
+    return f"[cleaner{f':{caller}' if caller else ''}] {msg}"
+
+
+class ArchiveCounts(namedtuple('ArchiveCounts', [
+        'files_obfuscated', 'substitutions', 'removed_files', 'missed',
+        'unrenamed', 'failed_files'])):
+    """What pass two of one archive counted: the files it changed, the
+    substitutions it made, the files it removed, the items it found that
+    pass one had not, the directories and symlinks it could not rename,
+    and the names of the files it could not obfuscate and removed.
+    """
+
+    __slots__ = ()
+
+
+class RunOptions():
+    """The settings of a run that its parts read, taken from the cleaner's
+    options when the cleaner is made.
+
+    :param jobs:            How many processes may work at once
+    :type jobs:             ``int``
+
+    :param quiet:           Whether the console is spared the progress
+                            lines
+    :type quiet:            ``bool``
+
+    :param dry_run:         Whether the run scans and allocates only
+    :type dry_run:          ``bool``
+
+    :param tmpdir:          Where the run's scratch files go
+    :type tmpdir:           ``str``
+
+    :param prep_options:    The options the preppers are given, see
+                            ``get_preppers()``
+    :type prep_options:     ``SoSOptions``
+    """
+
+    def __init__(self, jobs=1, quiet=False, dry_run=False, tmpdir=None,
+                 prep_options=None):
+        self.jobs = max(jobs, 1)
+        self.quiet = quiet
+        self.dry_run = dry_run
+        self.tmpdir = tmpdir
+        self.prep_options = prep_options
+
+
+class RunResults():
+    """What the parts of a run report back, for the cleaner to sum up the
+    run with and to set its exit status by.
+    """
+
+    def __init__(self):
+        # the archives cleaned, to be written, in order
+        self.completed_reports = []
+        # how many items pass two found, in any archive, that pass one had
+        # not: report and collect read this for their exit status
+        self.missed = 0
+        # how many directories, in any archive, could not be renamed and
+        # keep a name that was to be obfuscated
+        self.unrenamed = 0
+        # the archives a dry run could not scan
+        self.unscanned = []
+        # why each report that could not be obfuscated could not be
+        self.report_errors = []
+        # the files, of any archive, that could not be obfuscated and were
+        # removed
+        self.failed_files = []
+        # whether a directory target has been changed where it is, which
+        # a run that stops part way leaves partly cleaned
+        self.changed_in_place = False
+        # where a dry run first saw the items it gave values, by the prepper
+        # stage or pass one, {key: {item: path}}
+        self.proposed = {}
+
+    def propose(self, key, item, where):
+        """Note, for a dry run, that ``item`` of the map ``key`` was first
+        seen at ``where``, unless it was seen somewhere already.
+        """
+        self.proposed.setdefault(key, {}).setdefault(item, where)
+
+    def count(self, counts):
+        """Add the ``ArchiveCounts`` of one archive's pass two."""
+        self.missed += counts.missed
+        self.unrenamed += counts.unrenamed
+        self.failed_files.extend(counts.failed_files)
+
+
+class RunContext():
+    """What the parts of one run of the cleaner work with, see the
+    module's docstring.
+
+    :param options:     The run's settings
+    :type options:      ``RunOptions``
+
+    :param parsers:     The run's parsers
+    :type parsers:      ``list``
+
+    :param rounds:      Where and when their maps give out values
+    :type rounds:       ``AllocationRounds``
+
+    :param children:    The child processes at work for the run
+    :type children:     ``Children``
+
+    :param manifest:    The cleaner's section of the manifest, which each
+                        archive cleaned adds a section to
+    :type manifest:     ``SoSMetadata``
+
+    :param soslog:      The sos log
+    :param ui_log:      The console's log
+    """
+
+    def __init__(self, options, parsers, rounds, children, manifest,
+                 soslog, ui_log):
+        self.options = options
+        self.parsers = parsers
+        self.rounds = rounds
+        self.children = children
+        self.manifest = manifest
+        self.soslog = soslog
+        self.ui_log = ui_log
+        self.results = RunResults()
+
+    def log_debug(self, msg, caller=None):
+        self.soslog.debug(cleaner_message(msg, caller))
+
+    def log_info(self, msg, caller=None):
+        self.soslog.info(cleaner_message(msg, caller))
+
+    def obfuscate_string(self, string_data):
+        """The obfuscated form of a name: an archive's, a map's, or one
+        report and collect write their output under.
+
+        :raises CleanerFatalError: if a parser fails on it, as it would
+                                   otherwise be written as it is
+        """
+        try:
+            return self.obfuscate_name(string_data)
+        except CleanerFatalError:
+            raise
+        except Exception as err:
+            raise CleanerFatalError(
+                f"a name could not be obfuscated: {err!r}") from err
+
+    def obfuscate_name(self, name):
+        """The obfuscated form of ``name``, a file's, a directory's or a
+        symlink's, as ``obfuscate_string()`` gives it, but with a parser's
+        failure raised as it is, for the caller to keep the name.
+        """
+        with self.rounds.late():
+            for parser in self.parsers:
+                name = parser.parse_string_for_keys(name)
+        return name
+
+    def prepare_lookups(self):
+        """Make the tables the parsers look known items up in, once, before
+        the workers of pass two are started, see
+        ``SoSCleanerParser.prepare_lookups()``.
+        """
+        for parser in self.parsers:
+            parser.prepare_lookups()
+
+    def owner_name(self, name):
+        """An owner or group name of an archive member as the maps write it
+        where it stands in a file: the maps of the parsers that clean owner
+        names, see ``cleans_owner_names``, replace what they know of it, and
+        nothing gets a value it did not have.
+        """
+        ellingson = [p for p in self.parsers if p.cleans_owner_names]
+        for parser in ellingson:
+            parser.mapping.freeze()
+        try:
+            for parser in ellingson:
+                name = parser.parse_line(name)[0]
+        finally:
+            # after pass two, whose misses are already counted
+            for parser in ellingson:
+                parser.mapping.thaw()
+        return name
+
+    def dress_ledger(self, ledger):
+        """Have ``ledger`` write owner and group names as the maps do, see
+        ``MemberLedger.written_name()``, and work them out now, while the
+        maps are complete.
+
+        :returns:   ``ledger``
+        """
+        ledger.obfuscate = self.owner_name
+        ledger.kept_names = {name for p in self.parsers if p.cleans_owner_names
+                             for name in p.mapping.kept_names}
+        ledger.prepare_names()
+        return ledger
+
+    def report_failed_files(self, archive, arc_md=None, failed=None):
+        """Report the files that could not be obfuscated and were removed
+        from ``archive``: their number as a warning on the console, in the
+        log and in the archive's manifest section.
+
+        :param failed:  Their names as the workers sent them; those the
+                        archive holds itself, from this process's own
+                        calls, are taken with them
+        :type failed:   ``list``
+
+        :returns:   Their names, for the caller to count
+        :rtype:     ``list``
+        """
+        failed = sorted((failed or []) + archive.engine.failed_files)
+        archive.engine.failed_files = []
+        if arc_md is not None:
+            arc_md.add_field('files_not_obfuscated', len(failed))
+        if failed:
+            msg = (f"{len(failed)} files could not be obfuscated and were "
+                   f"removed: {', '.join(failed)}")
+            self.ui_log.warning(f"WARNING: {archive.ui_name}: {msg}")
+            self.log_info(msg, caller=archive.archive_name)
+        return failed
+
+# vim: set et ts=4 sw=4 :

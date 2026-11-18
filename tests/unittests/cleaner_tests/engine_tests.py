@@ -27,12 +27,16 @@ import sos.utilities
 from sos.cleaner.archives.members import FIRST_USER_ID
 from sos.cleaner.exceptions import CleanerFatalError
 from sos.cleaner.archives import MANIFEST
+from sos.cleaner.engine import FileEngine
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.mappings.ip_map import SoSIPMap
 from sos.cleaner.mappings.mac_map import SoSMacMap
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
-from sos.cleaner.engine.scan import SCAN
+from sos.cleaner.mappings.keyword_map import SoSKeywordMap
+from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
+from sos.cleaner.mappings.username_map import SoSUsernameMap
+from sos.cleaner.engine.scan import SCAN, ScanResult
 from sos.cleaner.engine.pipeline import ArchiveRun
 from tests.unittests.cleaner_tests.cleaner_utils import _ArchiveFixture
 
@@ -131,6 +135,21 @@ class PassOneScanTests(_ArchiveFixture, unittest.TestCase):
         self._assert_candidate_matches_get(ips, (
             '10.9.8.7', '=10.9.8.7/24', '=10.9.8.6', '10.9.8.0/24',
             '172.16.0.1', '0.0.0.0'))
+
+        def ipv6s():
+            mapping = SoSIPv6Map()
+            mapping.get('fd12:3456:789a::5/64')
+            return mapping
+
+        self._assert_candidate_matches_get(ipv6s, (
+            'fd12:3456:789a::5/64', 'fd12:3456:789a::5', 'fd12:3456:789a::/64',
+            'fd12:3456:789b::1', 'FD12:3456:789A::7', '2001:db8::1', '::1',
+            'fe80::1', 'ff02::1:ff12:3456', 'ff3e:30:2001:db8::1', '::',
+            'not:an:address'))
+        self._assert_candidate_matches_get(SoSUsernameMap, (
+            'jsmithers', 'JSmithers', 'root', 'nobody', 'a', 'svc_ledger'))
+        self._assert_candidate_matches_get(SoSKeywordMap, (
+            'ledger', 'Ledger', 'x', 'acmewidget'))
 
 
 class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
@@ -263,7 +282,7 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
             join(root, 'sos_commands/host/phreak.example.com')))
         self.assertEqual(self._misses(cleaner),
                          [{'hostname_map': 1, 'ip_map': 1}])
-        self.assertEqual(cleaner.missed, 2)
+        self.assertEqual(cleaner.results.missed, 2)
         self.assertIn('2 items', cleaner.incomplete_msg())
         self.assertTrue(any("missed ip_map item '10.0.0.1' in 'etc/hosts'"
                             in line for line in logs.output))
@@ -346,7 +365,7 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         self.assertFalse(os.path.exists(join(root, 'var/log/garbage')))
         self.assertNotIn('10.0.0.1',
                          self._read(join(root, 'var/log/messages')))
-        self.assertEqual(cleaner.failed_files, ['var/log/garbage'])
+        self.assertEqual(cleaner.results.failed_files, ['var/log/garbage'])
         # warned of below; removing a file does not change the exit status
         self.assertFalse(cleaner.incomplete)
         self.assertEqual(cleaner.incomplete_msg(), '')
@@ -357,7 +376,7 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         self.assertIn(mock.call('files_not_obfuscated', 1),
                       section.add_field.call_args_list)
         # the archive itself completed
-        self.assertEqual(len(cleaner.completed_reports), 1)
+        self.assertEqual(len(cleaner.results.completed_reports), 1)
 
     def test_file_that_cannot_be_classified_is_removed(self):
         workdir, root = self._fixture(dict(self.FILES))
@@ -372,11 +391,11 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
             return kind(fname)
 
         # in both passes
-        with mock.patch('sos.cleaner.archives.file_is_certificate',
+        with mock.patch('sos.cleaner.engine.file_is_certificate',
                         unreadable), \
                 self.assertLogs('sos_ui', level='WARNING'):
             cleaner, _ = self._clean(workdir, root, jobs=2)
-        self.assertEqual(cleaner.failed_files,
+        self.assertEqual(cleaner.results.failed_files,
                          ['etc/pki/tls/certs/davinci.pem'])
         self.assertFalse(os.path.exists(
             join(root, 'etc/pki/tls/certs/davinci.pem')))
@@ -438,11 +457,11 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
                               encoding='utf-8') as f:
                         f.write(content)
                 archive = DataDirArchive(workdir, workdir, False, treat)
-                archive.set_parsers([])
+                archive.engine.parsers = []
                 archive.extract()
                 for name, treats in expected.items():
                     with self.subTest(treat=treat, name=name):
-                        action = archive.classify_file(
+                        action = archive.engine.classify_file(
                             join(workdir, name)).action
                         self.assertEqual(action == 'remove',
                                          treat in treats, action)
@@ -459,10 +478,10 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
                 ran.append(shlex.split(command))
                 return {'status': 1, 'output': 'unable to load\n'}
 
-            with mock.patch('sos.cleaner.archives.sos_get_command_output',
+            with mock.patch('sos.cleaner.engine.sos_get_command_output',
                             openssl):
                 with self.assertRaises(OSError) as err:
-                    archive.certificate_to_text(cert)
+                    archive.engine.certificate_to_text(cert)
             self.assertIn('unable to load', str(err.exception))
             # each path is one argument, and the certificate is not
             # removed with nothing in its place
@@ -522,7 +541,7 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
                 self.assertLogs('sos_ui', level='WARNING') as logs:
             cleaner, maps = self._clean(workdir, root, jobs=2)
         self.assertFalse(os.path.exists(join(root, 'var/log/garbage')))
-        self.assertEqual(cleaner.failed_files, ['var/log/garbage'])
+        self.assertEqual(cleaner.results.failed_files, ['var/log/garbage'])
         self.assertTrue(any('1 files could not be obfuscated' in line
                             for line in logs.output), logs.output)
         self.assertNotIn('10.0.0.9', maps['ip_map'].dataset)
@@ -556,11 +575,12 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
             cleaner, _ = self._clean(workdir, root, jobs=2)
         # the file is removed; the directory and symlink keep their names
         # and are counted, which makes the run incomplete
-        self.assertEqual(cleaner.failed_files, ['var/log/cookie.log'])
+        self.assertEqual(cleaner.results.failed_files,
+                         ['var/log/cookie.log'])
         self.assertFalse(os.path.exists(join(root, 'var/log/cookie.log')))
         self.assertTrue(os.path.isdir(join(root, 'opt/cookie')))
         self.assertTrue(os.path.islink(join(root, 'etc/ssh/cookie')))
-        self.assertEqual(cleaner.unrenamed, 2)
+        self.assertEqual(cleaner.results.unrenamed, 2)
         self.assertTrue(cleaner.incomplete)
         self.assertTrue(any('2 directories or symlinks could not be renamed'
                             in line for line in logs.output), logs.output)
@@ -574,7 +594,7 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         workdir, root = self._fixture(self.FILES)
         cleaner, _ = self._clean(workdir, root)
         cleaner.main_archive = self._clean_with(cleaner, root)
-        self.assertEqual(cleaner.failed_files, [])
+        self.assertEqual(cleaner.results.failed_files, [])
         late = join(root, 'sos_logs/sos.log')
         os.makedirs(os.path.dirname(late))
         with open(late, 'w', encoding='utf-8') as f:
@@ -584,7 +604,8 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
                 self.assertLogs('sos_ui', level='WARNING') as logs:
             cleaner.obfuscate_file(late)
         self.assertFalse(os.path.exists(late))
-        self.assertEqual(cleaner.failed_files, ['sos_logs/sos.log'])
+        self.assertEqual(cleaner.results.failed_files,
+                         ['sos_logs/sos.log'])
         self.assertIn('sos_logs/sos.log', logs.output[0])
 
     def test_repacked_archive_names_an_unknown_person_by_id_only(self):
@@ -712,6 +733,48 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         self.assertNotIn('acid-burn', trees[0]['etc/remote-host'][1])
 
 
+class FileEngineTests(unittest.TestCase):
+    """The engine reaches the archive it works in only through what its
+    docstring names."""
+
+    def test_both_passes_need_only_the_archive_the_engine_names(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        os.makedirs(os.path.join(root, 'var', 'log'))
+        technotronic = os.path.join(root, 'var', 'log', 'jam.log')
+        with open(technotronic, 'w', encoding='utf-8') as log:
+            log.write('peer 10.20.30.40 up\n')
+        archive = mock.Mock(
+            spec_set=('extracted_path', 'should_skip_file',
+                      'should_remove_file', 'is_packed_dir_tarball',
+                      'remove_file', 'note_rename', 'update_sub_count',
+                      'fit_name_max', 'fit_path_name_max', 'log_debug',
+                      'log_info'),
+            extracted_path=root)
+        archive.fit_name_max.side_effect = lambda name: name
+        archive.should_skip_file.return_value = False
+        archive.should_remove_file.return_value = False
+        archive.is_packed_dir_tarball.return_value = False
+        engine = FileEngine(archive, False, 'obfuscate')
+        parser = SoSIPParser(config={})
+        engine.parsers = [parser]
+        result = ScanResult()
+        engine.scan_arc_file(technotronic, result)
+        self.assertEqual(result.files['var/log/jam.log'].action, SCAN)
+        self.assertEqual(list(result.items['ip_map']), ['10.20.30.40'])
+        value = parser.mapping.get('10.20.30.40')
+        engine.file_actions = result.files
+        parser.mapping.freeze()
+        try:
+            engine.obfuscate_arc_file(technotronic)
+        finally:
+            self.assertEqual(parser.mapping.thaw(), {})
+        with open(technotronic, encoding='utf-8') as log:
+            self.assertEqual(log.read(), f"peer {value} up\n")
+        archive.update_sub_count.assert_called_once_with(1)
+        self.assertEqual(engine.failed_files, [])
+
+
 class NameFormTests(_ArchiveFixture, unittest.TestCase):
     """An address or MAC in a file or directory name is found as in file
     content, whatever form it is written in there"""
@@ -780,14 +843,15 @@ class ByteOrderMarkTests(_ArchiveFixture, unittest.TestCase):
                 self.assertIn(fake, text)
                 for real in ('10.0.0.5', 'crash-override'):
                     self.assertNotIn(real, text)
-        self.assertEqual(cleaner.failed_files, [])
+        self.assertEqual(cleaner.results.failed_files, [])
 
     def test_a_file_not_valid_in_its_encoding_is_removed(self):
         broken = 'peer 10.0.0.5\n'.encode('utf-16-le')
         root, cleaner, _ = self._clean({
             'var/log/broken.log': codecs.BOM_UTF16_LE + broken + b'\x00\xd8'})
         self.assertFalse(os.path.exists(join(root, 'var/log/broken.log')))
-        self.assertEqual(cleaner.failed_files, ['var/log/broken.log'])
+        self.assertEqual(cleaner.results.failed_files,
+                         ['var/log/broken.log'])
 
     def test_marked_text_is_text_without_the_magic_module(self):
         workdir, root = self._fixture({})
@@ -800,10 +864,11 @@ class ByteOrderMarkTests(_ArchiveFixture, unittest.TestCase):
         for keep_binary in (False, True):
             archive = DataDirArchive(root, workdir, keep_binary, 'obfuscate')
             archive.extracted_path = root
-            archive.set_parsers(cleaner.parsers)
+            archive.engine.parsers = cleaner.parsers
             with mock.patch('sos.utilities.magic_mod', False), \
                     self.subTest(keep_binary=keep_binary):
-                self.assertEqual(archive.classify_file(path).action, SCAN)
+                self.assertEqual(archive.engine.classify_file(path).action,
+                                 SCAN)
 
 
 class EnginePackageTests(unittest.TestCase):

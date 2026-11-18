@@ -10,8 +10,9 @@
 
 """What the maps are given before any archive is cleaned: what the
 preppers read of each archive, such as its hostname, its /etc/hosts and
-its users, and for a sos collect archive the names a read-ahead of every
-node finds, so that each node is cleaned knowing them all.
+its users. The nodes of a sos collect archive are not extracted for it:
+what the preppers read is taken from one read of each node's tarball, see
+``sos.cleaner.engine.harvest``.
 """
 
 import os
@@ -19,9 +20,8 @@ import os
 import sos.cleaner.preppers
 
 from sos.cleaner.archives import MANIFEST
-from sos.cleaner.exceptions import CleanerFatalError, system_failure
-from sos.cleaner.engine.harvest import (Harvest, NodeHarvest, PrepPaths,
-                                        harvest_file)
+from sos.cleaner.exceptions import CleanerFatalError
+from sos.cleaner.engine.harvest import NodeHarvest, PrepPaths
 from sos.cleaner.engine.rounds import added_keys
 from sos.cleaner.engine.scan import ScanResult
 from sos.utilities import ImporterHelper, import_module
@@ -78,76 +78,52 @@ def get_preppers(opts):
         yield prepper(options=opts)
 
 
-def _harvested(parser, harvests, result):
-    """Add to ``result`` the candidates of ``parser``'s map among what
-    ``harvests`` read for it, see ``Prepping.allocate_read_ahead()``."""
-    key = parser.map_file_key
-    mapping = parser.mapping
-    kinds = {}
-    for harvest in harvests:
-        kinds.update(harvest.kinds.get(key, {}))
-    for line, found_in, candidate in (
-            (0, 'in_names', mapping.candidate_in_name),
-            (1, 'names', mapping.candidate)):
-        where = {}
-        for harvest in harvests:
-            for name, rel_name in getattr(harvest, found_in).get(
-                    key, {}).items():
-                where.setdefault(name,
-                                 os.path.join(harvest.source, rel_name))
-        # by where each was first seen, as pass one orders them, and by
-        # name within a file
-        for rank, name in enumerate(sorted(where)):
-            if mapping.value_known(name):
-                continue
-            item = candidate(name)
-            if item is not None:
-                result.add(key, item, (where[name], line, rank),
-                           kinds.get(name))
-
-
 class Prepping():
     """The prepping of a run's maps, before any archive is cleaned.
 
-    :param cleaner:     The cleaner whose maps are prepped
-    :type cleaner:      ``SoSCleaner``
+    :param context:     What the run whose maps are prepped works with
+    :type context:      ``RunContext``
     """
 
-    def __init__(self, cleaner):
-        self.cleaner = cleaner
-        self.parsers = cleaner.parsers
-        # what read_ahead() read of a nested archive's reports
-        self.harvests = []
+    def __init__(self, context):
+        self.context = context
+        self.parsers = context.parsers
         # names the preppers know that are too short to be obfuscated
         self.short_names = set()
 
-    def preload(self):
+    def preppers(self):
+        """Every prepper, see ``get_preppers()``"""
+        return get_preppers(self.context.options.prep_options)
+
+    def preload(self, archives):
         """Before doing the actual obfuscation, if we have multiple archives
         to obfuscate then we need to preload each of them into the mappings
         to ensure that node1 is obfuscated in node2 as well as node2 being
         obfuscated in node1's archive.
+
+        :param archives:    Every archive of the run
+        :type archives:     ``list``
         """
-        cleaner = self.cleaner
-        cleaner.log_info("Pre-loading all archives into obfuscation maps")
+        context = self.context
+        context.log_info("Pre-loading all archives into obfuscation maps")
         # read first: fetching a file from a node's compressed tarball is
         # slow, and the mapping file's lock, which keeps other runs
         # waiting, is held only while the maps give out values
         prepped = [
             (prepper, archive,
              prep_material(self.parsers, archive, prepper))
-            for prepper in get_preppers(cleaner.opts)
-            for archive in cleaner.report_paths
+            for prepper in self.preppers()
+            for archive in archives
         ]
         self.keep_items(prepper for prepper, _, _ in prepped)
         sizes = dataset_sizes(self.parsers)
-        with cleaner.rounds.locked():
+        with context.rounds.locked():
             self._reserve(prepped)
             # then pump it into the maps
             for prepper, archive, found in prepped:
-                with cleaner.rounds.values_as_found(archive):
+                with context.rounds.values_as_found(archive):
                     self.prepare_archive(archive, prepper, found)
-        self._load_audit_logs()
-        cleaner.main_archive.set_parsers(self.parsers)
+        self._load_audit_logs(archives)
         self.warn_of_short_names(sizes)
 
     def prepare_archive(self, archive, prepper, found=None):
@@ -170,7 +146,7 @@ class Prepping():
                         if not given
         :type found:    ``dict``
         """
-        log_debug = self.cleaner.log_debug
+        log_debug = self.context.log_debug
         if found is None:
             found = prep_material(self.parsers, archive, prepper)
         for _parser in self.parsers:
@@ -204,7 +180,7 @@ class Prepping():
                 _parser.mapping.add_regex_item(ritem)
             _parser.mapping.initializing = False
             _parser.mapping.generate_compiled_regexes()
-        archive.set_parsers(self.parsers)
+        archive.engine.parsers = self.parsers
 
     def _allocate_file(self, parser, path, content):
         """Give the items of ``parser`` in ``content``, the file ``path``,
@@ -222,10 +198,10 @@ class Prepping():
             except CleanerFatalError:
                 raise
             except Exception as err:
-                self.cleaner.log_debug(
+                self.context.log_debug(
                     f"Failed to prep {parser_kind(parser)} map from {path}: "
                     f"{err}")
-        self.cleaner.rounds.allocate(result)
+        self.context.rounds.allocate(result)
 
     def keep_items(self, preppers):
         """Have each map give the items ``preppers`` keep for it no value,
@@ -267,20 +243,20 @@ class Prepping():
             if real:
                 parser.mapping.reserve(real)
 
-    def _load_audit_logs(self):
-        """Feed the maps the names in every archive's audit logs, see
-        ``SoSPrepper.get_audit_items()``.
+    def _load_audit_logs(self, archives):
+        """Feed the maps the names in the audit logs of every archive of
+        ``archives``, see ``SoSPrepper.get_audit_items()``.
         """
-        cleaner = self.cleaner
-        cleaner.log_debug("Pre-loading audit logs from all archives")
+        context = self.context
+        context.log_debug("Pre-loading audit logs from all archives")
         parsers_dict = {parser_kind(p): p for p in self.parsers}
         parser_audits_map = []
-        for prepper in get_preppers(cleaner.opts):
+        for prepper in self.preppers():
             if prepper.audit_logs_re and prepper.name in parsers_dict.keys():
                 parser_audits_map.append(
                     (prepper, parsers_dict[prepper.name]))
         audit_parsers = [parser for _, parser in parser_audits_map]
-        for archive in cleaner.report_paths:
+        for archive in archives:
             # archives are not yet extracted so we can't easily iterate over
             # globbed files. So let assume logrotated files follow just the
             # most typical scenario: audit.log -> audit.log.1 -> audit.log.2
@@ -294,7 +270,7 @@ class Prepping():
                 sizes = dataset_sizes(audit_parsers)
                 # the log was read without the mapping file's lock; a
                 # round opens only if it holds an item that needs a value
-                with cleaner.rounds.late():
+                with context.rounds.late():
                     self.audit_content(content, parser_audits_map, _file)
                 self.note_first_seen(audit_parsers, sizes, archive,
                                      path=_file)
@@ -320,7 +296,7 @@ class Prepping():
             except CleanerFatalError:
                 raise
             except Exception as err:
-                self.cleaner.log_debug(
+                self.context.log_debug(
                     f"Failed to prep content from {_file}: {err}"
                 )
 
@@ -333,91 +309,54 @@ class Prepping():
         :param sizes:   ``{map key: dataset size}`` from ``dataset_sizes()``
         :type sizes:    ``dict``
         """
-        if not self.cleaner.dry_run:
+        if not self.context.options.dry_run:
             return
         where = (os.path.join(archive.archive_name, path) if path else
                  f"{archive.archive_name} ({prepper} prepper)")
         for parser in parsers:
-            found = self.cleaner.proposed.setdefault(parser.map_file_key, {})
-            for item in added_keys(parser.mapping,
-                                   sizes[parser.map_file_key]):
-                found.setdefault(item, where)
+            key = parser.map_file_key
+            for item in added_keys(parser.mapping, sizes[key]):
+                self.context.results.propose(key, item, where)
 
-    def read_ahead(self):
-        """Read every report of a nested archive once, before any is
-        prepped, see ``sos.cleaner.engine.harvest``: the preppers then
-        read their files from what was kept, and ``allocate_read_ahead()``
-        gives the names every report holds their values before any is
-        cleaned. The nested archive's own files are read where they are.
+    def read_ahead(self, archives):
+        """Read every report of a nested archive, ``archives``, once,
+        before any is prepped, see ``sos.cleaner.engine.harvest``: the preppers
+        then read their files from what was kept, until
+        ``end_read_ahead()``.
         """
-        cleaner = self.cleaner
-        cleaner.ui_log.info("Reading each report before obfuscating any...")
+        context = self.context
+        context.ui_log.info("Reading each report for the files that "
+                            "prepare the maps...")
         wanted = PrepPaths()
-        for prepper in get_preppers(cleaner.opts):
+        for prepper in self.preppers():
             try:
                 prep_material(self.parsers, wanted, prepper)
             except Exception as err:
-                cleaner.log_debug(f"Could not list what the {prepper.name} "
+                context.log_debug(f"Could not list what the {prepper.name} "
                                   f"prepper reads: {err}")
-        # for cleaned_before, which prepping reads first: kept here, it is
-        # not read from the end of the node's tarball
+            if prepper.audit_logs_re:
+                wanted.audit.append(prepper)
+        # for cleaned_before and packed_dirs, which are read before the
+        # node is extracted: kept here, the manifest is not read from the
+        # end of the node's tarball
         wanted.paths.add(MANIFEST)
-        for index, harvest in NodeHarvest(cleaner, cleaner.report_paths,
+        for index, harvest in NodeHarvest(context, archives,
                                           wanted).run().items():
-            archive = cleaner.report_paths[index]
+            archive = archives[index]
             archive.prep_files = harvest.prep_files
             archive.members_read = frozenset(harvest.members)
-            self.harvests.append(harvest)
-        readers = [parser for parser in self.parsers if parser.reads_ahead]
-        outer = cleaner.nested_archive
-        # a directory target is where it is, and counts as not extracted
-        root = getattr(outer, 'extracted_path', None)
-        if not readers or not root or not os.path.isdir(root):
-            return
-        nodes = {arc.archive_path for arc in cleaner.report_paths}
-        nodes.update(cleaner.unreadable_nodes)
-        own = Harvest(outer.archive_name)
-        outer.set_parsers(self.parsers)
-        # a directory it cannot list is dropped before pass one
-        for dirname, _, files in outer.walk(root):
-            for fname in sorted(files):
-                path = os.path.join(dirname, fname)
-                if path in nodes:
-                    continue
-                try:
-                    harvest_file(outer, readers, path, own)
-                except Exception as err:
-                    if system_failure(err):
-                        raise CleanerFatalError(
-                            f"'{path}' could not be read: {err!r}") from err
-                    cleaner.log_debug(f"could not read '{path}' ahead: {err}")
-        self.harvests.append(own)
+            archive.top_read = harvest.top
+            archive.size_read = harvest.size
 
-    def allocate_read_ahead(self):
-        """Give the names ``read_ahead()`` found the values that pass one
-        of the report they are in would give them, once the preppers have
-        loaded the domains: a candidate's short name is then known in
-        every report. The order is that of the names, so the values are
-        the same whatever order the reports were read in. What the reads
-        kept for the preppers is let go.
+    def end_read_ahead(self, archives):
+        """Read the directories '--pack-dir' packed from the manifest of
+        each node of ``archives``, which the nodes' scan takes, as prepping
+        read whether sos clean cleaned the node before, then let go of what
+        ``read_ahead()`` kept for the preppers.
         """
-        cleaner = self.cleaner
-        for archive in cleaner.report_paths:
+        for archive in archives:
+            archive.packed_dirs = archive.load_packed_dirs()
             archive.prep_files = archive.members_read = None
-        harvests, self.harvests = self.harvests, []
-        result = ScanResult()
-        for parser in self.parsers:
-            if harvests and parser.reads_ahead:
-                _harvested(parser, harvests, result)
-        if not result.items:
-            return
-        with cleaner.rounds.locked():
-            summary = cleaner.rounds.allocate(result)
-        if cleaner.dry_run:
-            proposed = cleaner.proposed
-            for key, found in summary.items():
-                for item, path in found.items():
-                    proposed.setdefault(key, {}).setdefault(item, path)
 
     def warn_of_short_names(self, sizes):
         """Say which names the preppers know to be real are left as
@@ -445,9 +384,9 @@ class Prepping():
                f"fewer are left as written wherever they stand alone. Name "
                f"a user with --usernames, or any of them with --keywords, "
                f"to have it obfuscated.")
-        self.cleaner.ui_log.warning(f"WARNING: {msg}")
-        self.cleaner.log_info(msg)
-        if not self.cleaner.opts.quiet:
+        self.context.ui_log.warning(f"WARNING: {msg}")
+        self.context.log_info(msg)
+        if not self.context.options.quiet:
             print(f"The names, which no log holds: {named}")
 
 # vim: set et ts=4 sw=4 :

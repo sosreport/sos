@@ -111,8 +111,8 @@ class SoSCollectorArchive(SoSObfuscationArchive):
     def get_nested_archives(self):
         self.extract(quiet=True)
         return [SoSReportArchive(arc_name, self.tmpdir,
-                                 self.keep_binary_files,
-                                 self.treat_certificates)
+                                 self.engine.keep_binary_files,
+                                 self.engine.treat_certificates)
                 for arc_name in node_tarballs(self.extracted_path)]
 
     def get_unreadable_nodes(self):

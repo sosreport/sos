@@ -40,10 +40,10 @@ class WildcardDomainTests(_ArchiveFixture, unittest.TestCase):
                                 start=True)
         cleaner.generate_parser_item_regexes()
         archive = DataDirArchive(root, cleaner.tmpdir, False, 'obfuscate')
-        archive.set_parsers(cleaner.parsers)
-        cleaner.completed_reports = []
+        archive.engine.parsers = cleaner.parsers
+        cleaner.results.completed_reports = []
         cleaner.clean_archives([archive], 1)
-        self.assertEqual(cleaner.report_errors, [])
+        self.assertEqual(cleaner.results.report_errors, [])
         names = {p.map_file_key: p.mapping
                  for p in cleaner.parsers}['hostname_map']
         with open(join(root, 'etc/ingress.yaml'), encoding='utf-8') as f:

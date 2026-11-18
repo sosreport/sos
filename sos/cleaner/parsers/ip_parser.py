@@ -9,7 +9,7 @@
 # See the LICENSE file in the source distribution for further information.
 
 import re
-from sos.cleaner.parsers import SoSCleanerParser
+from sos.cleaner.parsers import Finder, SoSCleanerParser
 from sos.cleaner.mappings.ip_map import SoSIPMap
 
 # /proc/net/route: the interface, then the destination and the gateway,
@@ -94,9 +94,10 @@ def _dotted(digits):
     return '.'.join(str(int(digits[at:at + 2], 16)) for at in (0, 2, 4, 6))
 
 
-def _hex(address):
+def _hex(address, _written=None):
     """``address``, or the address of a network, as 8 hex digits in
-    network byte order."""
+    network byte order: what pass two writes in place of an address
+    chronyc writes in hex, see SoSIPParser._chrony_items()."""
     return bytes(int(part) for part in
                  address.split('/')[0].split('.')).hex().upper()
 
@@ -337,22 +338,5 @@ class SoSIPParser(SoSCleanerParser):
                 return []
         return [(entry.start(1), entry.end(1), _dotted(entry.group(1)))]
 
-    def _parse_line(self, line):
-        found = []
-        for start, end, address in self._chrony_items(line):
-            if self._is_written(start, end):
-                continue
-            value = self._ask(self.mapping.get, address, address)
-            if value != address:
-                found.append((start, end, _hex(value)))
-        line, count = self._put_values(line, found)
-        line, more = super()._parse_line(line)
-        return line, count + more
-
-    def scan_line(self, line):
-        found = super().scan_line(line)
-        for start, _, address in self._chrony_items(line):
-            item = self._ask(self.mapping.candidate, address, None)
-            if item is not None:
-                found.append((item, start))
-        return sorted(found, key=lambda item: item[1])
+    def finders(self):
+        return (Finder(self._chrony_items, _hex, False),)
