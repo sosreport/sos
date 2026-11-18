@@ -1147,24 +1147,29 @@ class PrepSourceReadingTests(unittest.TestCase):
                         ['M\xfcller', 'phreak'])
 
     def test_a_search_domain_of_one_label(self):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
-        root = self._report(workdir)
-        for name, content in (
-                ('etc/resolv.conf', 'search lan ellingson.com\ndomain lan\n'),
-                ('etc/sssd/sssd.conf', '[sssd]\ndomains = default\n')):
-            with open(join(root, name), 'w', encoding='utf-8') as f:
-                f.write(content)
-        archive = SoSReportArchive(root, workdir, False, 'keep')
-        archive.extracted_path = root
-        archive.is_extracted = True
-        prepper = HostnamePrepper(SoSOptions(domains=[]))
-        items = prepper.get_items_for_map('hostname', archive)
-        self.assertIn('lan', items)
-        self.assertIn('ellingson.com', items)
-        self.assertNotIn('default', items)
-        self.assertEqual(prepper.item_kinds('hostname').get('lan'),
-                         'domain')
+        # of three letters, and of two, as a country's code is
+        for one in ('lan', 'io'):
+            with self.subTest(domain=one):
+                workdir = tempfile.mkdtemp()
+                self.addCleanup(shutil.rmtree, workdir)
+                root = self._report(workdir)
+                for name, content in (
+                        ('etc/resolv.conf',
+                         f"search {one} ellingson.com\ndomain {one}\n"),
+                        ('etc/sssd/sssd.conf',
+                         '[sssd]\ndomains = default\n')):
+                    with open(join(root, name), 'w', encoding='utf-8') as f:
+                        f.write(content)
+                archive = SoSReportArchive(root, workdir, False, 'keep')
+                archive.extracted_path = root
+                archive.is_extracted = True
+                prepper = HostnamePrepper(SoSOptions(domains=[]))
+                items = prepper.get_items_for_map('hostname', archive)
+                self.assertIn(one, items)
+                self.assertIn('ellingson.com', items)
+                self.assertNotIn('default', items)
+                self.assertEqual(prepper.item_kinds('hostname').get(one),
+                                 'domain')
 
     def test_keyword_file_that_cannot_be_read_is_an_error(self):
         with tempfile.TemporaryDirectory() as workdir:

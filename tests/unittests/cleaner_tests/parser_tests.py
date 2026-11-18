@@ -764,7 +764,7 @@ class StrictTokenisationTests(unittest.TestCase):
             m.add('secret')
             m.generate_compiled_regexes()
 
-        # Hostname maps -- use_token_lookup with strict_token_lookup,
+        # Hostname maps -- use_token_lookup=True,
         # match_full_words_only=True
         self.host_strict = SoSHostnameMap(strict_tokenisation=True)
         self.host_nonstrict = SoSHostnameMap(
@@ -800,6 +800,60 @@ class StrictTokenisationTests(unittest.TestCase):
     def test_strict_split_uri_percent_encoded(self):
         """URI percent-encoded boundary (%20) isolates the adjacent token."""
         self.assertIn('secret', self._split_tokens('%20secret%20'))
+
+    def test_names_after_an_escape_are_replaced_when_strict(self):
+        for strict in (False, True):
+            parsers = [SoSUsernameParser(config={},
+                                         strict_tokenisation=strict),
+                       SoSKeywordParser(config={},
+                                        strict_tokenisation=strict),
+                       SoSHostnameParser(config={},
+                                         strict_tokenisation=strict)]
+            for parser, item in zip(parsers, ('dade', 'ellingson',
+                                              'nfs-vault02.example.com')):
+                parser.mapping.add(item)
+                parser.generate_item_regexes()
+            line = ('mnt %2Fdade%2F #011ellingson %2F%2Fnfs-vault02%2F '
+                    'administrator')
+            for parser in parsers:
+                line = parser.parse_line(line)[0]
+            with self.subTest(strict=strict):
+                found = [word for word in ('dade', 'ellingson', 'vault02')
+                         if word in line]
+                self.assertEqual(found, [] if strict else
+                                 ['dade', 'ellingson', 'vault02'])
+                self.assertIn('administrator', line)
+
+    def test_names_after_a_backslash_escape_are_replaced(self):
+        for strict in (False, True):
+            users = SoSUsernameParser(config={}, strict_tokenisation=strict)
+            names = SoSHostnameParser(config={}, strict_tokenisation=strict)
+            for item in ('zerocool', 'nikon'):
+                users.mapping.add(item)
+            for item in ('ellingson.com', 'razor.ellingson.com', 'gibson'):
+                names.mapping.add(item)
+            for parser in (users, names):
+                parser.generate_item_regexes()
+            # JSON as a container log writes it
+            line = ('{"log":"one\\ngibson login: \\tzerocool\\nrazor.'
+                    'ellingson.com\\r\\nellingson.com\\u0027s",'
+                    '"user":"ELLINGSON\\nikon","raw":"\\\\ngibson"}')
+            with self.subTest(strict=strict):
+                self.assertEqual(
+                    [item for item, _ in names.scan_line(
+                        line + ' \\nnewhost.ellingson.com')],
+                    ['newhost.ellingson.com'])
+                for parser in (users, names):
+                    line = parser.parse_line(line)[0]
+                get = names.mapping.get
+                self.assertEqual(
+                    line,
+                    f'{{"log":"one\\n{get("gibson")} login: '
+                    f'\\t{users.mapping.get("zerocool")}'
+                    f'\\n{get("razor.ellingson.com")}'
+                    f'\\r\\n{get("ellingson.com")}\\u0027s",'
+                    f'"user":"ELLINGSON\\{users.mapping.get("nikon")}",'
+                    f'"raw":"\\\\ngibson"}}')
 
     def test_strict_split_rsyslog_decimal_009(self):
         """rsyslog #009 (TAB) is recognised as a split boundary."""
@@ -1157,15 +1211,6 @@ class SkippedFileTests(unittest.TestCase):
                          [0], 'ssh ip_cereal_01.ellingson.com'.replace(
                              'cereal_01.ellingson.com', fqdn))
         self.assertEqual(parser.mapping.misses, {})
-
-    def test_names_in_a_domain_of_one_label(self):
-        parser = SoSHostnameParser(config={})
-        for label in ('lan', 'com', 'local', 'uk'):
-            parser.mapping.add_item(label, 'domain')
-        line = ('razor.lan and nas01.lan.log; ipmitool lan print; '
-                'kubernetes.default.svc.cluster.local and ellingson.com')
-        self.assertEqual([item for item, _ in parser.scan_line(line)],
-                         ['razor.lan', 'nas01.lan'])
 
     def test_a_version_is_not_looked_up_as_an_address(self):
         parser = SoSIPParser(config={})

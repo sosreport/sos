@@ -83,12 +83,15 @@ def _harvested(parser, harvests, result):
     ``harvests`` read for it, see ``Prepping.allocate_read_ahead()``."""
     key = parser.map_file_key
     mapping = parser.mapping
-    for line, kind, candidate in (
+    kinds = {}
+    for harvest in harvests:
+        kinds.update(harvest.kinds.get(key, {}))
+    for line, found_in, candidate in (
             (0, 'in_names', mapping.candidate_in_name),
             (1, 'names', mapping.candidate)):
         where = {}
         for harvest in harvests:
-            for name, rel_name in getattr(harvest, kind).get(
+            for name, rel_name in getattr(harvest, found_in).get(
                     key, {}).items():
                 where.setdefault(name,
                                  os.path.join(harvest.source, rel_name))
@@ -99,7 +102,8 @@ def _harvested(parser, harvests, result):
                 continue
             item = candidate(name)
             if item is not None:
-                result.add(key, item, (where[name], line, rank))
+                result.add(key, item, (where[name], line, rank),
+                           kinds.get(name))
 
 
 class Prepping():
@@ -213,7 +217,8 @@ class Prepping():
             try:
                 for item, column in parser.scan_line(line):
                     result.add(parser.map_file_key, item,
-                               (path, lineno, column))
+                               (path, lineno, column),
+                               parser.match_kind(line, column))
             except CleanerFatalError:
                 raise
             except Exception as err:

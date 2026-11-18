@@ -92,6 +92,11 @@ where it stands alone, since it would otherwise be replaced in ordinary text thr
 the report; the full name is still obfuscated. This does not apply to the name of the
 host that generated the report or to names in its /etc/hosts, which are always
 obfuscated.
+
+A name under such a domain that is written after '*.', as 'apps.redhat.com' is in the
+wildcard '*.apps.redhat.com', is obfuscated as a domain itself, so that the wildcard, the name
+and the hosts under it, such as 'foo.apps.redhat.com', are all written under one obfuscated
+domain.
 .TP
 .B \-\-disable-parsers PARSERS
 Provide a comma-delimited list of parsers to disable when cleaning an archive. By
@@ -298,8 +303,7 @@ where N are numbers (e.g., B;1;32m for green text).
 
 This may be useful for obfuscating sensitive data that appears in encoded or
 escaped forms within log files and other system data.
-Note that this option only affects regex-based parsers (hostname, IP address,
-MAC address); keyword and username parsers always use standard tokenisation.
+It applies to every parser, the keyword and username parsers included.
 
 Default: False
 

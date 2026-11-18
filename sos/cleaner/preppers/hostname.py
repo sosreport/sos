@@ -11,6 +11,7 @@
 import ipaddress
 import re
 
+from sos.cleaner.mappings.hostname_map import VENDOR_DOMAINS
 from sos.cleaner.preppers import SoSPrepper
 
 
@@ -41,22 +42,7 @@ class HostnamePrepper(SoSPrepper):
 
     name = 'hostname'
 
-    vendor_domains = [
-        'almalinux.org',
-        'canonical.com',
-        'centos.org',
-        'debian.org',
-        'fedoraproject.org',
-        # Google Cloud's own services, as its metadata server
-        'google.internal',
-        'opensuse.org',
-        'oracle.com',
-        'redhat.com',
-        'redhat.io',
-        'rockylinux.org',
-        'suse.com',
-        'ubuntu.com',
-    ]
+    vendor_domains = VENDOR_DOMAINS
 
     hostname_re = re.compile(
         r'(?=\S*[a-zA-Z])[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)+'
@@ -425,9 +411,15 @@ class HostnamePrepper(SoSPrepper):
         else so the reporting host is always host0 and its domain is always
         obfuscateddomain0, then the rest in sorted order.
         """
-        local = [i for i in self.local_hostnames if i in items]
-        rest = sorted(set(items) - set(local))
-        return local + rest
+        # a domain of one label, which takes no value, before them: a name
+        # under one, as the host's own 'gibson.lan', is a host's only once
+        # the map holds it
+        single = list(dict.fromkeys(
+            i for i in items if i.lower() in self.single_labels))
+        local = [i for i in self.local_hostnames
+                 if i in items and i not in single]
+        rest = sorted(set(items) - set(local) - set(single))
+        return single + local + rest
 
     # where a report holds its host's own name, most telling first
     own_name_files = (
@@ -491,10 +483,11 @@ class HostnamePrepper(SoSPrepper):
     def _organization_domain(self, labels):
         """The domain a host's organization registered, from the labels of
         its fully qualified name: the last two, or the last three under a
-        country's second-level domain, such as ellingson.co.uk.
+        country's second-level domain, such as ellingson.co.uk. A domain of
+        one label, as 'lan' or 'io', is its own.
         """
         size = 2
-        if len(labels[-1]) == 2 and \
+        if len(labels) > 1 and len(labels[-1]) == 2 and \
                 labels[-2].lower() in self.country_second_levels:
             size = 3
         return '.'.join(labels[-size:])
@@ -527,12 +520,17 @@ class HostnamePrepper(SoSPrepper):
         items = []
         self.local_hostnames = []
         self.single_labels = set()
+        own_labels = []
         for name in self._own_names(archive):
             labels = name.split('.')
             # the short name, which is the whole of a name without a domain
             self.regex_items['hostname'].add(labels[0])
             if len(labels) > 1:
                 items.append(labels[0])
+            if len(labels) == 2 and self.label_re.fullmatch(labels[1]):
+                # 'gibson.lan': the other hosts are named 'x.lan' too
+                self.single_labels.add(labels[1].lower())
+                own_labels.append(self._domain(labels[1]))
             if len(labels) > 3:
                 # make sure we get example.com if the system's hostname
                 # is something like foo.bar.example.com
@@ -541,6 +539,7 @@ class HostnamePrepper(SoSPrepper):
         # a short name may come from two of the files
         items = list(dict.fromkeys(items))
         self.local_hostnames = list(items)
+        items.extend(own_labels)
 
         for host in self._names_from_hosts(
                 archive.get_file_content('etc/hosts')):

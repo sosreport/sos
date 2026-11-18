@@ -39,7 +39,8 @@ hold, see ``SoSCleanerParser.looking_up_only()``."""
 
 class ScanResult():
     """The classification of the files one pass covered, and per map the
-    items it found, each with its first position.
+    items it found, each with its first position and, for an item that is
+    not a plain one, its kind, see ``SoSCleanerParser.match_kind()``.
 
     A position is ``(relative path, line, column)``: lines count from 1 in
     a file's content, and line 0 is the path's own name. Positions order
@@ -50,33 +51,43 @@ class ScanResult():
     def __init__(self):
         self.files = {}
         self.items = {}
+        self.kinds = {}
 
-    def add(self, key, item, position):
+    def add(self, key, item, position, kind=None):
         """Record ``item`` for map ``key`` at ``position``, keeping the
-        least position seen.
+        least position seen. A kind, once seen anywhere, is kept.
         """
         found = self.items.setdefault(key, {})
         if item not in found or position < found[item]:
             found[item] = position
+        if kind is not None:
+            self.kinds.setdefault(key, {})[item] = kind
+
+    def kind(self, key, item):
+        """The kind of ``item`` of map ``key``, None for a plain one"""
+        return self.kinds.get(key, {}).get(item)
 
     def merge(self, other):
         """Fold another worker's result into this one."""
         self.files.update(other.files)
         for key, found in other.items.items():
             for item, position in found.items():
-                self.add(key, item, position)
+                self.add(key, item, position, other.kind(key, item))
 
     def ordered(self, key, test=None, rank=None):
         """The items found for map ``key``, in order of first position.
 
-        :param test:        Take only the items this returns True for
+        :param test:        Take only the items this returns True for,
+                            given each item and its kind
         :type test:         ``callable``
 
         :param rank:        What orders the items before their position
         :type rank:         ``callable``
         """
         found = self.items.get(key, {})
-        chosen = [item for item in found if test is None or test(item)]
+        kinds = self.kinds.get(key, {})
+        chosen = [item for item in found
+                  if test is None or test(item, kinds.get(item))]
         if rank is not None:
             chosen.sort(key=lambda item: (rank(item), found[item], item))
         else:
@@ -111,7 +122,7 @@ def allocation_order(result, maps):
     # those are put in order again
     for key in sorted(result.items):
         for item in result.ordered(
-                key, lambda item, key=key: (key, item) not in taken):
+                key, lambda item, _kind, key=key: (key, item) not in taken):
             taken[(key, item)] = None
     return list(taken)
 
