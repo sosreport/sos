@@ -54,6 +54,9 @@ class ScanResult():
         self.files = {}
         self.items = {}
         self.kinds = {}
+        # what pass one found in each part of a file cut in parts, by the
+        # key of the file and the index of the part, until join_parts()
+        self.parts = {}
 
     def add(self, key, item, position, kind=None):
         """Record ``item`` for map ``key`` at ``position``, keeping the
@@ -80,11 +83,44 @@ class ScanResult():
         """
         if source is None:
             self.files.update(other.files)
+            for key, found in other.parts.items():
+                self.parts.setdefault(key, {}).update(found)
         for key, found in other.items.items():
             for item, position in found.items():
                 if source is not None:
                     position = (source,) + position
                 self.add(key, item, position, other.kind(key, item))
+
+    def add_part(self, part, rel_name, lines, found):
+        """Record what pass one ``found``, a ``ScanResult``, in ``part``,
+        a ``FilePart`` of the file at ``rel_name``: its items, by line of
+        the part, and how many ``lines`` it has; None for a part it failed
+        on.
+        """
+        self.parts.setdefault(part.key, {})[part.index] = (
+            rel_name, part.count, lines, found)
+
+    def join_parts(self):
+        """Put the items found in the parts of each file, see
+        ``add_part()``, with the others at the lines of the file they are
+        on, as if it had been scanned whole. A file a part failed on, or
+        that a part is missing from, is classified ``FAILED``.
+        """
+        for parts in self.parts.values():
+            rel_name, count = parts[min(parts)][:2]
+            if len(parts) < count or \
+                    any(found is None for _, _, _, found in parts.values()):
+                self.files[rel_name] = FileAction(FAILED, ())
+                continue
+            before = 0
+            for index in range(count):
+                _, _, lines, found = parts[index]
+                for key, items in found.items.items():
+                    for item, (path, line, column) in items.items():
+                        self.add(key, item, (path, line + before, column),
+                                 found.kind(key, item))
+                before += lines
+        self.parts = {}
 
     def ordered(self, key, test=None, rank=None):
         """The items found for map ``key``, in order of first position.

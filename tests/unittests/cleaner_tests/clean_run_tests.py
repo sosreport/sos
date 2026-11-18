@@ -28,7 +28,7 @@ from sos.cleaner.mapfile import MapFile, FORMAT
 from sos.cleaner.exceptions import (CleanerFatalError, CleanerTerminated,
                                     EXIT_FAILED, EXIT_TERMINATED)
 from sos.cleaner.archives import MANIFEST, SoSObfuscationArchive
-from sos.cleaner.engine import FileEngine
+from sos.cleaner.engine import TEMP_PREFIX, FileEngine, FilePart
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.mappings.ip_map import SoSIPMap
@@ -39,6 +39,7 @@ from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.mappings.username_map import SoSUsernameMap
 from sos.cleaner.engine.pipeline import ArchiveRun
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
+                                                         _big_log,
                                                          _in_place_cleaner,
                                                          _run_cleaner)
 
@@ -729,6 +730,42 @@ class CleanerLifetimeTests(unittest.TestCase):
                 # so that, cleaned again, the values in it are values
                 with open(join(target, MANIFEST), encoding='utf-8') as f:
                     self.assertIn('cleaner', json.load(f)['components'])
+
+    def test_a_target_stopped_before_its_parts_are_joined_keeps_none(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            cleaner, _ = self._cleaner(workdir, start=False, jobs=2,
+                                       quiet=True)
+            cleaner.in_place = False
+            target = join(workdir, 'sosreport-zerocool')
+            os.makedirs(join(target, 'var', 'log'))
+            with open(join(target, 'var', 'log', 'messages'), 'wb') as f:
+                f.write(_big_log(1200))
+            cleaner.set_target_path(target)
+            cut = []
+            plan_work = FileEngine.plan_work
+
+            def planned(engine, *args):
+                work = plan_work(engine, *args)
+                cut.extend(isinstance(item[0], FilePart) for item in work)
+                return work
+
+            # every part is written; the parent stops before it puts them
+            # together
+            with mock.patch('sos.cleaner.engine.split_limit',
+                            return_value=2048), \
+                    mock.patch.object(FileEngine, 'plan_work', planned), \
+                    mock.patch.object(
+                        ArchiveRun, 'rename',
+                        side_effect=CleanerFatalError('disk full')), \
+                    mock.patch.object(cleaner, '_exit',
+                                      side_effect=SystemExit), \
+                    self.assertLogs('sos_ui', level='ERROR'):
+                with self.assertRaises(SystemExit):
+                    cleaner.execute()
+            self.assertIn(True, cut)
+            self.assertEqual([name for _, _, names in os.walk(target)
+                              for name in names
+                              if name.startswith(TEMP_PREFIX)], [])
 
     def test_sigterm_stops_workers_and_keeps_the_tmpdir(self):
         with tempfile.TemporaryDirectory() as workdir:

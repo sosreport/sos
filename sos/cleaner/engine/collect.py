@@ -15,7 +15,8 @@ Each node's tarball is streamed once by a reader, a child process of its
 own, up to ``--jobs`` at a time. A reader writes every file to a scratch
 directory of the node's and hands it to a pool of ``--jobs`` scanners that
 all the nodes share, which run pass one over it and remove it; it holds no
-more than ``WAITING`` files per job that are not yet removed. The collect
+more than ``WAITING`` files per job that are not yet removed. A large text
+file is handed in parts, which the scanners take side by side. The collect
 archive's own files are handed to the scanners where they are. One round
 then gives every item of every report its value, the reports taken in
 order and the items of each in the order its own round would take them,
@@ -25,6 +26,7 @@ extracted, cleaned with the maps as the round left them and packed, see
 written.
 """
 
+import itertools
 import logging
 import multiprocessing
 import os
@@ -36,6 +38,7 @@ import time
 
 from sos.cleaner.archives import (_damage, _make_safer_extract_filter,
                                   extract_archive, unpack_dir)
+from sos.cleaner.engine import FilePart, split_limit
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
 from sos.cleaner.archives.members import member_parts
 from sos.cleaner.engine.pipeline import scan_names
@@ -239,10 +242,10 @@ def walk_own_files(scan, index, leave):
 
 
 def scan_worker(scan, number):
-    """Body of one scanner of ``scan``, a ``CollectScan``: take each file
-    handed to the scanners, run pass one over it and, if a reader wrote
-    it, remove it, until told there are no more; then send what was found
-    in each archive, ``{index: ScanResult}``.
+    """Body of one scanner of ``scan``, a ``CollectScan``: take each file,
+    or part of a file, handed to the scanners, run pass one over it and,
+    if a reader wrote it, remove it, until told there are no more; then
+    send what was found in each archive, ``{index: ScanResult}``.
     """
     results = {}
     real = None
@@ -261,12 +264,17 @@ def scan_worker(scan, number):
                 for parser in scan.parsers:
                     parser.mapping.values_real = real
                     parser.remember()
+            found = results.setdefault(index, ScanResult())
+            part = path if isinstance(path, FilePart) else None
             try:
-                archive.engine.scan_arc_file(
-                    path, results.setdefault(index, ScanResult()))
+                if part is None:
+                    archive.engine.scan_arc_file(path, found)
+                else:
+                    archive.engine.scan_part(part, found)
             finally:
                 if owned:
-                    os.remove(path)
+                    os.remove(path if part is None
+                              else part.read or part.path)
                     scan.slots[index].release()
             with scan.bytes_done.get_lock():
                 scan.bytes_done.value += size
@@ -313,6 +321,10 @@ class CollectScan():
         self.dry = context.options.dry_run
         self.extract = min(extract, len(nodes))
         self.unreadable = list(unreadable)
+        # a file larger than this is handed to the scanners in parts
+        self.split_at = split_limit(
+            sum(node.size_read or 0 for node in nodes), self.jobs)
+        self._cut = itertools.count()
         self.children = context.children
         self.outbox = self.children.outbox
         self.handoff = multiprocessing.Queue()
@@ -336,11 +348,41 @@ class CollectScan():
 
     def hand(self, index, root, path, owned=True):
         """For a reader: hand the file at ``path`` of the archive
-        ``index``, whose root is ``root``, to the scanners. One it
-        ``owned``, which it wrote, is removed once it is scanned, and was
-        given a slot first.
+        ``index``, whose root is ``root``, to the scanners: whole, or one
+        larger than ``split_at`` in parts, see ``FileEngine.cut()``. One
+        it ``owned``, which it wrote, is removed once it is scanned, and
+        was given a slot first; each part after the first takes one more,
+        and is read through a link of its own in the scratch directory,
+        so that the file is gone once every part is scanned.
+
+        :raises CleanerFatalError: if the system fails the file's read
         """
-        self.handoff.put((index, root, path, os.path.getsize(path), owned))
+        size = os.path.getsize(path)
+        parts = None
+        if self.jobs > 1 and size > self.split_at:
+            archive = self.archives[index]
+            archive.extracted_path = root
+            try:
+                parts = archive.engine.cut(
+                    path, min(self.jobs, -(-size // self.split_at)),
+                    key=next(self._cut))
+            except Exception as err:
+                if system_failure(err):
+                    raise CleanerFatalError(
+                        f"'{path}' could not be read: {err!r}") from err
+        if not parts:
+            self.handoff.put((index, root, path, size, owned))
+            return
+        if owned:
+            for number, part in enumerate(parts[1:], start=1):
+                self.slots[index].acquire()
+                rabbit = os.path.join(self.scratch, 'parts',
+                                      f"{index}-{part.key}-{part.index}")
+                os.link(path, rabbit)
+                parts[number] = part._replace(read=rabbit)
+        for part in parts:
+            self.handoff.put((index, root, part, part.end - part.start,
+                              owned))
 
     @property
     def _streaming(self):
@@ -362,6 +404,7 @@ class CollectScan():
         base = os.path.join(context.options.tmpdir, 'cleaner')
         os.makedirs(base, exist_ok=True)
         self.scratch = tempfile.mkdtemp(prefix='scan-', dir=base)
+        os.makedirs(os.path.join(self.scratch, 'parts'))
         try:
             for number in range(self.jobs):
                 self._scanners.append(start_child(
@@ -493,6 +536,7 @@ class CollectScan():
             for results in self._results.values():
                 if index in results:
                     found.merge(results[index])
+            found.join_parts()
             for rel_name in self._twice[archive]:
                 found.files.pop(rel_name, None)
             self._found[archive] = found

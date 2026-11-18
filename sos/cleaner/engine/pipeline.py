@@ -21,6 +21,7 @@ from multiprocessing import connection
 
 from sos.cleaner.archives import extract_archive
 from sos.cleaner.engine.context import ArchiveCounts
+from sos.cleaner.engine import FilePart
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
 from sos.cleaner.engine.scan import ScanResult, skipped_by_all
 from sos.cleaner.engine.workers import Step, WorkerPool
@@ -111,17 +112,19 @@ def free_path(dirpath, name):
 
 def archive_worker(pool):
     """Body of one worker process of ``pool``, a ``WorkerPool``: take the
-    pool's files one after another until none is left, and do its task to
-    each. 'scan' runs pass one over the file and sends back one
-    ``ScanResult``. 'obfuscate' is pass two: it cleans the file with the
-    maps frozen, as the allocation round left them, and sends back the
-    archive's counts, the misses, ``{map key: {item: path}}``, the
-    names of the files it removed because they could not be cleaned, and
-    the renames it made, see ``note_rename()``.
+    pool's files, or parts of files, one after another until none is
+    left, and do its task to each. 'scan' runs pass one over the file and
+    sends back one ``ScanResult``. 'obfuscate' is pass two: it cleans the
+    file with the maps frozen, as the allocation round left them, and
+    sends back the archive's counts, the misses, ``{map key: {item:
+    path}}``, the names of the files it removed because they could not be
+    cleaned, the renames it made, see ``note_rename()``, and what it made
+    of each part, see ``FileEngine.join_parts()``.
     """
     arc = pool.archive
     engine = arc.engine
     result = ScanResult() if pool.task == 'scan' else None
+    written = []
     if pool.task == 'obfuscate':
         arc.renames = []
         for parser in engine.parsers:
@@ -139,7 +142,7 @@ def archive_worker(pool):
                               arc.total_sub_count, arc.removed_file_count,
                               {p.map_file_key: p.mapping.misses
                                for p in engine.parsers if p.mapping.misses},
-                              engine.failed_files, arc.renames)
+                              engine.failed_files, arc.renames, written)
                 try:
                     pool.send(result)
                 except OSError as e:
@@ -150,15 +153,21 @@ def archive_worker(pool):
                 break
             file, size = item
             if pool.task == 'scan':
-                engine.scan_arc_file(file, result)
+                if isinstance(file, FilePart):
+                    engine.scan_part(file, result)
+                else:
+                    engine.scan_arc_file(file, result)
+            elif isinstance(file, FilePart):
+                written.append(engine.obfuscate_part(file))
             else:
                 engine.obfuscate_arc_file(file)
             pool.file_done(size)
     except KeyboardInterrupt:
         # catch user's interruption cleanly in the child process
-        pass
+        engine.drop_parts(written)
     except CleanerFatalError as err:
         # the parent sees the exit code and fails the archive
+        engine.drop_parts(written)
         arc.log_error(f"Worker {os.getpid()} stopping: {err}")
         sys.exit(1)
 
@@ -276,6 +285,15 @@ class ArchiveRun():
         self.archive.drop_unlisted()
         return files
 
+    def work(self, task):
+        """What the workers of ``task``, 'scan' or 'obfuscate', take: the
+        files, the largest cut in parts, see ``FileEngine.plan_work()``.
+        """
+        engine = self.archive.engine
+        return engine.plan_work(
+            self.files(), self.context.options.jobs,
+            engine.file_actions if task == 'obfuscate' else None)
+
     def end_pass_one(self, parts):
         """What follows the workers of pass one: add up what they found and
         scan the names the parent renames, for ``allocate()``.
@@ -286,6 +304,7 @@ class ArchiveRun():
         result = ScanResult()
         for part in parts:
             result.merge(part)
+        result.join_parts()
         with self.context.rounds.values_as_found(self.archive):
             self.scan_names(result)
         self.result = result
@@ -357,19 +376,24 @@ class ArchiveRun():
         files_obfuscated_count = total_sub_count = removed_file_count = 0
         misses = {}
         failed = []
-        for foc, tsc, rfc, found, dropped, renamed in parts:
+        written = []
+        for foc, tsc, rfc, found, dropped, renamed, made in parts:
             files_obfuscated_count += foc
             total_sub_count += tsc
             removed_file_count += rfc
             add_misses(misses, found)
             failed.extend(dropped)
+            written.extend(made)
             # before the parent's own renames, which these parents predate
             for parent, new_name, old_name, current in renamed:
                 archive.ledger.note_rename(parent, new_name, old_name,
                                            current=current)
         unrenamed = []
         with context.rounds.values_as_found(archive):
-            top_name = self.rename(misses, unrenamed)
+            joined = self.rename(misses, unrenamed, written)
+            top_name = joined[0]
+            files_obfuscated_count += joined[1]
+            total_sub_count += joined[2]
             context.dress_ledger(archive.ledger)
         archive.note_cleaned()
         # under the names the renames gave them, and with the owner names
@@ -381,11 +405,13 @@ class ArchiveRun():
             context.report_failed_files(archive, self.md, failed))
         return top_name, self.counts
 
-    def rename(self, misses, unrenamed):
-        """The renames pass two leaves to the parent: directory names and
-        symlinks, and the name the archive is repacked under. They run with
-        the maps frozen, as the workers' renames did, so a name pass one
-        did not see is added to ``misses`` rather than given a value.
+    def rename(self, misses, unrenamed, written=()):
+        """What pass two leaves to the parent: the files the workers
+        cleaned in parts, put together and renamed, see
+        ``FileEngine.join_parts()``; directory names and symlinks; and the
+        name the archive is repacked under. They run with the maps frozen,
+        as the workers' renames did, so a name pass one did not see is
+        added to ``misses`` rather than given a value.
 
         :param misses:      The workers' misses, ``{key: {item: path}}``
         :type misses:       ``dict``
@@ -394,8 +420,12 @@ class ArchiveRun():
                             not be renamed go, by their paths in the archive
         :type unrenamed:    ``list``
 
-        :returns:   The archive's obfuscated name
-        :rtype:     ``str``
+        :param written:     What the workers made of each part
+        :type written:      ``list`` of ``PartWritten``
+
+        :returns:   The archive's obfuscated name, and how many of the
+                    files put together had matches, and how many
+        :rtype:     ``tuple``, ``(str, int, int)``
 
         :raises CleanerFatalError: if the archive's name cannot be cleaned
         """
@@ -403,10 +433,12 @@ class ArchiveRun():
         for parser in parsers:
             parser.mapping.freeze()
         try:
+            joined = self.archive.engine.join_parts(written)
             unrenamed.extend(self.rename_directories())
             unrenamed.extend(self.rename_symlinks())
             self.archive.engine.set_miss_context('')
-            return self.context.obfuscate_string(self.archive.archive_name)
+            return (self.context.obfuscate_string(self.archive.archive_name),
+                    ) + joined
         finally:
             add_misses(misses, {p.map_file_key: p.mapping.thaw()
                                 for p in parsers})
@@ -853,7 +885,7 @@ class ArchivePipeline():
         run.stage = ArchiveRun.SCANNING
 
     def _pool(self, run, task):
-        return WorkerPool(run.archive, task, run.files(), archive_worker,
+        return WorkerPool(run.archive, task, run.work(task), archive_worker,
                           self.children.outbox, (run.index, task))
 
     def _allocate(self, run):

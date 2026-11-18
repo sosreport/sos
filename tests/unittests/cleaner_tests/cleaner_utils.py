@@ -221,3 +221,26 @@ def _warn_then_return(text, *args):
     what ``extract_archive()`` returns for ``args`` if it has any"""
     logging.getLogger('sos').warning(f"{text} the planet")
     return extract_archive(*args) if args else text
+
+
+def _big_log(lines, odd_line=None):
+    """A log of ``lines`` lines that name hosts, addresses and MACs, with
+    blank lines, CRLF and lone CR endings, and bytes that are not UTF-8;
+    ``odd_line`` says 'davinci'."""
+    out = []
+    for i in range(lines):
+        end = b'\r\n' if i % 7 == 0 else b'\n'
+        if i % 50 == 0:
+            out.append(end)
+            continue
+        text = (f"{i} sshd from host{i % 17}.example.com "
+                f"10.{i % 7}.{i % 13}.{i % 251 + 1} 2001:db8::{i % 97:x} "
+                f"mac 52:54:00:{i % 256:02x}:00:01").encode()
+        if i % 31 == 0:
+            text += b' \xff\xfe raw'
+        if i % 43 == 0:
+            text += f"\rcarriage 192.168.7.{i % 200}".encode()
+        if i == odd_line:
+            text += b' davinci'
+        out.append(text + end)
+    return b''.join(out)

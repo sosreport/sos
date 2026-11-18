@@ -197,8 +197,11 @@ Default: /etc/sos/cleaner/default_mapping
 .TP
 .B \-j, \-\-jobs JOBS
 The number of worker processes that clean the files of an archive, in both passes. It must be at
-least 1. The nodes of a report collected by \fBsos collect\fR are all scanned before any is
-cleaned: each node's report is read once by a process of its own, up to one more than this many
+least 1. A text file larger than 64 MiB, or than the archive's files divided by this number where
+that is larger, is cut at the ends of its lines into up to this many parts, which the workers
+clean side by side; it is written as it would be whole. The nodes of a report collected by
+\fBsos collect\fR are all scanned before any is cleaned: each node's report is read once by a
+process of its own, up to one more than this many
 at a time, while this many workers scan its files. The nodes are then cleaned two at a time, and
 this many workers are shared between the two: a worker that has no file left to take from one
 node makes room for a worker on the other. Extracting a node's report and packing it again each
