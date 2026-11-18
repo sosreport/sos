@@ -20,6 +20,7 @@ from sos.component import SoSComponent
 from sos.cleaner.exceptions import (CleanerFatalError, EXIT_FAILED,
                                     EXIT_INCOMPLETE)
 from sos.cleaner.archives import SoSObfuscationArchive
+from sos.cleaner.engine.context import RunResults
 from sos.collector import SoSCollector
 from sos.report import SoSReport
 from sos.cleaner.parsers.ip_parser import SoSIPParser
@@ -231,7 +232,7 @@ class CleanerHookFatalTests(unittest.TestCase):
                 cleaner.execute()
             cleaner.finalize()
             self.assertFalse(os.path.exists(join(target, 'etc', 'davinci')))
-            self.assertIn('etc/davinci/', cleaner.failed_files)
+            self.assertIn('etc/davinci/', cleaner.results.failed_files)
             self.assertTrue(any("Removed 'etc/davinci'" in line
                                 for line in logs.output))
             with open(join(target, 'etc', 'hosts'), encoding='utf-8') as f:
@@ -267,26 +268,21 @@ class CleanerHookFatalTests(unittest.TestCase):
 
     def test_exit_statuses_tell_incomplete_from_failed(self):
         self.assertEqual((EXIT_INCOMPLETE, EXIT_FAILED), (3, 4))
-        cleaner = mock.Mock(missed=0, left_out=[], unrenamed=0,
-                            failed_files=['garbage'], unreadable_nodes=[],
-                            unallocated={})
-        cleaner.rounds.late_names = set()
+        cleaner = mock.Mock(left_out=[], unreadable_nodes=[], unallocated={},
+                            results=RunResults())
+        cleaner.results.failed_files = ['garbage']
         incomplete = SoSCleaner.incomplete.fget
         # a file removed because it could not be obfuscated is not one
         self.assertFalse(incomplete(cleaner))
         cleaner.left_out = ['sosreport-joey.tar.xz']
         self.assertTrue(incomplete(cleaner))
-        cleaner.left_out, cleaner.missed = [], 2
+        cleaner.left_out, cleaner.results.missed = [], 2
         self.assertTrue(incomplete(cleaner))
-        cleaner.missed, cleaner.unrenamed = 0, 1
+        cleaner.results.missed, cleaner.results.unrenamed = 0, 1
         self.assertTrue(incomplete(cleaner))
         self.assertIn('1 directories or symlinks could not be renamed',
                       SoSCleaner.incomplete_msg(cleaner))
-        cleaner.unrenamed, cleaner.rounds.late_names = 0, {'gibson'}
-        self.assertTrue(incomplete(cleaner))
-        self.assertIn('1 short host names were first found after a report '
-                      'was obfuscated', SoSCleaner.incomplete_msg(cleaner))
-        cleaner.rounds.late_names = set()
+        cleaner.results.unrenamed = 0
         cleaner.unallocated = {'10.0.0.4': 'full'}
         self.assertTrue(incomplete(cleaner))
         self.assertIn('1 items could not be given an obfuscated value',
@@ -323,15 +319,15 @@ class CleanerHookFatalTests(unittest.TestCase):
                 raise new
             return new
 
-        cleaner = mock.Mock()
-        cleaner.obfuscate_name.side_effect = obfuscated
+        context = mock.Mock()
+        context.obfuscate_name.side_effect = obfuscated
         archive = mock.Mock(extracted_path=root)
         # the names here are short enough to keep as they are
         archive.fit_name_max.side_effect = lambda name: name
         archive.get_directory_list.return_value = [
             path for path, _, _ in os.walk(root)]
         return ArchiveRun.rename_directories(
-            mock.Mock(cleaner=cleaner, archive=archive))
+            mock.Mock(context=context, archive=archive))
 
     def test_a_directory_whose_new_name_is_taken_gets_a_free_one(self):
         # net/host0 is not empty and host1 is: neither is replaced, and

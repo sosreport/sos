@@ -197,11 +197,14 @@ Default: /etc/sos/cleaner/default_mapping
 .TP
 .B \-j, \-\-jobs JOBS
 The number of worker processes that clean the files of an archive, in both passes. It must be at
-least 1. The nodes of a report collected by \fBsos collect\fR are cleaned two at a time, and
+least 1. The nodes of a report collected by \fBsos collect\fR are all scanned before any is
+cleaned: each node's report is read once by a process of its own, up to one more than this many
+at a time, while this many workers scan its files. The nodes are then cleaned two at a time, and
 this many workers are shared between the two: a worker that has no file left to take from one
 node makes room for a worker on the other. Extracting a node's report and packing it again each
-take one more process. An xz archive is compressed on this many threads when it is packed again,
-in blocks of 16 MiB, each thread using about 60 MiB of memory. With \fB\-\-no-overlap\fR the nodes
+take one more process. An xz archive is packed again on up to this many threads, as many as the
+workers at work leave and at least one, in blocks of 16 MiB, each thread using about 60 MiB of
+memory. With \fB\-\-no-overlap\fR the nodes
 are cleaned one after another, each by this many workers. When cleaning is done by \fBsos report \-\-clean\fR,
 the \fB\-\-threads\fR value of that command is used instead, and when it is done by
 \fBsos collect \-\-clean\fR, the \fB\-\-jobs\fR value of that command.
@@ -210,7 +213,7 @@ Default: 4
 .TP
 .B \-\-no-overlap
 Clean the nodes of a report collected by \fBsos collect\fR one at a time. By default the next
-node is extracted and read while the current one is rewritten and packed, which is faster and
+node is extracted while the current one is rewritten and packed, which is faster and
 needs room in the temporary directory for two extracted nodes at once instead of one. What is
 written is the same either way. The option is also accepted by \fBsos collect \-\-clean\fR, and
 makes no difference to a single report.

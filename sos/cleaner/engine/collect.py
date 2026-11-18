@@ -1,0 +1,551 @@
+# Copyright 2026 Jake Hunsaker <jacob.r.hunsaker@gmail.com>
+
+# This file is part of the sos project: https://github.com/sosreport/sos
+#
+# This copyrighted material is made available to anyone wishing to use,
+# modify, copy, or redistribute it subject to the terms and conditions of
+# version 2 of the GNU General Public License.
+#
+# See the LICENSE file in the source distribution for further information.
+
+"""Pass one over every report of a sos collect archive, and the one
+allocation round that follows it, before any report is cleaned.
+
+Each node's tarball is streamed once by a reader, a child process of its
+own, up to ``--jobs`` at a time. A reader writes every file to a scratch
+directory of the node's and hands it to a pool of ``--jobs`` scanners that
+all the nodes share, which run pass one over it and remove it; it holds no
+more than ``WAITING`` files per job that are not yet removed. The collect
+archive's own files are handed to the scanners where they are. One round
+then gives every item of every report its value, the reports taken in
+order and the items of each in the order its own round would take them,
+so the whole collect is allocated as one archive is. Each node is then
+extracted, cleaned with the maps as the round left them and packed, see
+``ArchivePipeline``: an item is never first found once a report has been
+written.
+"""
+
+import logging
+import multiprocessing
+import os
+import shutil
+import sys
+import tarfile
+import tempfile
+import time
+
+from sos.cleaner.archives import (_damage, _make_safer_extract_filter,
+                                  extract_archive, unpack_dir)
+from sos.cleaner.exceptions import CleanerFatalError, system_failure
+from sos.cleaner.archives.members import member_parts
+from sos.cleaner.engine.pipeline import scan_names
+from sos.cleaner.engine.scan import ScanResult
+from sos.cleaner.engine.workers import Step, start_child
+from sos.utilities import ProgressBar, get_human_readable
+
+# how many files per job a reader may have written that the scanners have
+# not yet removed
+WAITING = 4
+# how often a reader looks again for a file of the same name to be gone
+SETTLE = 0.01
+
+
+def stream_node(scan, index):
+    """Stream the tarball of the node ``index`` of ``scan``, a
+    ``CollectScan``, once from start to end: what its extraction would
+    hold is made in a scratch directory of the node's, every file is
+    handed to the scanners, and the names the parent renames after pass
+    two are scanned here, from the directories and links left once the
+    stream is done. Run as a ``Step``, in a child process of its own.
+
+    :returns:   What the names held, and the paths of the files the
+                tarball holds more than once
+    :rtype:     ``tuple``, ``(ScanResult, set)``
+
+    :raises tarfile.ReadError: if the tarball is damaged
+    """
+    archive = scan.archives[index]
+    base = os.path.join(scan.scratch, str(index))
+    os.makedirs(base)
+    top = archive.top_read
+    # what it skips is said by the extraction for pass two, but in a dry
+    # run, which extracts no node
+    filt = _make_safer_extract_filter(base, warn=scan.dry)
+    seen = set()
+    twice = set()
+    # the '--pack-dir' tarballs, unpacked once the stream is done
+    margo = []
+    # the hard links whose file was scanned and removed before them
+    relink = {}
+    with tarfile.open(archive.archive_path, 'r|*') as tar:
+        last = _keep_last_read(tar)
+        for member in tar:
+            if top is None:
+                # the read ahead could not tell: as the first member says
+                top = (member_parts(member.name) or ('',))[0]
+            member = filt(member, base)
+            if member is None or member_parts(member.name)[:1] != (top,):
+                continue
+            root = os.path.join(base, top)
+            path = os.path.join(base, member.name)
+            rel_name = os.path.relpath(path, root)
+            if member.isdir():
+                os.makedirs(path, exist_ok=True)
+                continue
+            if not (member.isfile() or member.issym() or member.islnk()):
+                continue
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if rel_name in seen:
+                # an extraction keeps the last: the scanners see both, and
+                # remove the first
+                twice.add(rel_name)
+                seen.discard(rel_name)
+                relink.pop(path, None)
+                if rel_name in margo:
+                    margo.remove(rel_name)
+                    os.remove(path)
+                while os.path.lexists(path):
+                    time.sleep(SETTLE)
+            elif os.path.lexists(path) and not os.path.isdir(path):
+                # a link of the same name
+                os.remove(path)
+            if member.issym():
+                os.symlink(member.linkname, path)
+                continue
+            seen.add(rel_name)
+            if rel_name in archive.packed_dirs:
+                _write(tar, member, path)
+                margo.append(rel_name)
+                continue
+            scan.slots[index].acquire()
+            if member.islnk():
+                try:
+                    os.link(os.path.join(base, member.linkname), path)
+                except FileNotFoundError:
+                    scan.slots[index].release()
+                    relink[path] = member.linkname
+                    continue
+            else:
+                _write(tar, member, path)
+            scan.hand(index, root, path)
+        damage = _damage(tar, last[0])
+        if damage:
+            raise tarfile.ReadError(f"the tarball is damaged: {damage}")
+    if top is None:
+        raise tarfile.ReadError("the tarball holds nothing")
+    root = os.path.join(base, top)
+    if relink:
+        _read_again(scan, index, root, relink)
+    for rel_tar in margo:
+        _unpack(scan, index, root, rel_tar, seen)
+    archive.extracted_path = root
+    names = ScanResult()
+    for parser in scan.parsers:
+        parser.mapping.values_real = not archive.cleaned_before
+    scan_names(archive, scan.parsers, names)
+    return names, twice
+
+
+def _keep_last_read(tar):
+    """Have the stream of ``tar`` keep what its last read gave, in the
+    list returned: once the members are read, the block where tarfile
+    stopped, see ``_damage()``.
+    """
+    last = [b'']
+    read = tar.fileobj.read
+
+    def keeping(*args):
+        last[0] = read(*args)
+        return last[0]
+
+    tar.fileobj.read = keeping
+    return last
+
+
+def _write(tar, member, path):
+    with tar.extractfile(member) as source, open(path, 'wb') as dest:
+        shutil.copyfileobj(source, dest)
+
+
+def _read_again(scan, index, root, relink):
+    """Stream the node's tarball a second time for the files the hard
+    links of ``relink``, ``{path: member name of its file}``, are other
+    names of, which the scanners removed before the link came, and hand
+    each link to them with that content.
+    """
+    wanted = {}
+    for path, name in relink.items():
+        wanted.setdefault(os.path.normpath(name.lstrip('/')), []).append(path)
+    archive = scan.archives[index]
+    with tarfile.open(archive.archive_path, 'r|*') as tar:
+        for member in tar:
+            paths = wanted.pop(os.path.normpath(member.name.lstrip('/')), ())
+            for path in paths:
+                if not member.isfile():
+                    continue
+                scan.slots[index].acquire()
+                _write(tar, member, path)
+                scan.hand(index, root, path)
+            if not wanted:
+                break
+
+
+def _unpack(scan, index, root, rel_tar, seen):
+    """Unpack a tarball '--pack-dir' made where the node's extraction
+    would unpack it, see ``SoSObfuscationArchive.unpack_dirs()``, and hand
+    each of its files to the scanners; one that cannot be unpacked is
+    handed as it is, a file pass two removes.
+    """
+    path = os.path.join(root, rel_tar)
+    rel_dir = rel_tar[:-len('.tar')]
+    try:
+        if rel_dir in seen:
+            raise ValueError(f"'{rel_dir}' is in the archive already")
+        unpack_dir(path, root, rel_dir)
+        os.remove(path)
+    except Exception as err:
+        if system_failure(err):
+            raise CleanerFatalError(
+                f"'{rel_tar}' could not be unpacked: {err}") from err
+        scan.slots[index].acquire()
+        scan.hand(index, root, path)
+        return
+    for dirpath, _, files in os.walk(os.path.join(root, rel_dir)):
+        for name in sorted(files):
+            unpacked = os.path.join(dirpath, name)
+            if os.path.islink(unpacked):
+                continue
+            scan.slots[index].acquire()
+            scan.hand(index, root, unpacked)
+
+
+def walk_own_files(scan, index, leave):
+    """Hand every file of the collect archive itself to the scanners
+    where it is, but for the nodes' tarballs, ``leave``, and scan the
+    names the parent renames. Run as a ``Step``.
+
+    :returns:   What the names held, and no path held twice
+    :rtype:     ``tuple``, ``(ScanResult, set)``
+    """
+    archive = scan.archives[index]
+    for path in archive.get_files():
+        if path not in leave:
+            scan.hand(index, archive.extracted_path, path, owned=False)
+    names = ScanResult()
+    for parser in scan.parsers:
+        parser.mapping.values_real = not archive.cleaned_before
+    scan_names(archive, scan.parsers, names)
+    return names, set()
+
+
+def scan_worker(scan, number):
+    """Body of one scanner of ``scan``, a ``CollectScan``: take each file
+    handed to the scanners, run pass one over it and, if a reader wrote
+    it, remove it, until told there are no more; then send what was found
+    in each archive, ``{index: ScanResult}``.
+    """
+    results = {}
+    real = None
+    try:
+        while True:
+            handed = scan.handoff.get()
+            if handed is None:
+                break
+            index, root, path, size, owned = handed
+            archive = scan.archives[index]
+            archive.extracted_path = root
+            if real != (not archive.cleaned_before):
+                # a remembered answer holds only for the archive it was
+                # given for
+                real = not archive.cleaned_before
+                for parser in scan.parsers:
+                    parser.mapping.values_real = real
+                    parser.remember()
+            try:
+                archive.engine.scan_arc_file(
+                    path, results.setdefault(index, ScanResult()))
+            finally:
+                if owned:
+                    os.remove(path)
+                    scan.slots[index].release()
+            with scan.bytes_done.get_lock():
+                scan.bytes_done.value += size
+        scan.outbox.put((('scanner', number), results))
+    except KeyboardInterrupt:
+        # the parent is told of the same interrupt
+        pass
+    except CleanerFatalError as err:
+        # the parent sees the exit code and fails the run
+        logging.getLogger('sos').error(
+            f"[cleaner] Scanner {os.getpid()} stopping: {err}")
+        sys.exit(1)
+
+
+class CollectScan():
+    """Pass one over the reports of a sos collect archive and its own
+    files, and the round that gives what it found its values, see the
+    module's docstring. While it scans, the first reports are extracted
+    for pass two, which needs nothing of the maps.
+
+    :param context:     What the run works with
+    :type context:      ``RunContext``
+
+    :param nodes:       Its reports, in the order they are cleaned
+    :type nodes:        ``list``
+
+    :param outer:       The collect archive, whose own files go last
+    :type outer:        ``SoSCollectorArchive``
+
+    :param extract:     How many of the reports to extract meanwhile
+    :type extract:      ``int``
+
+    :param unreadable:  The files of the collect archive named as its
+                        reports are that cannot be read, which are not
+                        scanned with its own files
+    :type unreadable:   ``list``
+    """
+
+    def __init__(self, context, nodes, outer, extract=0, unreadable=()):
+        self.context = context
+        self.archives = list(nodes) + [outer]
+        self.parsers = context.parsers
+        self.jobs = context.options.jobs
+        self.dry = context.options.dry_run
+        self.extract = min(extract, len(nodes))
+        self.unreadable = list(unreadable)
+        self.children = context.children
+        self.outbox = self.children.outbox
+        self.handoff = multiprocessing.Queue()
+        self.slots = [multiprocessing.Semaphore(self.jobs * WAITING)
+                      for _ in self.archives]
+        self.bytes_done = multiprocessing.Value('Q', 0)
+        self.scratch = None
+        # by archive: the classification of each file, for pass two, and
+        # why one could not be scanned
+        self.files = {}
+        self.failed = {}
+        self._found = {}
+        self._names = {}
+        self._twice = {}
+        # the readers, the walk of the collect archive's own files and the
+        # extractions, by tag
+        self._steps = {}
+        self._scanners = []
+        self._results = {}
+        self._bar = None
+
+    def hand(self, index, root, path, owned=True):
+        """For a reader: hand the file at ``path`` of the archive
+        ``index``, whose root is ``root``, to the scanners. One it
+        ``owned``, which it wrote, is removed once it is scanned, and was
+        given a slot first.
+        """
+        self.handoff.put((index, root, path, os.path.getsize(path), owned))
+
+    @property
+    def _streaming(self):
+        return sum(1 for what, _ in self._steps if what == 'stream')
+
+    def run(self):
+        """Scan every report and the collect archive's own files. Up to
+        one more reader than ``--jobs`` streams at a time, so that the
+        scanners are not left waiting while one ends: a reader spends
+        most of its time waiting for them.
+
+        :raises CleanerFatalError: when the system fails a child, or a
+                                   scanner fails. Every child process is
+                                   stopped first
+        """
+        context = self.context
+        context.ui_log.info("Scanning every report before obfuscating "
+                            "any...")
+        base = os.path.join(context.options.tmpdir, 'cleaner')
+        os.makedirs(base, exist_ok=True)
+        self.scratch = tempfile.mkdtemp(prefix='scan-', dir=base)
+        try:
+            for number in range(self.jobs):
+                self._scanners.append(start_child(
+                    scan_worker, (self, number), self.children.note))
+            outer = len(self.archives) - 1
+            leave = {node.archive_path for node in self.archives[:outer]}
+            leave.update(self.unreadable)
+            self._start(('walk', outer), walk_own_files, (self, outer, leave))
+            for index in range(self.extract):
+                archive = self.archives[index]
+                self._start(('extract', index), extract_archive,
+                            (archive.archive_path, archive.tmpdir))
+            waiting = list(range(outer))
+            while waiting or self._steps:
+                while waiting and self._streaming <= self.jobs:
+                    index = waiting.pop(0)
+                    self._start(('stream', index), stream_node,
+                                (self, index))
+                self._hear()
+            for _ in self._scanners:
+                self.handoff.put(None)
+            # the queue's feeder thread is not left running in the parent,
+            # which forks the pipeline's children next
+            self.handoff.close()
+            self.handoff.join_thread()
+            while len(self._results) < len(self._scanners):
+                self._hear()
+            for process in self._scanners:
+                process.join()
+        except BaseException:
+            self._hide_bar()
+            self.children.stop()
+            raise
+        finally:
+            shutil.rmtree(self.scratch, ignore_errors=True)
+        self._end_bar()
+        self._gather()
+
+    def _start(self, tag, work, args):
+        try:
+            self._steps[tag] = self.children.step(work, args, tag)
+        except OSError as err:
+            raise CleanerFatalError(
+                f"could not start a process to read "
+                f"{self.archives[tag[1]].archive_name}: {err}") from err
+
+    def _hear(self):
+        heard = self.children.hear()
+        if heard is None:
+            self._idle()
+        else:
+            tag, sent = heard
+            if tag[0] == 'scanner':
+                self._results[tag[1]] = sent
+                self.children.heard_from(tag)
+            else:
+                self._take(tag, sent)
+        self._show_progress()
+
+    def _take(self, tag, sent):
+        outcome, value = sent
+        if outcome == Step.SAID:
+            self._hide_bar()
+            self.context.soslog.log(*value)
+            return
+        step = self._steps.pop(tag)
+        step.process.join()
+        self.children.heard_from(tag)
+        what, index = tag
+        archive = self.archives[index]
+        if outcome == Step.FATAL:
+            if what == 'extract':
+                value = f"could not extract {archive.archive_name}: {value}"
+            self._fatal(archive, value)
+        if outcome == Step.FAILED:
+            self._failed(archive, value)
+        elif what == 'extract':
+            # the path and the ledger extract_archive() returns
+            self._hide_bar()
+            archive.set_extracted(*value)
+        else:
+            self._names[archive], self._twice[archive] = value
+
+    def _idle(self):
+        """Nothing came for a tick: a reader or an extraction gone without
+        a word fails its node, and a scanner gone without a word the run,
+        as the files it took are not scanned, see ``Children.settled()``.
+        """
+        for tag, step in list(self._steps.items()):
+            if self.children.settled(tag, step.process.exitcode is not None):
+                del self._steps[tag]
+                self._failed(self.archives[tag[1]],
+                             f"the process exited with code "
+                             f"{step.process.exitcode}")
+        for number, process in enumerate(self._scanners):
+            if number in self._results:
+                continue
+            if self.children.settled(('scanner', number),
+                                     process.exitcode is not None):
+                self._hide_bar()
+                raise CleanerFatalError(
+                    f"a scanner exited with code {process.exitcode}; some "
+                    f"files were not scanned")
+
+    def _failed(self, archive, why):
+        if archive is self.archives[-1]:
+            self._fatal(archive,
+                        f"{archive.archive_name} could not be scanned: {why}")
+        self.failed.setdefault(archive, why)
+
+    def _fatal(self, archive, why):
+        """Fail the run for ``why``, on ``archive``, as the pipeline would
+        fail it"""
+        self._hide_bar()
+        archive.report_msg("Scan failed" if self.dry
+                           else "Obfuscation failed")
+        raise CleanerFatalError(why)
+
+    def _gather(self):
+        """Put together what the readers and the scanners found, by
+        archive. A file a tarball holds twice is classified again in pass
+        two, as the scanners saw both.
+        """
+        for index, archive in enumerate(self.archives):
+            if archive in self.failed:
+                continue
+            found = ScanResult()
+            found.merge(self._names[archive])
+            for results in self._results.values():
+                if index in results:
+                    found.merge(results[index])
+            for rel_name in self._twice[archive]:
+                found.files.pop(rel_name, None)
+            self._found[archive] = found
+            self.files[archive] = found.files
+        self._results = {}
+
+    def allocate(self):
+        """The collect's allocation round: what every report but those
+        that could not be scanned holds, in the order of the reports. In a
+        dry run, what the round gave new values is proposed, see
+        ``RunResults.propose()``, with where it was first seen as a path
+        that starts with the report's name.
+        """
+        context = self.context
+        result = ScanResult()
+        for index, archive in enumerate(self.archives):
+            if archive in self._found:
+                result.merge(self._found.pop(archive), source=index)
+        rounds = context.rounds
+        with rounds.locked():
+            summary = rounds.allocate(
+                result,
+                real=lambda at: not self.archives[at[0]].cleaned_before)
+        if self.dry:
+            for key, found in summary.items():
+                for item, at in found.items():
+                    context.results.propose(
+                        key, item, os.path.join(
+                            self.archives[at[0]].archive_name, at[1]))
+            return
+        context.prepare_lookups()
+
+    # the progress line, over what the read ahead found the nodes hold
+
+    def _show_progress(self):
+        if self.context.options.quiet:
+            return
+        total = sum(archive.size_read or 0 for archive in self.archives)
+        if not total:
+            return
+        if self._bar is None:
+            self._bar = ProgressBar(
+                f"{self.archives[-1].ui_name + ' :':<50} ", total,
+                format_fn=get_human_readable)
+        self._bar.update(min(self.bytes_done.value, total))
+
+    def _end_bar(self):
+        if self._bar is not None:
+            self._bar.finish()
+        self._bar = None
+
+    def _hide_bar(self):
+        if self._bar is not None:
+            self._bar.clear()
+
+# vim: set et ts=4 sw=4 :

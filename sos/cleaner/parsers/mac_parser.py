@@ -11,7 +11,7 @@
 import ipaddress
 import re
 
-from sos.cleaner.parsers import SoSCleanerParser
+from sos.cleaner.parsers import Finder, SoSCleanerParser
 from sos.cleaner.parsers.ipv6_parser import (compact_addresses, compact_form,
                                              netstat_addresses,
                                              socket_addresses, socket_form)
@@ -230,6 +230,32 @@ def with_eui64(address, mac, flip=True):
     iid += octets[3:] if len(octets) == 8 else b'\xff\xfe' + octets[3:]
     formed = ipaddress.IPv6Address(addr.packed[:8] + iid)
     return formed.compressed if '::' in address else formed.exploded
+
+
+def _link_local_value(fake, written, compact, flip):
+    """What pass two writes in place of a link-local IPv6 address whose
+    interface ID was formed from a MAC address: the address with the
+    interface ID formed from the MAC's value, so that the two stay as
+    consistent as they were."""
+    if compact:
+        address = ipaddress.IPv6Address(int(written, 16))
+        return compact_form(with_eui64(address.compressed, fake, flip))
+    return with_eui64(written, fake, flip)
+
+
+def _named_value(fake, written):
+    """What pass two writes in place of the MAC address in an interface
+    name made of one: its value, in the same case."""
+    return _as_written(fake.replace(':', ''), written)
+
+
+def _client_id_value(fake, written):
+    """What pass two writes in place of the MAC address in a client
+    identifier dhclient writes: its value, with no leading zeros where the
+    address was written without them."""
+    if len(written) < 17:
+        fake = ':'.join(f"{int(octet, 16):x}" for octet in fake.split(':'))
+    return _as_written(fake, written)
 
 
 class SoSMacParser(SoSCleanerParser):
@@ -559,93 +585,37 @@ class SoSMacParser(SoSCleanerParser):
         name, more = self._put_values(name, found)
         return name, count + more
 
-    def scan_line(self, line):
-        found = []
-        for start, _, mac, _, _ in self._link_local_items(line):
-            item = self._ask(self.mapping.candidate, mac, None)
-            if item is not None:
-                found.append((item, start))
-        for start, _, mac in self._named_items(line) + \
-                self._client_id_items(line) + self._named_guids(line):
-            item = self._ask(self.mapping.candidate, mac, None)
-            if item is not None:
-                found.append((item, start))
+    def finders(self):
+        return (Finder(self._link_local_items, _link_local_value, True),
+                Finder(self._named_items, _named_value, False),
+                Finder(self._client_id_items, _client_id_value, False),
+                # a GUID a line names is replaced, as every GUID the map
+                # knows, by _parse_known_forms()
+                Finder(self._named_guids, None, False))
+
+    def _may_match(self, line):
+        return self._quick_check.search(line) is not None
+
+    def _pattern_texts(self, line):
+        """The text and start of each MAC address the pattern finds in
+        ``line``, for both passes"""
         first = self._first_start(line)
-        if first is None:
-            return found
-        for text, start in self._mac_items(line, first):
+        return [] if first is None else self._mac_items(line, first)
+
+    def _scan_pattern(self, line):
+        found = []
+        for text, start in self._pattern_texts(line):
             if self._taken_as_fake(text):
                 continue
             item = self.mapping.candidate(self._key(text)[0])
             if item is not None:
                 found.append((item, start))
-        return sorted(found, key=lambda item: item[1])
+        return found
 
-    def _parse_link_local(self, line):
-        """Form the interface ID of each EUI-64 link-local address in
-        ``line`` from the value of the MAC it was formed from, so that the
-        address and the MAC stay as consistent as they were.
-        """
-        found = []
+    def _replace_pattern(self, line):
         count = 0
-        for start, end, mac, compact, flip in self._link_local_items(line):
-            if self._is_written(start, end):
-                continue
-            count += 1
-            fake = self._ask(self.mapping.get, mac, mac)
-            if fake == mac:
-                continue
-            if compact:
-                address = ipaddress.IPv6Address(int(line[start:end], 16))
-                found.append((start, end, compact_form(
-                    with_eui64(address.compressed, fake, flip))))
-            else:
-                found.append((start, end,
-                              with_eui64(line[start:end], fake, flip)))
-        return self._put_values(line, found)[0], count
-
-    def _parse_named(self, line):
-        """Write the value of the MAC address in each interface name made
-        of one in place of it, in the same case."""
         found = []
-        for start, end, mac in self._named_items(line):
-            if self._is_written(start, end):
-                continue
-            fake = self._ask(self.mapping.get, mac, mac)
-            if fake != mac:
-                found.append((start, end, _as_written(fake.replace(':', ''),
-                                                      line[start:end])))
-        return self._put_values(line, found)
-
-    def _parse_client_id(self, line):
-        """Write the value of the MAC address in each client identifier
-        dhclient writes in place of it, with no leading zeros where the
-        address was written without them."""
-        found = []
-        for start, end, mac in self._client_id_items(line):
-            if self._is_written(start, end):
-                continue
-            fake = self._ask(self.mapping.get, mac, mac)
-            if fake == mac:
-                continue
-            written = line[start:end]
-            if len(written) < 17:
-                fake = ':'.join(f"{int(octet, 16):x}"
-                                for octet in fake.split(':'))
-            found.append((start, end, _as_written(fake, written)))
-        return self._put_values(line, found)
-
-    def _parse_line(self, line):
-        line, count = self._parse_link_local(line)
-        line, more = self._parse_named(line)
-        count += more
-        line, more = self._parse_client_id(line)
-        count += more
-        first = self._first_start(line)
-        if first is None:
-            return line, count
-        found = []
-        for text, start in self._mac_items(line, first):
+        for text, start in self._pattern_texts(line):
             end = start + len(text)
             if self._is_written(start, end):
                 continue

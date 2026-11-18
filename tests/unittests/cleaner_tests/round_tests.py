@@ -22,6 +22,7 @@ from unittest import mock
 
 from sos.cleaner.mapfile import MapFile, FORMAT
 from sos.cleaner.archives.generic import DataDirArchive
+from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser
 from sos.cleaner.mappings.ip_map import SoSIPMap
 from sos.cleaner.mappings.mac_map import SoSMacMap
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
@@ -177,7 +178,7 @@ class AllocationRoundTests(_ArchiveFixture, unittest.TestCase):
                  'default via 10.77.5.1 dev eth0\n'}
         archive = mock.Mock(
             spec_set=('is_sos', 'is_insights', 'get_file_content',
-                      'set_parsers', 'ui_name', 'archive_name'),
+                      'engine', 'ui_name', 'archive_name'),
             is_sos=True, is_insights=False, ui_name='sosreport-gibson',
             archive_name='sosreport-gibson',
             get_file_content=lambda name: files.get(name, ''))
@@ -240,6 +241,21 @@ class AllocationRoundTests(_ArchiveFixture, unittest.TestCase):
         self.assertNotEqual(entries['db-gibson.example.com'],
                             entries['gibson.example.com'])
         self.assertNotIn('gibson', entries['www.gibson.example.com'])
+
+    def test_a_value_a_node_cleaned_before_holds_is_no_real_item(self):
+        parser = SoSIPv6Parser(config={})
+        host = 'fec0::5054:ff:fe53:642b'
+        value = parser.mapping.get(host)
+        # the first node was cleaned with the map before, the second not
+        result = ScanResult()
+        result.add('ipv6_map', f"{value}/64", (0, 'ip_-6_addr', 3, 9))
+        result.add('ipv6_map', f"{host}/64", (1, 'ip_-6_addr', 3, 9))
+        AllocationRounds(None, [parser], mock.Mock(), mock.Mock()).allocate(
+            result, real=lambda at: at[0] != 0)
+        # the raw node's address takes the value its host has, and the
+        # value gives no key
+        self.assertEqual(parser.mapping.known(f"{host}/64"), f"{value}/64")
+        self.assertIsNone(parser.mapping.known(f"{value}/64"))
 
     def test_usernames_number_the_same_in_every_process(self):
         workdir, root = self._fixture({'etc/cron.allow': '\n'.join(
@@ -523,7 +539,7 @@ class LockedRoundTests(unittest.TestCase):
         cleaner.main_archive = DataDirArchive(root, cleaner.tmpdir, False,
                                               'keep')
         cleaner.main_archive.extract()
-        cleaner.main_archive.set_parsers(cleaner.parsers)
+        cleaner.main_archive.engine.parsers = cleaner.parsers
         return cleaner, parsers, root
 
     def test_late_call_commits_its_round(self):

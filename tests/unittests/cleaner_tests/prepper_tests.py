@@ -14,6 +14,7 @@ import unittest
 from os.path import join
 from unittest import mock
 
+from sos.cleaner.engine.context import RunOptions
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
 from sos.cleaner.parsers.username_parser import SoSUsernameParser
 from sos.cleaner.preppers import SoSPrepper
@@ -235,14 +236,13 @@ class PrepperTests(unittest.TestCase):
         class StubArchive:
             ui_name = 'stub'
 
+            engine = mock.Mock()
+
             def get_file_content(self, _path):
                 return ''
 
-            def set_parsers(self, parsers):
-                pass
-
-        class StubCleaner:
-            dry_run = False
+        class StubContext:
+            options = RunOptions()
 
             def __init__(self, parser):
                 self.parsers = [parser]
@@ -264,7 +264,7 @@ class PrepperTests(unittest.TestCase):
         results = []
         for order in (names, list(reversed(names))):
             parser = SoSUsernameParser(config={})
-            Prepping(StubCleaner(parser)).prepare_archive(
+            Prepping(StubContext(parser)).prepare_archive(
                 StubArchive(), OrderedPrepper(SoSOptions(), order))
             results.append(dict(parser.mapping.dataset))
         self.assertEqual(results[0], results[1])
@@ -280,6 +280,7 @@ class PrepperTests(unittest.TestCase):
             is_insights = False
             is_extracted = False
             archive_path = ''
+            engine = mock.Mock()
 
             def get_file_content(self, path):
                 if path == 'sos_commands/host/hostname_-f':
@@ -289,11 +290,8 @@ class PrepperTests(unittest.TestCase):
                             '10.73.1.6 cerealkiller.gibson.net\n')
                 return ''
 
-            def set_parsers(self, parsers):
-                pass
-
-        class StubCleaner:
-            dry_run = False
+        class StubContext:
+            options = RunOptions()
 
             def __init__(self, parser):
                 self.parsers = [parser]
@@ -302,7 +300,7 @@ class PrepperTests(unittest.TestCase):
                 pass
 
         parser = SoSHostnameParser(config={})
-        Prepping(StubCleaner(parser)).prepare_archive(
+        Prepping(StubContext(parser)).prepare_archive(
             StubArchive(), HostnamePrepper(SoSOptions(domains=[])))
         ds = parser.mapping.dataset
         self.assertEqual(ds['zerocool'], 'host0')

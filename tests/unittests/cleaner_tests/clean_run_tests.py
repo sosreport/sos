@@ -28,6 +28,7 @@ from sos.cleaner.mapfile import MapFile, FORMAT
 from sos.cleaner.exceptions import (CleanerFatalError, CleanerTerminated,
                                     EXIT_FAILED, EXIT_TERMINATED)
 from sos.cleaner.archives import MANIFEST, SoSObfuscationArchive
+from sos.cleaner.engine import FileEngine
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.mappings.ip_map import SoSIPMap
@@ -38,7 +39,6 @@ from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.mappings.username_map import SoSUsernameMap
 from sos.cleaner.engine.pipeline import ArchiveRun
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
-                                                         _extracted_tops,
                                                          _in_place_cleaner,
                                                          _run_cleaner)
 
@@ -169,10 +169,11 @@ class DryRunTests(_ArchiveFixture, unittest.TestCase):
                 self.assertEqual(os.path.dirname(target),
                                  os.path.basename(workdir))
                 cleaner, path = self._run(join(workdir, 'run'), target, dry)
-                self.assertEqual(cleaner.unscanned, [])
+                self.assertEqual(cleaner.results.unscanned, [])
                 addresses = self._load(path)['maps']['ip_map']['entries']
                 self.assertIn('10.0.0.5/24', addresses)
-                self.assertEqual(len(cleaner.completed_reports), int(not dry))
+                self.assertEqual(len(cleaner.results.completed_reports),
+                                 int(not dry))
 
     def test_dry_run_says_what_it_could_not_scan(self):
         workdir, root = self._fixture(self.FILES)
@@ -266,7 +267,7 @@ class DryRunTests(_ArchiveFixture, unittest.TestCase):
             tar.add(source, arcname=os.path.basename(source))
         shutil.rmtree(source)
 
-    def test_collect_archive_extracts_one_node_at_a_time(self):
+    def test_dry_run_of_a_collect_names_where_values_were_found(self):
         workdir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, workdir)
         outer = join(workdir, 'sos-collector-gibson')
@@ -287,23 +288,11 @@ class DryRunTests(_ArchiveFixture, unittest.TestCase):
         with open(target, 'rb') as f:
             before = f.read()
 
-        # where archives are extracted
+        # where archives are extracted, and streamed
         tmp = join(workdir, 'run', 'tmp', 'cleaner')
-        extracted = []
-        scan = ArchiveRun.scan_names
-
-        def scan_noting_extractions(run, result):
-            extracted.append(sorted(d for d in _extracted_tops(tmp)
-                                    if d.startswith('sosreport-')))
-            return scan(run, result)
-        with mock.patch.object(ArchiveRun, 'scan_names',
-                               scan_noting_extractions):
-            _, path = self._run(join(workdir, 'run'), target, dry=True)
-        self.assertEqual(sorted(map(len, extracted)), [0, 1, 1])
-        self.assertEqual(sorted(sum(extracted, [])),
-                         ['sosreport-acidburn', 'sosreport-zerocool'])
-        self.assertEqual([d for d in os.listdir(tmp) if d.startswith('sos')],
-                         [])
+        _, path = self._run(join(workdir, 'run'), target, dry=True)
+        self.assertEqual([d for d in os.listdir(tmp)
+                          if d.startswith(('sos', 'scan-'))], [])
         with open(target, 'rb') as f:
             self.assertEqual(f.read(), before)
         first_seen = self._load(path)['dry_run']['hostname_map']['first_seen']
@@ -505,8 +494,8 @@ class CleanerLifetimeTests(unittest.TestCase):
 
     def _archive(self, cleaner, target):
         archive = DataDirArchive(target, cleaner.tmpdir, False, 'keep')
-        archive.set_parsers(cleaner.parsers)
-        cleaner.completed_reports = []
+        archive.engine.parsers = cleaner.parsers
+        cleaner.results.completed_reports = []
         return archive
 
     def test_job_count_below_one_is_refused_or_raised_to_one(self):
@@ -524,7 +513,7 @@ class CleanerLifetimeTests(unittest.TestCase):
             target = self._target(workdir)
             cleaner, _ = self._cleaner(workdir, jobs=0, quiet=True)
             cleaner.clean_archives([self._archive(cleaner, target)], 1)
-            self.assertEqual(len(cleaner.completed_reports), 1)
+            self.assertEqual(len(cleaner.results.completed_reports), 1)
             with open(join(target, 'ifcfg-eth0'), encoding='utf-8') as f:
                 self.assertNotIn('10.20.30.40', f.read())
 
@@ -540,13 +529,13 @@ class CleanerLifetimeTests(unittest.TestCase):
             # sos exits 0 on a SIGTERM, and a worker inherits the handler
             self.addCleanup(signal.signal, signal.SIGTERM, signal.signal(
                 signal.SIGTERM, lambda *_: sys.exit(0)))
-            with mock.patch.object(DataDirArchive, 'obfuscate_arc_file',
+            with mock.patch.object(FileEngine, 'obfuscate_arc_file',
                                    side_effect=terminated):
                 with self.assertRaises(CleanerFatalError) as err:
                     cleaner.clean_archives([archive], 1)
             self.assertIn('1 of 1 workers failed', str(err.exception))
             self.assertIn(str(-signal.SIGTERM), str(err.exception))
-            self.assertEqual(cleaner.completed_reports, [])
+            self.assertEqual(cleaner.results.completed_reports, [])
 
     def test_dead_scan_worker_does_not_block_the_others(self):
         def scan(filename, result):
@@ -573,7 +562,7 @@ class CleanerLifetimeTests(unittest.TestCase):
             signal.alarm(30)
             # the larger file is taken first, and its worker is still busy
             # when the other takes the file it dies on
-            with mock.patch.object(DataDirArchive, 'scan_arc_file',
+            with mock.patch.object(FileEngine, 'scan_arc_file',
                                    side_effect=scan):
                 with self.assertRaises(CleanerFatalError) as err:
                     cleaner.clean_archives([archive], 1)
@@ -633,7 +622,7 @@ class CleanerLifetimeTests(unittest.TestCase):
         to the cleaner's process alone would. Returns the mocked os._exit
         and the captured UI log.
         """
-        def interrupted(_archives, _at_once):
+        def interrupted(_archives, _at_once, _scan=None):
             cleaner.children.processes = workers
             if signum == signal.SIGTERM:
                 raise CleanerTerminated

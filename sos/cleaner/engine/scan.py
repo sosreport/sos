@@ -15,7 +15,7 @@ place it is first seen.
 
 from collections import namedtuple
 
-# how a file is handled; see SoSObfuscationArchive.classify_file()
+# how a file is handled; see FileEngine.classify_file()
 SKIP = 'skip'                # on the skip list: left alone, name included
 SYMLINK = 'symlink'          # renamed with the other symlinks
 REMOVE = 'remove'            # binary, certificate key or removed certificate
@@ -45,7 +45,9 @@ class ScanResult():
     A position is ``(relative path, line, column)``: lines count from 1 in
     a file's content, and line 0 is the path's own name. Positions order
     the items for allocation, so the order is the same whatever the number
-    of workers and whichever worker saw an item first.
+    of workers and whichever worker saw an item first. A result that
+    covers several archives, as a sos collect archive's does, puts the
+    index of the archive first, see ``merge()``.
     """
 
     def __init__(self):
@@ -67,11 +69,21 @@ class ScanResult():
         """The kind of ``item`` of map ``key``, None for a plain one"""
         return self.kinds.get(key, {}).get(item)
 
-    def merge(self, other):
-        """Fold another worker's result into this one."""
-        self.files.update(other.files)
+    def merge(self, other, source=None):
+        """Fold another worker's result into this one.
+
+        :param source:  The index of the archive ``other`` covers, for a
+                        result that covers several: its positions are put
+                        after it, and its files are not taken, as two
+                        archives may hold one path
+        :type source:   ``int``
+        """
+        if source is None:
+            self.files.update(other.files)
         for key, found in other.items.items():
             for item, position in found.items():
+                if source is not None:
+                    position = (source,) + position
                 self.add(key, item, position, other.kind(key, item))
 
     def ordered(self, key, test=None, rank=None):
@@ -130,7 +142,7 @@ def allocation_order(result, maps):
 def skipped_by_all(parsers, path):
     """Whether ``path`` matches a skip pattern of every one of
     ``parsers``. Pass two leaves the name of such a symlink alone, so pass
-    one does not scan it either, nor does the read ahead.
+    one does not scan it either.
     """
     return all(any(_skip.match(path) for _skip in _p.skip_patterns)
                for _p in parsers)

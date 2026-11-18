@@ -19,8 +19,6 @@ class SoSHostnameParser(SoSCleanerParser):
     name = 'Hostname Parser'
     map_file_key = 'hostname_map'
     map_class = SoSHostnameMap
-    # a short name is replaced only once the map knows it in full
-    reads_ahead = True
     # a '_' before a name is a separator, as in 'ip_gibson.example.com',
     # only after a word: '_msdcs.example.com' starts with a service label,
     # which stays, and the match then starts at the domain after it. A

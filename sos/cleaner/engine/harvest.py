@@ -9,76 +9,52 @@
 # See the LICENSE file in the source distribution for further information.
 
 """What the cleaner reads of every node of a sos collect archive before it
-cleans any of them. A host's short name is replaced only once the map
-knows the name in full, and a bare 'gibson' in the first node would stay
-as written if 'gibson.example.com' were first seen in a later one. So
-each node's tarball is read once, start to end, before prepping: for the
-names the pattern of each parser that reads ahead, see
-``SoSCleanerParser.reads_ahead``, finds wherever pass one would look, and
-for the files the preppers read, which they would otherwise take from the
-compressed tarball one seek at a time.
+prepares its maps: the files the preppers read, which they would otherwise
+take from the compressed tarball one seek at a time, the paths of its
+members, and the directory they are in. Each node's tarball is read once,
+start to end, without a look at what the other files hold: the nodes are
+scanned once the maps are prepared, see ``sos.cleaner.engine.collect``.
 """
 
-import logging
+import io
 import os
-import shutil
+import re
 import tarfile
 
 from pathlib import PurePosixPath
 
-from sos.cleaner.archives import text_encoding
+from sos.cleaner.archives import top_directory
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
-from sos.cleaner.engine.scan import (CERTIFICATE, CLEANED, REMOVE, SKIP,
-                                     SYMLINK, UNPARSED, skipped_by_all)
+from sos.cleaner.archives.members import member_parts
 from sos.cleaner.engine.workers import Step
-from sos.utilities import CERTIFICATE_SUFFIXES
 
-# a file read ahead is kept in memory up to this size, in case a link the
+# a file read is kept in memory up to this size, in case a link the
 # preppers read points to it, as /etc/resolv.conf does, and a tarball may
 # hold the target first; and up to this much in all
 LINKED_SIZE = 16 * 1024
 LINKED_TOTAL = 32 * 1024 * 1024
-# a file larger than this is classified before it is read, rather than
-# only once it is found to hold a match
-READ_FIRST_SIZE = 1024 * 1024
+# how many links in a row the read ahead follows to a file
+MAX_HOPS = 40
+# the audit logs prepping reads, see Prepping._load_audit_logs()
+AUDIT_LOG = re.compile(r'var/log/audit/audit\.log(\.[0-9]+)?')
 
 
 class Harvest():
     """What reading one node gave.
 
     ``prep_files`` holds the content of the files the preppers read, by
-    path relative to the node's root, and ``members`` the paths of all its
-    files and links. ``names`` and ``in_names`` hold, by map key, what the
-    pattern of each parser that reads ahead matched, as written, in the
-    content and in the names of the files that pass one would scan, each
-    with the path of the file it was first seen in. ``kinds`` holds, by
-    map key, the kind of a match that is not a plain one.
+    path relative to the node's root, ``members`` the paths of all its
+    files and links, ``top`` the directory every member is in, as its
+    extraction takes it, see ``top_directory()``, and ``size`` the bytes
+    of its files.
     """
 
     def __init__(self, source=''):
         self.source = source
         self.prep_files = {}
         self.members = []
-        self.names = {}
-        self.in_names = {}
-        self.kinds = {}
-
-    def found(self, key, where, matches, rel_name):
-        """Note ``matches`` of map ``key``, ``(match, kind)`` pairs, as
-        first seen in ``rel_name``, unless seen before. ``where`` is
-        'names' or 'in_names'.
-        """
-        seen = getattr(self, where).setdefault(key, {})
-        for match, kind in matches:
-            seen.setdefault(match, rel_name)
-            if kind is not None:
-                self.kinds.setdefault(key, {})[match] = kind
-
-    def found_in_name(self, matches, rel_name):
-        """Note ``matches``, ``{map key: matches}`` in a file's or a
-        directory's name, as first seen in ``rel_name``."""
-        for key, found in matches.items():
-            self.found(key, 'in_names', found, rel_name)
+        self.top = None
+        self.size = 0
 
 
 class PrepPaths():
@@ -94,6 +70,9 @@ class PrepPaths():
     def __init__(self):
         self.paths = set()
         self.patterns = set()
+        # the preppers that take items from the audit logs: what one takes
+        # from a record depends on the record alone
+        self.audit = []
 
     def get_file_content(self, fname):
         self.paths.add(fname)
@@ -115,231 +94,145 @@ class PrepPaths():
                    for pattern in self.patterns)
 
 
-def _in_name(readers, name):
-    """What the pattern of each of ``readers`` matches in ``name``."""
-    return {p.map_file_key: p.matches_as_written(name) for p in readers}
-
-
-def harvest_file(archive, readers, filename, harvest):
-    """Add to ``harvest`` what the pattern of each of ``readers``, parsers
-    that read ahead, matches in the name and the content of ``filename``, a
-    file of ``archive`` on disk, where pass one would scan them: the file is
-    classified as pass one classifies it. Nothing is asked of the maps.
-    Most files hold no match at all, and the look at its content that
-    classifying takes is spent only on one that does, unless the file is
-    large or may be a certificate.
-
-    :returns:   Whether pass one would scan the file's name
-    :rtype:     ``bool``
+def _member_path(name):
+    """The path a tarball member ``name`` is extracted to, below the
+    directory it is extracted into, see ``member_parts()``, or None for
+    one that would leave it.
     """
-    rel_name = os.path.relpath(filename, start=archive.extracted_path)
-    if archive.should_skip_file(rel_name):
-        return False
-    name = os.path.basename(filename)
-    action = None
-    if name.endswith(CERTIFICATE_SUFFIXES) or \
-            os.path.getsize(filename) > READ_FIRST_SIZE:
-        action = archive.classify_file(filename)
-        if action.action in (SKIP, REMOVE, UNPARSED, SYMLINK):
-            return False
-        if action.action == CERTIFICATE:
-            name = f"{name}.text"
-    in_name = _in_name(readers, name)
-    scanning = [p for p in readers if action is None or _scans(p, action)]
-    if not scanning:
-        harvest.found_in_name(in_name, rel_name)
-        return True
-    if action is not None and action.action == CERTIFICATE:
-        found = _matches_in(
-            scanning, archive.certificate_text(filename).splitlines())
-    else:
-        with open(filename, 'r', encoding=text_encoding(filename),
-                  errors='replace') as content:
-            found = _matches_in(scanning, content)
-    if action is None:
-        if not any(in_name.values()) and not any(found.values()):
-            # whatever pass one makes of it, it gives the parsers nothing
-            return True
-        action = archive.classify_file(filename)
-        if action.action in (SKIP, REMOVE, UNPARSED, SYMLINK):
-            return False
-    harvest.found_in_name(in_name, rel_name)
-    for parser in scanning:
-        if _scans(parser, action):
-            harvest.found(parser.map_file_key, 'names',
-                          found[parser.map_file_key], rel_name)
-    return True
-
-
-def _matches_in(readers, lines):
-    """What the pattern of each of ``readers`` matches in ``lines``, each
-    match once, by map key"""
-    found = {p.map_file_key: set() for p in readers}
-    for line in lines:
-        if line.strip():
-            for parser in readers:
-                found[parser.map_file_key].update(
-                    parser.matches_as_written(line))
-    return found
-
-
-def _scans(parser, action):
-    """Whether pass one scans the content of a file ``action`` is for with
-    ``parser``"""
-    return action.action in CLEANED and parser.map_file_key in action.parsers
-
-
-def _member_rel_name(name):
-    """The path of a tarball member below the tarball's top directory, or
-    None for the top directory itself and for any path that would leave
-    the directory it is written to.
-    """
-    _, _, rel_name = name.partition('/')
-    path = PurePosixPath(rel_name)
-    if not rel_name or path.is_absolute() or '..' in path.parts:
+    parts = member_parts(name)
+    if not parts or '..' in parts:
         return None
-    return str(path)
+    return '/'.join(parts)
 
 
-def harvest_node(archive, parsers, wanted, scratch):
+def audit_records(preppers, content):
+    """Of ``content``, an audit log, the records from which one of
+    ``preppers`` takes an item, or that it fails on: the others give the
+    maps nothing, see ``Prepping.audit_content()``. A log that holds no
+    such record is not taken for one that is empty, which ends the logs
+    prepping reads.
+    """
+    if not content:
+        return content
+    kept = []
+    for line in content.split('\n'):
+        try:
+            if any(prepper.get_audit_items(line) for prepper in preppers):
+                kept.append(line)
+        except Exception:
+            kept.append(line)
+    return '\n'.join(kept) + '\n'
+
+
+def harvest_node(archive, wanted):
     """Read the tarball of ``archive``, a node not yet extracted, once from
-    start to end. Each file is written to ``scratch`` under its path, to
-    be classified and read as pass one would, and removed again, so that
-    no more than one file is on disk at a time. Run in a child process of
-    its own: ``archive`` is the child's copy.
-
-    :param parsers:     The cleaner's parsers
-    :type parsers:      ``list``
+    start to end, for the files the preppers read. Run in a child process
+    of its own.
 
     :param wanted:      The files the preppers read
     :type wanted:       ``PrepPaths``
 
-    :param scratch:     A directory of its own, removed when done
-    :type scratch:      ``str``
-
     :rtype:     ``Harvest``
     """
     harvest = Harvest(archive.archive_name)
-    # pass one logs what it makes of each file, once is enough
-    logging.getLogger('sos').setLevel(logging.INFO)
-    readers = [parser for parser in parsers if parser.reads_ahead]
-    archive.set_parsers(parsers)
-    archive.extracted_path = scratch
+    names = []
+    # every table is by the member's whole path, top directory and all,
+    # until the stream gives the top directory
+    members = []
     # links, by path, to their targets: a link the preppers read gets its
-    # target's content, and a hard link is renamed as its target is
+    # target's content
     links = {}
-    named = set()
     also = set()
-    # every directory, named in a member's path or a member of its own
-    dirs = set()
+    # the size of each file, by path
+    regular = {}
+    prep_files = {}
     # small files, by path, as a link may point to one read before it
     linked = {}
     kept_size = 0
-    try:
-        with tarfile.open(archive.archive_path, 'r|*') as tar:
-            for member in tar:
-                rel_name = _member_rel_name(member.name)
-                if rel_name is None:
-                    continue
-                _note_dirs(rel_name, member.isdir(), dirs)
-                if member.issym() or member.islnk():
-                    harvest.members.append(rel_name)
-                    target = _link_target(member)
-                    links[rel_name] = (target, member.islnk())
-                    if target and wanted.wanted(rel_name):
-                        also.add(target)
-                    if member.issym() and readers:
-                        _harvest_symlink(parsers, readers, member, rel_name,
-                                         harvest)
-                    continue
-                if not member.isfile():
-                    continue
-                harvest.members.append(rel_name)
-                path = os.path.join(scratch, rel_name)
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                with tar.extractfile(member) as source, \
-                        open(path, 'wb') as dest:
-                    shutil.copyfileobj(source, dest)
-                try:
-                    _harvest_member(archive, readers, path, rel_name,
-                                    wanted.wanted(rel_name) or
-                                    rel_name in also, harvest, named)
-                    if member.size <= LINKED_SIZE and \
-                            kept_size < LINKED_TOTAL and \
-                            rel_name not in harvest.prep_files:
-                        with open(path, 'r', encoding='utf-8',
-                                  errors='replace') as content:
-                            linked[rel_name] = content.read()
-                        kept_size += member.size
-                finally:
-                    os.remove(path)
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
-    linked.update(harvest.prep_files)
-    if readers:
-        # the names pass one scans besides the files': the archive's own
-        # and every directory's
-        harvest.found_in_name(_in_name(readers, archive.archive_name), '')
-        for rel_name in sorted(dirs):
-            harvest.found_in_name(
-                _in_name(readers, os.path.basename(rel_name)), rel_name)
-    for rel_name, (target, hard) in links.items():
-        if target in linked and wanted.wanted(rel_name):
-            harvest.prep_files[rel_name] = linked[target]
-        if hard and readers and target in named:
-            harvest.found_in_name(
-                _in_name(readers, os.path.basename(rel_name)), rel_name)
+    with tarfile.open(archive.archive_path, 'r|*') as tar:
+        for member in tar:
+            names.append(member.name)
+            path = _member_path(member.name)
+            if path is None or '/' not in path:
+                continue
+            rel_name = path.split('/', 1)[1]
+            if member.issym() or member.islnk():
+                members.append(path)
+                target = _link_target(member)
+                links[path] = target
+                if target and wanted.wanted(rel_name):
+                    also.add(target)
+                continue
+            if not member.isfile():
+                continue
+            members.append(path)
+            regular[path] = member.size
+            audit = wanted.audit and AUDIT_LOG.fullmatch(rel_name)
+            kept = audit or wanted.wanted(rel_name) or path in also
+            small = member.size <= LINKED_SIZE and kept_size < LINKED_TOTAL
+            if not kept and not small:
+                continue
+            try:
+                with tar.extractfile(member) as source:
+                    data = source.read()
+                # as a file of an extraction is read, newlines and all: a
+                # streamed member cannot be wrapped itself
+                content = io.TextIOWrapper(io.BytesIO(data), encoding='utf-8',
+                                           errors='replace').read()
+            except Exception as err:
+                if system_failure(err):
+                    raise CleanerFatalError(
+                        f"'{rel_name}' could not be read: {err!r}") from err
+                archive.log_info(f"could not read '{rel_name}' ahead: {err}")
+                continue
+            if audit:
+                prep_files[path] = audit_records(wanted.audit, content)
+            elif kept:
+                prep_files[path] = content
+            elif small:
+                linked[path] = content
+                kept_size += member.size
+    harvest.top = top_directory(
+        names, archive.archive_name.split('.tar')[0])
+    # what the extraction leaves out, the preppers do not read either
+    prefix = f"{harvest.top}/"
+    cut = len(prefix)
+    harvest.members = [path[cut:] for path in members
+                       if path.startswith(prefix)]
+    harvest.size = sum(size for path, size in regular.items()
+                       if path.startswith(prefix))
+    harvest.prep_files = {path[cut:]: content
+                          for path, content in prep_files.items()
+                          if path.startswith(prefix)}
+    linked.update(prep_files)
+    for path, target in links.items():
+        if not path.startswith(prefix) or not wanted.wanted(path[cut:]):
+            continue
+        hops = 0
+        while target in links and hops < MAX_HOPS:
+            target = links[target]
+            hops += 1
+        inside = target is not None and target.startswith(prefix)
+        if inside and target in linked:
+            harvest.prep_files[path[cut:]] = linked[target]
+        elif not inside or target not in regular:
+            # it leads to no file of the archive, as one outside it does:
+            # an extraction gives nothing for it either
+            harvest.prep_files[path[cut:]] = ''
     return harvest
 
 
-def _note_dirs(rel_name, is_dir, dirs):
-    """Add to ``dirs`` the directories ``rel_name`` is in, and itself if
-    ``is_dir``: a tarball need not hold a member for each directory."""
-    path = rel_name if is_dir else os.path.dirname(rel_name)
-    while path and path not in dirs:
-        dirs.add(path)
-        path = os.path.dirname(path)
-
-
-def _harvest_symlink(parsers, readers, member, rel_name, harvest):
-    """Harvest the path of the symlink ``member`` and its target for
-    ``readers``, as pass one scans both, unless every parser skips it.
-    """
-    if skipped_by_all(parsers, rel_name):
-        return
-    for name in (rel_name, member.linkname):
-        harvest.found_in_name(_in_name(readers, name), rel_name)
-
-
 def _link_target(member):
-    """The path below the top directory that a link member points to"""
+    """The path, top directory and all, that a link member points to, or
+    None for a symlink extraction leaves out: an absolute one, or one out
+    of the directory the tarball is extracted into"""
     if member.islnk():
-        return _member_rel_name(member.linkname)
+        return _member_path(member.linkname)
+    if os.path.isabs(member.linkname):
+        return None
     target = os.path.normpath(os.path.join(os.path.dirname(member.name),
                                            member.linkname))
-    return _member_rel_name(target)
-
-
-def _harvest_member(archive, readers, path, rel_name, kept, harvest,
-                    named):
-    """Keep the content of the file at ``path`` if ``kept``, and harvest
-    it for ``readers``. A file that cannot be read is one pass one would
-    remove, unless the system is failing.
-    """
-    try:
-        if kept:
-            with open(path, 'r', encoding='utf-8',
-                      errors='replace') as content:
-                harvest.prep_files[rel_name] = content.read()
-        if readers and harvest_file(archive, readers, path, harvest):
-            named.add(rel_name)
-    except CleanerFatalError:
-        raise
-    except Exception as err:
-        if system_failure(err):
-            raise CleanerFatalError(
-                f"'{rel_name}' could not be read: {err!r}") from err
-        archive.log_info(f"could not read '{rel_name}' ahead: {err}")
+    return _member_path(target)
 
 
 class NodeHarvest():
@@ -349,8 +242,8 @@ class NodeHarvest():
     tarball as before, and if it cannot be cleaned either, it is left out
     then.
 
-    :param cleaner:     The cleaner whose nodes they are
-    :type cleaner:      ``SoSCleaner``
+    :param context:     What the run works with
+    :type context:      ``RunContext``
 
     :param archives:    The nodes, in name order
     :type archives:     ``list``
@@ -359,14 +252,14 @@ class NodeHarvest():
     :type wanted:       ``PrepPaths``
     """
 
-    def __init__(self, cleaner, archives, wanted):
-        self.cleaner = cleaner
-        self.jobs = max(cleaner.opts.jobs, 1)
+    def __init__(self, context, archives, wanted):
+        self.context = context
+        self.jobs = context.options.jobs
         self.waiting = [(index, archive) for index, archive
                         in enumerate(archives)
                         if not archive.is_extracted and archive.is_tarfile]
         self.wanted = wanted
-        self.children = cleaner.children
+        self.children = context.children
         self.running = {}
         self.found = {}
 
@@ -388,19 +281,17 @@ class NodeHarvest():
                 else:
                     self._take(heard[0][1], heard[1])
         except BaseException:
-            self.cleaner.stop_workers()
+            self.children.stop()
             raise
         return self.found
 
     def _start(self):
         while self.waiting and len(self.running) < self.jobs:
             index, archive = self.waiting.pop(0)
-            scratch = os.path.join(self.cleaner.tmpdir, f"read-ahead-{index}")
             try:
-                step = self.children.step(
-                    harvest_node,
-                    (archive, self.cleaner.parsers, self.wanted, scratch),
-                    ('read-ahead', index))
+                step = self.children.step(harvest_node,
+                                          (archive, self.wanted),
+                                          ('read-ahead', index))
             except OSError as err:
                 raise CleanerFatalError(
                     f"could not start a process to read "
@@ -410,7 +301,7 @@ class NodeHarvest():
     def _take(self, index, sent):
         outcome, value = sent
         if outcome == Step.SAID:
-            self.cleaner.soslog.log(*value)
+            self.context.soslog.log(*value)
             return
         step, archive = self.running.pop(index)
         step.process.join()
@@ -434,7 +325,7 @@ class NodeHarvest():
                                       f"{step.process.exitcode}")
 
     def _failed(self, archive, why):
-        self.cleaner.log_info(f"{archive.archive_name} could not be read "
+        self.context.log_info(f"{archive.archive_name} could not be read "
                               f"ahead, and is prepped from its tarball: "
                               f"{why}")
 

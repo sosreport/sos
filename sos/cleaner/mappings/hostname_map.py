@@ -631,11 +631,6 @@ class SoSHostnameMap(SoSMap):
         word, item = self._split_name_prefix(item)
         return prefix + word + self.get(item) + suffix
 
-    def late_items(self, items):
-        """Short names: one is replaced only where the map knows it, and
-        an earlier report's pass two did not."""
-        return [item for item in items if '.' not in item]
-
     def candidate_in_name(self, item):
         """``candidate()`` for a match in a file or directory name."""
         _, item, _ = self._strip_edges(item)

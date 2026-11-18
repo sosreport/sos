@@ -8,7 +8,6 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
-import codecs
 import contextlib
 import glob
 import gzip
@@ -17,7 +16,6 @@ import json
 import logging
 import lzma
 import os
-import shlex
 import shutil
 import stat
 import tarfile
@@ -26,17 +24,11 @@ import re
 import zlib
 
 from pathlib import PurePosixPath
-from sos.cleaner.engine.audit import (hex_fields, is_audit_log,
-                                      rewrite_hex_fields)
-from sos.cleaner.mappings import LineTokens
-from sos.cleaner.engine.scan import (CERTIFICATE, CLEANED, FAILED, KEEP,
-                                     PACKED, REMOVE, SCAN, SKIP, SYMLINK,
-                                     UNPARSED, FileAction)
+from sos.cleaner.engine import FileEngine, is_binary
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
 from sos.cleaner.archives.members import MemberLedger, member_parts
 from sos.cleaner.engine.workers import Children
-from sos.utilities import (file_is_binary, sos_get_command_output,
-                           file_is_certificate, BlockXZFile)
+from sos.utilities import BlockXZFile
 from sos import __version__
 
 # maximum length, in bytes, of a single path component
@@ -45,35 +37,6 @@ NAME_MAX = 255
 NAME_EXT_MAX = 16
 # where an sos report or collect archive has its manifest
 MANIFEST = 'sos_reports/manifest.json'
-
-# the byte order marks of the encodings a file to clean may be in besides
-# UTF-8, longest first: a UTF-32 mark starts with the UTF-16 one
-_BOMS = (
-    (codecs.BOM_UTF32_LE, 'utf-32-le'), (codecs.BOM_UTF32_BE, 'utf-32-be'),
-    (codecs.BOM_UTF16_LE, 'utf-16-le'), (codecs.BOM_UTF16_BE, 'utf-16-be'),
-)
-
-
-def text_encoding(filename):
-    """The encoding ``filename`` is read and cleaned in: UTF-16 or UTF-32
-    in the byte order its byte order mark gives, as some Windows tools and
-    exporters write text, or else UTF-8. The mark is read and written back
-    as the first character of the first line.
-    """
-    with open(filename, 'rb') as razor:
-        start = razor.read(4)
-    for mark, encoding in _BOMS:
-        if start.startswith(mark):
-            return encoding
-    return 'utf-8'
-
-
-def is_binary(filename):
-    """``file_is_binary()``, but text with a byte order mark is text, with
-    or without the magic module, which tells it from binary data only when
-    it is present.
-    """
-    return file_is_binary(filename) and text_encoding(filename) == 'utf-8'
 
 
 def _path_is_within(directory, target):
@@ -138,7 +101,7 @@ def _warn_skip_member(member, reason):
         "[cleaner] skipping tar member %r: %s", member.name, reason)
 
 
-def _make_safer_extract_filter(dest_path):
+def _make_safer_extract_filter(dest_path, warn=True):
     """Build a per-archive extraction filter (closure).
 
     PEP-706 ``data_filter`` is the primary check.  It rejects special files
@@ -148,6 +111,9 @@ def _make_safer_extract_filter(dest_path):
     the whole extraction.  ``fully_trusted`` is not used: a member-name-only
     ``abspath``/``commonprefix`` guard does not stop a symlink-to-absolute-
     path followed by a regular file of the same relative name.
+
+    A member skipped is warned of unless ``warn`` is false, as for a
+    stream whose extraction will warn of it.
     """
     abs_dest = os.path.abspath(dest_path)
     data_filter = _sound_data_filter()
@@ -175,7 +141,8 @@ def _make_safer_extract_filter(dest_path):
                 if (member.isdev() or member.isfifo()) \
                         and _member_path_ok(abs_dest, member):
                     return member
-                _warn_skip_member(member, err)
+                if warn:
+                    _warn_skip_member(member, err)
                 return None
 
         # no extraction filters in this Python: the checks below stand in
@@ -184,11 +151,13 @@ def _make_safer_extract_filter(dest_path):
             # as the data filter does
             member.name = member.name.lstrip('/' + os.sep)
         if not _member_path_ok(abs_dest, member):
-            _warn_skip_member(member, "path outside destination")
+            if warn:
+                _warn_skip_member(member, "path outside destination")
             return None
         member_path = os.path.abspath(os.path.join(abs_dest, member.name))
         if _under_a_link(member_path):
-            _warn_skip_member(member, "path leads through a link")
+            if warn:
+                _warn_skip_member(member, "path leads through a link")
             return None
         if member.issym() or member.islnk():
             links.add(member_path)
@@ -207,15 +176,15 @@ def _make_safer_extract_filter(dest_path):
 # python older than 3.8 will hit a pickling error when we go to spawn a new
 # process for extraction if this method is a part of the SoSObfuscationArchive
 # class. So, the simplest solution is to remove it from the class.
-def _top_directory(members, fallback):
-    """The one directory every member of a tarball is in, which is not
-    always the name of the tarball: sos clean names the tarball of an
-    archive it cleaned for that directory with '-obfuscated' added, as
-    'sosreport-gibson-obfuscated.tar.xz' holds 'sosreport-gibson/', and a
-    tarball may have been renamed since. ``fallback`` if there is none.
+def top_directory(names, fallback):
+    """The one directory every member of a tarball, by its ``names``, is
+    in, which is not always the name of the tarball: sos clean names the
+    tarball of an archive it cleaned for that directory with '-obfuscated'
+    added, as 'sosreport-gibson-obfuscated.tar.xz' holds
+    'sosreport-gibson/', and a tarball may have been renamed since.
+    ``fallback`` if there is none.
     """
-    tops = {parts[0] for parts in
-            (member_parts(member.name) for member in members) if parts}
+    tops = {parts[0] for parts in map(member_parts, names) if parts}
     if len(tops) == 1:
         top = tops.pop()
         if top != '..':
@@ -242,6 +211,61 @@ def _packed_members_ok(members, top):
             raise ValueError(f"'{member.name}' links outside '{top}'")
         if member.issym() or member.islnk():
             links.add(member.name.rstrip('/'))
+
+
+def unpack_dir(path, root, rel_dir):
+    """Unpack the tarball at ``path``, into which sos report packed the
+    directory ``rel_dir`` of an archive, as that directory of the archive
+    whose root is ``root``, safely. A part unpacked is removed again if
+    the rest fails.
+
+    :returns:   What its members came with
+    :rtype:     ``MemberLedger``
+
+    :raises ValueError: if the directory is in the archive already, or a
+                        member would be unpacked outside it
+    """
+    top = os.path.basename(rel_dir)
+    parent = os.path.dirname(rel_dir)
+    target = os.path.join(root, rel_dir)
+    if os.path.lexists(target):
+        raise ValueError(f"'{rel_dir}' is in the archive already")
+    not_root = os.getuid() != 0
+    filt = _make_safer_extract_filter(root)
+    with tarfile.open(path) as tar:
+        members = tar.getmembers()
+        _packed_members_ok(members, top)
+        # before the filter, which may change a member in place
+        ledger = MemberLedger.from_tar(members, top)
+        kept = []
+        for member in members:
+            # unpacked from the archive's root, so that a link in it is
+            # checked against the archive and not just this directory
+            if parent:
+                member.name = f"{parent}/{member.name}"
+                if member.islnk():
+                    member.linkname = f"{parent}/{member.linkname}"
+            member = filt(member, root)
+            if member is None:
+                continue
+            if not_root and member.isdev():
+                _warn_skip_member(member, "device node requires root")
+                continue
+            if not_root and member.mode is not None:
+                # given back once the archive is written, as the
+                # archive's own are
+                if member.isdir():
+                    member.mode |= stat.S_IRWXU
+                elif member.isfile():
+                    member.mode |= stat.S_IRUSR | stat.S_IWUSR
+            kept.append(member)
+        tar.extraction_filter = filt
+        try:
+            tar.extractall(root, members=kept)
+        except BaseException:
+            shutil.rmtree(target, ignore_errors=True)
+            raise
+    return ledger
 
 
 def extract_archive(archive_path, tmpdir):
@@ -275,8 +299,8 @@ def _extract_into(archive, path):
     # this attribute is ignored; members must still be pre-filtered.
     archive.extraction_filter = filt
 
-    top = _top_directory(archive.getmembers(),
-                         archive.name.split('/')[-1].split('.tar')[0])
+    top = top_directory((member.name for member in archive.getmembers()),
+                        archive.name.split('/')[-1].split('.tar')[0])
     # before the filter, which may change a member in place
     ledger = MemberLedger.from_tar(archive.getmembers(), top)
     not_root = os.getuid() != 0
@@ -313,30 +337,65 @@ def _extract_into(archive, path):
     return os.path.join(path, top), ledger
 
 
-def _damage(archive):
+def _damage(archive, block=None):
     """Why the tarball ``archive``, its members read, is damaged, or None.
     tarfile takes a header it cannot read, other than the first, for the
     end of the archive and says nothing, so what follows where it stopped
     must be the end-of-archive marker, and nothing but zeros after that.
     Read after the members, it only goes on through the stream.
+
+    :param block:   What tarfile read where it stopped, for a tarball it
+                    reads as a stream, which cannot go back to it
+    :type block:    ``bytes``
     """
     stream = archive.fileobj
     try:
-        stream.seek(archive.offset)
-        block = stream.read(tarfile.BLOCKSIZE)
+        if block is None:
+            stream.seek(archive.offset)
+            block = stream.read(tarfile.BLOCKSIZE)
         if len(block) < tarfile.BLOCKSIZE:
             return "it is cut short"
         if block.count(0) != tarfile.BLOCKSIZE:
             return f"a header at byte {archive.offset} cannot be read"
         while True:
-            jam = stream.read(1 << 20)
+            # a block at a time, as a tarball is whole blocks: from Python
+            # 3.15 a read of a stream that its compression ends in raises,
+            # and what it read is lost
+            try:
+                jam = stream.read(tarfile.BLOCKSIZE)
+            except EOFError:
+                if not getattr(getattr(stream, 'cmp', None), 'eof', False):
+                    raise
+                jam = b''
             if not jam:
-                return None
+                return _stream_end(stream, archive.offset)
             if jam.count(0) != len(jam):
                 return f"it holds data past its end at byte {archive.offset}"
     except (EOFError, gzip.BadGzipFile, lzma.LZMAError, zlib.error,
             tarfile.ReadError) as err:
         return f"it is cut short ({err})"
+
+
+def _stream_end(stream, offset):
+    """Why the compression of ``stream``, a tarball tarfile reads as a
+    stream, all of which is read, did not end where the tarball does, or
+    None. tarfile reads no further than the first compressed stream.
+
+    :param offset:  Where tarfile stopped, for the message
+    :type offset:   ``int``
+    """
+    cmp = getattr(stream, 'cmp', None)
+    if cmp is None:
+        # not compressed, or not read as a stream, which raises where it
+        # is cut short
+        return None
+    if not cmp.eof:
+        return "it is cut short"
+    # a gzip stream ends with 8 bytes that tarfile does not read
+    trailer = 8 if stream.comptype == 'gz' else 0
+    if len(cmp.unused_data + stream.fileobj.read(trailer + 1)) > trailer:
+        return f"it holds data past its end at byte {offset}"
+    return None
 
 
 class SoSObfuscationArchive():
@@ -367,9 +426,6 @@ class SoSObfuscationArchive():
         # tarballs inside this archive that were cleaned on their own, by
         # name relative to its root: left exactly as they are
         self.cleaned_archives = set()
-        # files that could not be obfuscated and were removed, by name
-        # relative to the archive's root
-        self.failed_files = []
         self.packed_dirs = []
         # the directories of packed_dirs unpack_dirs() unpacked, by the
         # path they had before cleaning
@@ -380,13 +436,9 @@ class SoSObfuscationArchive():
         self.unlisted = set()
         self._load_self()
         self.archive_root = ''
-        self.keep_binary_files = keep_binary_files
-        self.treat_certificates = treat_certificates
-        self.parsers = ()
+        # both passes over its files, see sos.cleaner.engine
+        self.engine = FileEngine(self, keep_binary_files, treat_certificates)
         self._name_max = None
-        # pass one's classification of each file, by relative path, which
-        # the second pass acts on instead of classifying again
-        self.file_actions = None
         # a dry run: a directory target is not changed in any way
         self.read_only = False
         # what the members came with, see set_extracted(), and the renames
@@ -395,23 +447,18 @@ class SoSObfuscationArchive():
         self.renames = []
         # what the cleaner read of a packed node ahead of prepping it, see
         # sos.cleaner.engine.harvest: the files the preppers read, by path, and
-        # the paths of every file and link it has
+        # the paths of every file and link it has, until the maps are
+        # prepared; and the directory its members are in, and the bytes
+        # of its files
         self.prep_files = None
         self.members_read = None
+        self.top_read = None
+        self.size_read = None
         # see cleaned_before
         self._cleaned_before = None
         self.log_info(
             f"Loaded {self.archive_path} as type {self.description}"
         )
-
-    def obfuscate_string(self, string_data):
-        """The obfuscated form of a file's name or a symlink's target. A
-        parser's error is raised, as the name would be kept as written:
-        ``obfuscate_arc_file()`` then removes the file.
-        """
-        for parser in self.parsers:
-            string_data = parser.parse_string_for_keys(string_data)
-        return string_data
 
     @property
     def name_max(self):
@@ -481,45 +528,6 @@ class SoSObfuscationArchive():
             for part in path.split('/')
         )
 
-    # TODO: merge content to obfuscate_arc_file as that is the only place we
-    # call obfuscate_filename ?
-    def obfuscate_filename(self, short_name, filename, was=None):
-        """Give the file at ``short_name``, relative to the archive's
-        root, its obfuscated name. ``was`` is the name of the member it
-        was made from, where that is another: a certificate's for its text.
-        """
-        _ob_short_name = self.fit_name_max(
-            self.obfuscate_string(short_name.split('/')[-1])
-        )
-        _ob_filename = short_name.replace(short_name.split('/')[-1],
-                                          _ob_short_name)
-        parent, name = os.path.split(short_name)
-        if was is not None:
-            self.note_rename(parent, name, os.path.basename(was))
-
-        if _ob_filename != short_name:
-            arc_path = filename.split(short_name)[0]
-            _ob_path = os.path.join(arc_path, _ob_filename)
-            # ensure that any plugin subdirs that contain obfuscated strings
-            # get created with obfuscated counterparts
-            if not os.path.islink(filename):
-                os.rename(filename, _ob_path)
-            else:
-                # generate the obfuscated name of the link target
-                _target = os.readlink(filename)
-                _target_ob = self.fit_path_name_max(
-                    self.obfuscate_string(_target), _target
-                )
-                # remove the unobfuscated original symlink first, in case the
-                # symlink name hasn't changed but the target has
-                os.remove(filename)
-                # create the newly obfuscated symlink, pointing to the
-                # obfuscated target name, which may not exist just yet, but
-                # when the actual file is obfuscated, will be created
-                os.symlink(_target_ob, _ob_path)
-            self.note_rename(parent, os.path.basename(_ob_filename),
-                             os.path.basename(was or short_name))
-
     def note_rename(self, parent, new_name, old_name, current=False):
         """Note that ``old_name`` in the directory ``parent``, relative to
         the archive's root, is now ``new_name``, for the ledger to trace
@@ -534,338 +542,6 @@ class SoSObfuscationArchive():
         if self.ledger is not None:
             self.ledger.note_rename(parent, new_name, old_name,
                                     current=current)
-
-    def set_parsers(self, parsers):
-        self.parsers = parsers  # TODO: include this in __init__?
-
-    def _cleaning_parsers(self, action, lookups=False):
-        """The parsers that clean a file ``classify_file()`` gave
-        ``action``, in their order: pass one scans the file with exactly
-        those that pass two cleans it with. With ``lookups``, pass two's
-        parsers: those and the ones that only look up known items in it.
-        """
-        keys = action.parsers + action.lookups if lookups else action.parsers
-        return [_p for _p in self.parsers if _p.map_file_key in keys]
-
-    def obfuscate_line(self, line, parsers=None):
-        """Run a line through each of the obfuscation parsers, keeping a
-        cumulative total of substitutions done on that particular line.
-
-        Positional arguments:
-
-            :param line str:        The raw line as read from the file being
-                                    processed
-            :param parsers:         A list of parser objects to obfuscate
-                                    with. If None, use all.
-
-        Returns the fully obfuscated line and the number of substitutions made
-        """
-        # don't iterate over blank lines, but still write them to the tempfile
-        # to maintain the same structure when we write a scrubbed file back
-        count = 0
-        if not line.strip():
-            return line, count
-        if parsers is None:
-            parsers = self.parsers
-        tokens = LineTokens(line)
-        for parser in parsers:
-            # a parser that fails leaves the line with what it would have
-            # replaced: the caller must not keep the file
-            line, _count = parser.parse_line(line, tokens)
-            count += _count
-        return line, count
-
-    # Trees of kernel and firmware state. A file there that cannot be
-    # obfuscated, such as an ACPI table, is the kernel's own data and is
-    # kept as it is rather than removed, with or without
-    # --keep-binary-files
-    kernel_state_dirs = ('sys/firmware/', 'sys/fs/', 'sys/kernel/debug/',
-                         'sys/module/')
-
-    def classify_file(self, filename):
-        """Decide how ``filename`` is handled, without changing anything:
-        left alone, removed, kept as it is, or cleaned, and by which parsers.
-
-        :param filename:    Path of the file in the extracted archive
-        :type filename:     ``str``
-
-        :returns:   The action and, for a file to clean, the keys of the
-                    parsers whose skip patterns do not exclude it
-        :rtype:     ``FileAction``
-        """
-        rel_name = os.path.relpath(filename, start=self.extracted_path)
-        if self.should_skip_file(rel_name):
-            return FileAction(SKIP, ())
-        if self.is_packed_dir_tarball(rel_name):
-            return FileAction(PACKED, ())
-        in_kernel_state = rel_name.startswith(self.kernel_state_dirs)
-        if in_kernel_state and self.should_remove_file(rel_name):
-            return FileAction(KEEP, ())
-        # one under them that gets here was found not removable just above
-        if not self.keep_binary_files and not in_kernel_state and \
-                self.should_remove_file(rel_name):
-            return FileAction(REMOVE, ())
-        if self.keep_binary_files and (is_binary(filename) or
-                                       self.should_remove_file(rel_name)):
-            return FileAction(KEEP, ())
-        if os.path.islink(filename):
-            # the link's target is cleaned as a file of its own
-            return FileAction(SYMLINK, ())
-        action = SCAN
-        is_certificate = file_is_certificate(filename)
-        if is_certificate:
-            if is_certificate == "certificatekey" or \
-                    self.treat_certificates == "remove":
-                return FileAction(REMOVE, ())
-            if self.treat_certificates == "keep":
-                return FileAction(KEEP, ())
-            if is_certificate == "certificaterequest":
-                # it names its subject as a certificate does, and
-                # certificate_to_text() cannot read one
-                return FileAction(REMOVE, ())
-            if self.treat_certificates == "obfuscate":
-                # cleaned under the name of its text form
-                action = CERTIFICATE
-                rel_name = f"{rel_name}.text"
-        # a file the user named is left alone by every parser; one a
-        # parser skips by its own list gets the items its map already holds
-        # replaced, as a package list does the address of a repository
-        parsers = []
-        lookups = []
-        for _p in self.parsers:
-            if any(_skip.match(rel_name) for _skip in _p.user_skip_patterns):
-                continue
-            if any(_skip.match(rel_name) for _skip in _p.skip_patterns):
-                lookups.append(_p.map_file_key)
-            else:
-                parsers.append(_p.map_file_key)
-        if not parsers and not lookups:
-            return FileAction(UNPARSED, ())
-        return FileAction(action, tuple(parsers), tuple(lookups))
-
-    def set_miss_context(self, rel_name):
-        """Name the path being cleaned, for the misses a frozen map
-        records.
-        """
-        for parser in self.parsers:
-            parser.mapping.miss_context = rel_name
-
-    def obfuscate_arc_file(self, filename):
-        """Pass two over one file: clean its content and its name as its
-        classification says. A file this fails for is removed, since it
-        cannot be shipped as it was, and noted in ``failed_files``.
-
-        :param filename:    Path of the file in the extracted archive
-        :type filename:     ``str``
-
-        :raises CleanerFatalError: if the file can be neither cleaned nor
-                                   removed
-        """
-        self.log_debug(f"    pid={os.getpid()}: obfuscating {filename}")
-        rel_name = os.path.relpath(filename, start=self.extracted_path)
-        try:
-            self.set_miss_context(rel_name)
-            action = (self.file_actions or {}).get(rel_name) or \
-                self.classify_file(filename)
-            if action.action == PACKED:
-                # a '--pack-dir' tarball unpack_dirs() could not unpack, so
-                # its files cannot be obfuscated
-                self._drop_failed_file(filename, rel_name,
-                                       'it could not be unpacked')
-                return
-            if action.action == KEEP:
-                self.obfuscate_filename(rel_name, filename)
-                return
-            if action.action == REMOVE:
-                self.remove_file(rel_name)
-                return
-            if action.action == FAILED:
-                self._drop_failed_file(filename, rel_name,
-                                       'the first pass failed on it')
-                return
-            if action.action == UNPARSED:
-                self.log_debug(
-                    f"Skipping obfuscation of {rel_name or filename} "
-                    f"due to matching file skip pattern"
-                )
-                return
-            if action.action not in CLEANED:
-                return
-            was = None
-            if action.action == CERTIFICATE:
-                # since the original filename is deleted, we must
-                # update both "filename" and "rel_name"
-                was = rel_name
-                filename = self.certificate_to_text(filename)
-                rel_name = os.path.relpath(filename,
-                                           start=self.extracted_path)
-            _parsers = self._cleaning_parsers(action, lookups=True)
-            self.log_debug(f"Obfuscating {rel_name or filename}")
-            with contextlib.ExitStack() as looking:
-                for _p in _parsers:
-                    if _p.map_file_key in action.lookups:
-                        looking.enter_context(_p.looking_up_only())
-                subs = self._rewrite_file(filename, _parsers,
-                                          is_audit_log(rel_name))
-            if subs:
-                self.update_sub_count(subs)
-
-            self.obfuscate_filename(rel_name, filename, was=was)
-
-        except CleanerFatalError:
-            # the file is left as it was and must not be shipped
-            raise
-        except Exception as err:
-            self._drop_failed_file(filename, rel_name, err)
-
-    def _rewrite_file(self, filename, parsers, audit=False):
-        """Clean the content of ``filename`` with ``parsers``, and the
-        text in the hex fields of its records if it is an ``audit`` log.
-        The cleaned copy is written beside the file and takes its place in
-        one step, and only if a line changed, so the file is never seen
-        half written and another name for the same inode, a hard link,
-        keeps the content it had. Bytes that are not UTF-8 and the line
-        endings pass through as they are, whatever the locale. A file with
-        a UTF-16 or UTF-32 byte order mark is cleaned in that encoding, and
-        one that is not valid in it raises, as it cannot be cleaned.
-
-        :returns:   The number of matches the parsers found
-        :rtype:     ``int``
-        """
-        subs = 0
-        changed = False
-        encoding = text_encoding(filename)
-        errors = 'surrogateescape' if encoding == 'utf-8' else 'strict'
-        # pylint: disable=consider-using-with
-        cleaned = tempfile.NamedTemporaryFile(
-            mode='w', encoding=encoding, errors=errors, newline='',
-            dir=os.path.dirname(filename), prefix='.sos-clean-', delete=False)
-        try:
-            with cleaned, open(filename, 'r', encoding=encoding,
-                               errors=errors, newline='') as raw:
-                for line in raw:
-                    new_line, cnt = self.obfuscate_line(line, parsers)
-                    if audit:
-                        new_line, more = rewrite_hex_fields(
-                            new_line,
-                            lambda part: self.obfuscate_line(part, parsers))
-                        cnt += more
-                    subs += cnt
-                    changed = changed or new_line != line
-                    cleaned.write(new_line)
-            if changed:
-                was = os.stat(filename)
-                shutil.copystat(filename, cleaned.name)
-                try:
-                    os.chown(cleaned.name, was.st_uid, was.st_gid)
-                except OSError:
-                    # without root the copy stays ours, as the file was
-                    pass
-                os.replace(cleaned.name, filename)
-        finally:
-            if os.path.exists(cleaned.name):
-                os.remove(cleaned.name)
-        return subs
-
-    def _drop_failed_file(self, filename, rel_name, err):
-        """Remove a file that could not be obfuscated, in whatever state
-        the attempt left it, and note it for the cleaner to report.
-
-        :raises CleanerFatalError: if it cannot be removed either, or the
-                                   system failed rather than the file, as
-                                   a full disk does: it is then kept
-        """
-        if system_failure(err):
-            raise CleanerFatalError(
-                f"'{rel_name}' could not be obfuscated: {err!r}") from err
-        self.log_info(f"Removing '{rel_name}' from archive, as it could "
-                      f"not be obfuscated: {err}")
-        try:
-            # a certificate may already have been replaced by its text
-            for path in (filename, f"{filename}.text"):
-                if os.path.lexists(path):
-                    os.remove(path)
-        except OSError as rm_err:
-            raise CleanerFatalError(
-                f"'{rel_name}' could not be obfuscated ({err}) and could "
-                f"not be removed ({rm_err})"
-            ) from rm_err
-        self.failed_files.append(rel_name)
-
-    def scan_arc_file(self, filename, result):
-        """Pass one over one file: classify it and record in ``result``
-        every item its name and, if it is to be cleaned, its content hold
-        that a map would allocate. Nothing is changed or allocated.
-
-        :param filename:    Path of the file in the extracted archive
-        :type filename:     ``str``
-
-        :param result:      Where the classification and items go
-        :type result:       ``ScanResult``
-        """
-        rel_name = os.path.relpath(filename, start=self.extracted_path)
-        try:
-            action = self.classify_file(filename)
-            result.files[rel_name] = action
-            if action.action in (SKIP, REMOVE, UNPARSED, SYMLINK):
-                return
-            name = os.path.basename(rel_name)
-            if action.action == CERTIFICATE:
-                name = f"{name}.text"
-            self.scan_name(name, rel_name, result)
-            if action.action not in CLEANED:
-                return
-            parsers = self._cleaning_parsers(action)
-            if action.action == CERTIFICATE:
-                lines = self.certificate_text(filename).splitlines()
-                self._scan_lines(lines, parsers, rel_name, result)
-                return
-            with open(filename, 'r', encoding=text_encoding(filename),
-                      errors='replace') as content:
-                self._scan_lines(content, parsers, rel_name, result)
-        except CleanerFatalError:
-            raise
-        except Exception as err:
-            if system_failure(err):
-                raise CleanerFatalError(
-                    f"'{rel_name}' could not be scanned: {err!r}") from err
-            # pass two would clean it with what the maps lack from it
-            self.log_info(f"'{rel_name}' could not be scanned and is to be "
-                          f"removed: {err}")
-            result.files[rel_name] = FileAction(FAILED, ())
-
-    @staticmethod
-    def _scan_lines(lines, parsers, rel_name, result):
-        audit = is_audit_log(rel_name)
-        for lineno, line in enumerate(lines, start=1):
-            if not line.strip():
-                continue
-            texts = [(line, 0)]
-            if audit:
-                texts += [(part, start) for start, _, parts in
-                          hex_fields(line) for part in parts]
-            for text, at in texts:
-                for parser in parsers:
-                    for item, column in parser.scan_line(text):
-                        result.add(parser.map_file_key, item,
-                                   (rel_name, lineno, at + column),
-                                   parser.match_kind(text, column))
-
-    def scan_name(self, name, rel_name, result, column=0):
-        """Record the items in a name that renaming it would allocate. A
-        name is cleaned by every parser's ``parse_string_for_keys()``,
-        which runs the parser's pattern on it.
-
-        :param name:        The name, or path, as it would be renamed
-        :param rel_name:    The path the name belongs to, for its position
-        :param result:      Where the items go
-        :param column:      Where ``name`` starts at that position
-        """
-        for parser in self.parsers:
-            for item, col in parser.scan_name(name):
-                result.add(parser.map_file_key, item,
-                           (rel_name, 0, column + col),
-                           parser.match_kind(name, col))
 
     @classmethod
     def check_is_type(cls, arc_path):
@@ -955,32 +631,6 @@ class SoSObfuscationArchive():
             return tarfile.is_tarfile(self.archive_path)
         except Exception:
             return False
-
-    def certificate_to_text(self, fname):
-        """Convert a certificate to text. This is used when cleaner encounters
-        a certificate file and the option 'treat_certificates' is 'obfuscate'.
-        """
-        out_fn = f"{fname}.text"
-        self.log_info(f"Converting certificate file '{fname}' to text")
-        result = sos_get_command_output(
-            f"openssl storeutl -r -noout -out {shlex.quote(out_fn)} "
-            f"-text -certs {shlex.quote(str(fname))}"
-        )
-        if result['status'] != 0 or not os.path.exists(out_fn):
-            # the caller removes a file that was not obfuscated
-            raise OSError(f"openssl could not convert it to text: "
-                          f"{result['output'].strip()}")
-        os.remove(fname)
-        return out_fn
-
-    def certificate_text(self, fname):
-        """The text ``certificate_to_text()`` would write for ``fname``,
-        read without writing anything.
-        """
-        return sos_get_command_output(
-            f"openssl storeutl -r -noout -text -certs "
-            f"{shlex.quote(str(fname))}"
-        )['output']
 
     def remove_file(self, fname):
         """Remove a file from the archive. This is used when cleaner encounters
@@ -1140,7 +790,7 @@ class SoSObfuscationArchive():
             self.extracted_path = self.archive_path
         # before the permissions are changed for the cleaner's own use
         self.ledger = ledger or MemberLedger.from_tree(self.extracted_path)
-        self.packed_dirs = self._load_packed_dirs()
+        self.packed_dirs = self.load_packed_dirs()
         if self.cleaned_before:
             self.log_info("Cleaned by sos clean before: a value found in it "
                           "is taken for one")
@@ -1222,7 +872,7 @@ class SoSObfuscationArchive():
                     f"be obfuscated, and it could not be removed ({crash})"
                 ) from crash
             self.log_warn(f"Removed '{rel}', as it could not be listed")
-            self.failed_files.append(f"{rel}/")
+            self.engine.failed_files.append(f"{rel}/")
 
     def unpack_dirs(self):
         """Unpack each tarball of ``packed_dirs`` where sos report packed
@@ -1260,51 +910,11 @@ class SoSObfuscationArchive():
 
     def _unpack_dir(self, path, rel_dir):
         """Unpack the tarball at ``path`` as the directory ``rel_dir`` of
-        the archive, safely, and take what its members came with into the
-        ledger. A part unpacked is removed again if the rest fails.
+        the archive, see ``unpack_dir()``, and take what its members came
+        with into the ledger.
         """
-        top = os.path.basename(rel_dir)
-        parent = os.path.dirname(rel_dir)
-        target = os.path.join(self.extracted_path, rel_dir)
-        if os.path.lexists(target):
-            raise ValueError(f"'{rel_dir}' is in the archive already")
-        not_root = os.getuid() != 0
-        filt = _make_safer_extract_filter(self.extracted_path)
-        with tarfile.open(path) as tar:
-            members = tar.getmembers()
-            _packed_members_ok(members, top)
-            # before the filter, which may change a member in place
-            cyberdelia = MemberLedger.from_tar(members, top)
-            kept = []
-            for member in members:
-                # unpacked from the archive's root, so that a link in it
-                # is checked against the archive and not just this
-                # directory
-                if parent:
-                    member.name = f"{parent}/{member.name}"
-                    if member.islnk():
-                        member.linkname = f"{parent}/{member.linkname}"
-                member = filt(member, self.extracted_path)
-                if member is None:
-                    continue
-                if not_root and member.isdev():
-                    _warn_skip_member(member, "device node requires root")
-                    continue
-                if not_root and member.mode is not None:
-                    # given back once the archive is written, as the
-                    # archive's own are
-                    if member.isdir():
-                        member.mode |= stat.S_IRWXU
-                    elif member.isfile():
-                        member.mode |= stat.S_IRUSR | stat.S_IWUSR
-                kept.append(member)
-            tar.extraction_filter = filt
-            try:
-                tar.extractall(self.extracted_path, members=kept)
-            except BaseException:
-                shutil.rmtree(target, ignore_errors=True)
-                raise
-        self.ledger.take_in(cyberdelia, rel_dir)
+        self.ledger.take_in(unpack_dir(path, self.extracted_path, rel_dir),
+                            rel_dir)
 
     def repack_dirs(self):
         """Pack each directory ``unpack_dirs()`` unpacked into a tarball
@@ -1629,7 +1239,7 @@ class SoSObfuscationArchive():
             self.log_info(f"Could not note the cleaning in {MANIFEST}: "
                           f"{err}")
 
-    def _load_packed_dirs(self):
+    def load_packed_dirs(self):
         """Load the list of directories the report '--pack-dir' option packed
         into tarballs, as recorded in the archive's manifest, and translate
         each into the archive-relative path of its tarball (e.g. ``/proc/fs``
@@ -1647,13 +1257,21 @@ class SoSObfuscationArchive():
             return []
         try:
             report_md = manifest['components']['report']
-            return [
-                f"{path.rstrip(os.sep).lstrip(os.sep)}.tar"
-                for path in report_md.get('packed_dirs', [])
-            ]
+            listed = [str(path) for path in report_md.get('packed_dirs', [])]
         except Exception as err:
             self.log_debug(f"Could not load packed_dirs from manifest: {err}")
             return []
+        rel_tars = []
+        for path in listed:
+            rel = os.path.normpath(path.strip(os.sep))
+            if rel in ('.', '..') or rel.startswith(('..' + os.sep, os.sep)):
+                # sos report records the directories of the host it
+                # packed, which are inside the archive
+                self.log_warn(f"packed directory '{path}' in the manifest "
+                              "is not inside the archive: left alone")
+                continue
+            rel_tars.append(f"{rel}.tar")
+        return rel_tars
 
     def is_packed_dir_tarball(self, rel_name):
         """Determine if the file is a tarball produced by the report

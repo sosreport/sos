@@ -15,6 +15,7 @@ import shutil
 import stat
 import tarfile
 import tempfile
+import time
 import unittest
 from os.path import join
 from unittest import mock
@@ -22,13 +23,14 @@ from unittest import mock
 from sos.cleaner import SoSCleaner
 from sos.cleaner.archives.members import Meta, MemberLedger, member_parts
 from sos.cleaner.exceptions import CleanerFatalError
-from sos.cleaner.archives import (SoSObfuscationArchive, _top_directory,
-                                  extract_archive)
+from sos.cleaner.archives import (SoSObfuscationArchive, extract_archive,
+                                  top_directory)
+from sos.cleaner.engine.context import RunContext, RunOptions
+from sos.cleaner.engine import FileEngine
 from sos.cleaner.archives import NAME_MAX
 from sos.cleaner.archives.sos import SoSReportArchive
 from sos.cleaner.engine.pipeline import ArchiveRun
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
-                                                         _FakeCleaner,
                                                          _certificate_to_text,
                                                          _in_place_cleaner,
                                                          _write_tree)
@@ -95,19 +97,27 @@ class PackedDirTarballTests(unittest.TestCase):
         )
         with mock.patch.object(self.archive, 'get_file_content',
                                return_value=manifest):
-            self.assertEqual(self.archive._load_packed_dirs(),
+            self.assertEqual(self.archive.load_packed_dirs(),
                              ['proc/fs.tar', 'etc/foreman.tar'])
 
     def test_packed_dirs_empty_without_manifest(self):
         with mock.patch.object(self.archive, 'get_file_content',
                                return_value=''):
-            self.assertEqual(self.archive._load_packed_dirs(), [])
+            self.assertEqual(self.archive.load_packed_dirs(), [])
 
     def test_packed_dirs_empty_for_premature_manifest(self):
         # manifests from sos versions predating --pack-dir
         with mock.patch.object(self.archive, 'get_file_content',
                                return_value='{"components": {"report": {}}}'):
-            self.assertEqual(self.archive._load_packed_dirs(), [])
+            self.assertEqual(self.archive.load_packed_dirs(), [])
+
+    def test_packed_dirs_outside_the_archive_are_dropped(self):
+        manifest = json.dumps({'components': {'report': {'packed_dirs': [
+            '/proc/fs', '/' + '../' * 6 + 'srv/backup', 'proc/../../backup',
+            '..', '/']}}})
+        with mock.patch.object(self.archive, 'get_file_content',
+                               return_value=manifest):
+            self.assertEqual(self.archive.load_packed_dirs(), ['proc/fs.tar'])
 
 
 class NameMaxTests(unittest.TestCase):
@@ -236,8 +246,11 @@ class LongNameRenameTests(unittest.TestCase):
             treat_certificates='obfuscate'
         )
         self.archive.extracted_path = self.tmpdir
-        self.archive.parsers = [parser]
-        self.cleaner = _FakeCleaner([parser])
+        self.archive.engine.parsers = [parser]
+        # no other run shares these maps, so there is no lock to take
+        self.context = RunContext(RunOptions(), [parser], mock.MagicMock(),
+                                  None, mock.MagicMock(), mock.Mock(),
+                                  mock.Mock())
         self._clean()
 
     def tearDown(self):
@@ -249,9 +262,9 @@ class LongNameRenameTests(unittest.TestCase):
             for fname in fnames if not os.path.islink(join(root, fname))
         ]
         for fname in files:
-            self.archive.obfuscate_filename(
+            self.archive.engine.obfuscate_filename(
                 os.path.relpath(fname, self.tmpdir), fname)
-        run = ArchiveRun(self.cleaner, 0, self.archive)
+        run = ArchiveRun(self.context, 0, self.archive)
         run.rename_directories()
         run.rename_symlinks()
 
@@ -357,6 +370,50 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
             tar_path, _ = self._damaged('none')
             root, _ = extract_archive(tar_path, dest)
             self.assertEqual(len(os.listdir(root)), 30)
+
+    def test_a_streamed_tarball_ends_where_its_compression_does(self):
+        import bz2
+        import gzip
+        from sos.cleaner.archives import _damage
+        from sos.cleaner.engine.collect import _keep_last_read
+        tar_path, _ = self._damaged('none')
+        with lzma.open(tar_path) as f:
+            data = f.read()
+        # each cut in the end of its compression, past the tarball: bz2
+        # gives nothing of a block before the marker after it
+        for comp, pack, cut in (('xz', lzma.compress, 12),
+                                ('gz', gzip.compress, 12),
+                                ('bz2', bz2.compress, 2)):
+            whole = pack(data)
+            for packed, said in ((whole, None),
+                                 (whole[:-cut], 'it is cut short'),
+                                 (whole + whole, 'data past its end')):
+                for at_end in ('returns', 'raises'):
+                    with self.subTest(comp=comp, said=said, at_end=at_end), \
+                            tarfile.open(fileobj=io.BytesIO(packed),
+                                         mode=f'r|{comp}') as tar:
+                        last = _keep_last_read(tar)
+                        self.assertEqual(len(list(tar)), 31)
+                        if at_end == 'raises':
+                            tar.fileobj.read = self._as_315(tar.fileobj)
+                        damage = _damage(tar, last[0])
+                        if said is None:
+                            self.assertIsNone(damage)
+                        else:
+                            self.assertIn(said, damage)
+
+    @staticmethod
+    def _as_315(stream):
+        """The read of ``stream`` as Python 3.15 reads where the
+        compression ends"""
+        read = stream.read
+
+        def reading(size):
+            chunk = read(size)
+            if len(chunk) < size and stream.cmp.eof:
+                raise EOFError('Already at end of stream')
+            return chunk
+        return reading
 
     def test_a_damaged_tarball_given_to_clean_fails_the_run(self):
         tar_path, _ = self._damaged('header')
@@ -699,15 +756,15 @@ class MemberLedgerTests(unittest.TestCase):
                           ('gibson', 'etc', 'hosts'),
                           ('gibson', 'etc', 'motd'), ('gibson', 'var'),
                           ('other', 'x'), ('..', 'gibson', 'x')])
+        self.assertEqual(top_directory(names[:5], 'fallback'), 'gibson')
+        self.assertEqual(top_directory(names, 'fallback'), 'fallback')
+        self.assertEqual(top_directory(['../x', '/../y'], 'fallback'),
+                         'fallback')
         members = []
         for name in names:
             info = tarfile.TarInfo(name)
             info.mode, info.uid, info.mtime = 0o640, 1001, self.WHEN
             members.append(info)
-        self.assertEqual(_top_directory(members[:5], 'fallback'), 'gibson')
-        self.assertEqual(_top_directory(members, 'fallback'), 'fallback')
-        outside = [tarfile.TarInfo(name) for name in ('../x', '/../y')]
-        self.assertEqual(_top_directory(outside, 'fallback'), 'fallback')
         ledger = MemberLedger.from_tar(members, 'gibson')
         self.assertEqual(sorted(ledger.members),
                          ['', 'etc', 'etc/hosts', 'etc/motd', 'var'])
@@ -847,9 +904,9 @@ class MemberMetadataTests(unittest.TestCase):
             cleaner.opts.threads = 1
             cleaner.opts.verbosity = 0
             cleaner.sysroot = '/'
-        with mock.patch.object(SoSObfuscationArchive, 'certificate_text',
+        with mock.patch.object(FileEngine, 'certificate_text',
                                return_value=_ArchiveFixture.CERT_TEXT), \
-                mock.patch.object(SoSObfuscationArchive,
+                mock.patch.object(FileEngine,
                                   'certificate_to_text',
                                   _certificate_to_text), \
                 mock.patch.object(SoSCleaner, 'write_cleaner_log'), \
@@ -1031,13 +1088,28 @@ class MemberMetadataTests(unittest.TestCase):
 
     def _clean_packed(self, workdir, kind, **report):
         """Clean the report of ``_packed_report()`` as the ``kind`` of
-        target, 'tarball' or 'directory', and return the cleaner and
-        ``{path: TarInfo}`` of what was written, with the bytes of
-        proc/fs.tar if it was."""
+        target, 'tarball', 'directory', or 'collect' for the node of a sos
+        collect tarball, and return the cleaner and ``{path: TarInfo}`` of
+        what was written, with the bytes of proc/fs.tar if it was."""
         members = self._packed_report(workdir, **report)
         if kind == 'tarball':
             target = join(workdir, 'sosreport-gibson.tar.xz')
             _craft_tarball(target, 'sosreport-gibson', members, self.WHEN)
+        elif kind == 'collect':
+            node = join(workdir, 'node.tar.xz')
+            _craft_tarball(node, 'sosreport-gibson', members, self.WHEN)
+            with open(node, 'rb') as f:
+                packed = f.read()
+            os.remove(node)
+            target = join(workdir, 'sos-collector-zerocool.tar.xz')
+            _craft_tarball(target, 'sos-collector-zerocool', (
+                ('', self.D, 0o700, 0, 'root', None),
+                ('sos_logs', self.D, 0o750, 0, 'root', None),
+                ('sos_logs/sos.log', self.F, 0o600, 0, 'root',
+                 'collected\n'),
+                ('sosreport-gibson.tar.xz', self.F, 0o640, 0, 'root',
+                 packed),
+            ), self.WHEN)
         else:
             target = join(workdir, 'sosreport-gibson')
             _craft_tree(target, members, self.WHEN)
@@ -1047,12 +1119,21 @@ class MemberMetadataTests(unittest.TestCase):
         self._clean(cleaner, as_sos_clean=True)
         run = join(workdir, 'run')
         packed = None
-        if kind == 'tarball':
+        if kind != 'directory':
             written = [n for n in os.listdir(run) if n.endswith('.tar.xz')]
             self.assertEqual(len(written), 1, written)
-            headers = _headers(join(run, written[0]))
+            written = join(run, written[0])
+            if kind == 'collect':
+                with tarfile.open(written) as tar:
+                    nodes = [member for member in tar.getmembers()
+                             if member.name.endswith('.tar.xz')]
+                    self.assertEqual(len(nodes), 1)
+                    written = join(workdir, 'node-out.tar.xz')
+                    with open(written, 'wb') as f:
+                        f.write(tar.extractfile(nodes[0]).read())
+            headers = _headers(written)
             if 'proc/fs.tar' in headers:
-                with tarfile.open(join(run, written[0])) as tar:
+                with tarfile.open(written) as tar:
                     packed = tar.extractfile(
                         headers['proc/fs.tar']).read()
         else:
@@ -1072,11 +1153,11 @@ class MemberMetadataTests(unittest.TestCase):
 
     def test_a_packed_directory_is_cleaned_and_packed_again(self):
         renamed = 'host0.obfuscateddomain0.com'
-        for kind in ('tarball', 'directory'):
+        for kind in ('tarball', 'directory', 'collect'):
             workdir = self._workdir()
             with self.subTest(kind=kind):
                 cleaner, headers, packed = self._clean_packed(workdir, kind)
-                self.assertEqual(cleaner.failed_files, [])
+                self.assertEqual(cleaner.results.failed_files, [])
                 self.assertFalse([name for name in headers
                                   if name.startswith('proc/fs/')])
                 self.assertEqual((headers['proc/fs.tar'].mode,
@@ -1108,6 +1189,150 @@ class MemberMetadataTests(unittest.TestCase):
                     self.assertNotIn(raw, text)
                 self.assertIn('host0', text)
 
+    def test_a_name_only_a_packed_directory_holds_is_found(self):
+        inner = tempfile.mktemp(dir=self._workdir())
+        _craft_tarball(inner, 'fs', (
+            ('', self.D, 0o555, 0, 'root', None),
+            ('exports', self.F, 0o444, 0, 'root',
+             '/srv cereal.example.com(ro)\n'),
+        ), self.WHEN, compression=None)
+        with open(inner, 'rb') as f:
+            inner = f.read()
+        for kind in ('tarball', 'collect'):
+            workdir = self._workdir()
+            with self.subTest(kind=kind):
+                cleaner, _, packed = self._clean_packed(workdir, kind,
+                                                        packed=inner)
+                self.assertFalse(cleaner.incomplete)
+                with open(join(workdir, 'fs-out.tar'), 'wb') as f:
+                    f.write(packed)
+                with tarfile.open(join(workdir, 'fs-out.tar')) as tar:
+                    text = tar.extractfile('fs/exports').read().decode()
+                self.assertRegex(text, r'^/srv host\d+\.obfuscateddomain'
+                                       r'\d+\.com\(ro\)\n$')
+
+    def _collect_of(self, workdir, members):
+        """A sos collect tarball with one node, sosreport-gibson, of
+        ``members``, each ``(name, type, data)``, a link's data its
+        target"""
+        node = io.BytesIO()
+        with tarfile.open(fileobj=node, mode='w:xz') as tar:
+            for name, kind, data in members:
+                info = tarfile.TarInfo(f"sosreport-gibson/{name}".rstrip('/'))
+                info.type, info.mtime = kind, self.WHEN
+                info.mode = 0o755 if kind == self.D else 0o644
+                body = None
+                if kind in (tarfile.LNKTYPE, self.L):
+                    info.linkname = data
+                elif kind == self.F:
+                    body = data.encode()
+                    info.size = len(body)
+                tar.addfile(info, io.BytesIO(body) if body else None)
+        target = join(workdir, 'sos-collector-zerocool.tar.xz')
+        _craft_tarball(target, 'sos-collector-zerocool', (
+            ('', self.D, 0o700, 0, 'root', None),
+            ('sos_logs', self.D, 0o750, 0, 'root', None),
+            ('sos_logs/sos.log', self.F, 0o600, 0, 'root', 'collected\n'),
+            ('sosreport-gibson.tar.xz', self.F, 0o640, 0, 'root',
+             node.getvalue()),
+        ), self.WHEN)
+        return target
+
+    def test_a_node_s_hard_links_and_files_written_twice_are_scanned(self):
+        members = (
+            ('', self.D, None), ('etc', self.D, None),
+            ('etc/hosts', self.F, '10.0.0.1 crash-override.example.com\n'),
+            ('var', self.D, None), ('var/log', self.D, None),
+            ('var/log/peer', self.F, 'peer zerocool.example.com\n'),
+            # its name, a host's, is nowhere else
+            ('var/log/plague.example.com', tarfile.LNKTYPE,
+             'sosreport-gibson/var/log/peer'),
+            # an extraction keeps the last
+            ('var/log/last', self.F, 'old acidburn.example.com\n'),
+            ('var/log/last', self.F, 'new razor.example.com\n'),
+            # a link over a file, to a host found nowhere else
+            ('var/log/turn', self.F, 'old\n'),
+            ('var/log/turn', self.L, 'cereal.example.com'),
+        )
+        link = os.link
+
+        def gone_first(source, dest):
+            # as when a scanner removed the file before its link came
+            if f"{os.sep}scan-" in dest:
+                raise FileNotFoundError(errno.ENOENT, 'gone')
+            return link(source, dest)
+
+        scan = FileEngine.scan_arc_file
+        replaced = {}
+
+        def slow(engine, path, result):
+            # the file the link replaces is not scanned before it comes,
+            # and is not replaced while it is
+            if path.endswith('turn'):
+                time.sleep(0.5)
+                if os.path.islink(path):
+                    with open(replaced['at'], 'w', encoding='utf-8'):
+                        pass
+            return scan(engine, path, result)
+
+        for gone in (False, True):
+            workdir = self._workdir()
+            target = self._collect_of(workdir, members)
+            cleaner = self._cleaner(workdir, target, compression_type='xz')
+            replaced['at'] = join(workdir, 'replaced')
+            with self.subTest(gone=gone), \
+                    mock.patch('sos.cleaner.engine.collect.os.link',
+                               gone_first if gone else link), \
+                    mock.patch.object(FileEngine, 'scan_arc_file', slow):
+                self._clean(cleaner, as_sos_clean=True)
+                self.assertFalse(cleaner.incomplete)
+                self.assertFalse(os.path.exists(replaced['at']))
+                written = [n for n in os.listdir(join(workdir, 'run'))
+                           if n.endswith('.tar.xz')]
+                with tarfile.open(join(workdir, 'run', written[0])) as tar:
+                    node = [m for m in tar.getmembers()
+                            if m.name.endswith('.tar.xz')][0]
+                    node = io.BytesIO(tar.extractfile(node).read())
+                with tarfile.open(fileobj=node) as tar:
+                    text = {m.name.split('/', 1)[1]:
+                            tar.extractfile(m).read().decode()
+                            for m in tar.getmembers()
+                            if m.isfile() or m.islnk()}
+                    links = {m.name.split('/', 1)[1]: m.linkname
+                             for m in tar.getmembers() if m.issym()}
+                peer = text.pop('var/log/peer')
+                self.assertRegex(peer, r'^peer host\d+\.obfuscateddomain\d+'
+                                       r'\.com\n$')
+                self.assertRegex(text.pop('var/log/last'), r'^new host\d+\.')
+                text.pop('etc/hosts')
+                # the link, renamed, with what its file was cleaned to
+                self.assertEqual(len(text), 1)
+                name, linked = text.popitem()
+                self.assertRegex(name, r'^var/log/host\d+\.obfuscateddomain'
+                                       r'\d+\.com$')
+                self.assertEqual(linked, peer)
+                self.assertNotIn('razor', peer + linked)
+                self.assertRegex(links['var/log/turn'],
+                                 r'^host\d+\.obfuscateddomain\d+\.com$')
+
+    def test_a_member_a_node_skips_is_said_once(self):
+        members = (('', self.D, None), ('etc', self.D, None),
+                   ('etc/hosts', self.F, '10.0.0.1 crash-override\n'),
+                   ('etc/host.conf', self.L, '/etc/host.conf'))
+        for dry in (False, True):
+            workdir = self._workdir()
+            target = self._collect_of(workdir, members)
+            cleaner = self._cleaner(workdir, target, compression_type='xz')
+            with self.subTest(dry=dry), \
+                    mock.patch.object(SoSCleaner, 'dry_run', return_value=dry,
+                                      new_callable=mock.PropertyMock), \
+                    self.assertLogs('sos', level='WARNING') as logs:
+                self._clean(cleaner, as_sos_clean=True)
+            said = [line for line in logs.output
+                    if 'skipping tar member' in line]
+            self.assertEqual(len(said), 1, said)
+            self.assertIn('etc/host.conf', said[0])
+
     def test_a_packed_directory_that_cannot_be_unpacked_is_removed(self):
         through = tempfile.mktemp(dir=self._workdir())
         _craft_tarball(through, 'fs', (
@@ -1121,18 +1346,20 @@ class MemberMetadataTests(unittest.TestCase):
         # that writes through a link of its own
         for report in ({'packed': b'garbage'}, {'top': 'nfsd'},
                        {'packed': through}):
-            workdir = self._workdir()
-            with self.subTest(**report):
-                cleaner, headers, packed = self._clean_packed(
-                    workdir, 'tarball', **report)
-                self.assertIsNone(packed)
-                self.assertEqual(cleaner.failed_files, ['proc/fs.tar'])
-                self.assertEqual(
-                    sorted(name for name in headers
-                           if name.startswith('proc')), ['proc'])
-                # the archive's own, cleaned, and not what came through
-                self.assertNotEqual(headers['etc/hosts'].size,
-                                    len('overwritten\n'))
+            for kind in ('tarball', 'collect'):
+                workdir = self._workdir()
+                with self.subTest(kind=kind, **report):
+                    cleaner, headers, packed = self._clean_packed(
+                        workdir, kind, **report)
+                    self.assertIsNone(packed)
+                    self.assertEqual(cleaner.results.failed_files,
+                                     ['proc/fs.tar'])
+                    self.assertEqual(
+                        sorted(name for name in headers
+                               if name.startswith('proc')), ['proc'])
+                    # the archive's own, cleaned, and not what came through
+                    self.assertNotEqual(headers['etc/hosts'].size,
+                                        len('overwritten\n'))
 
     def test_a_collect_tarball_is_written_with_what_its_members_came_with(
             self):
