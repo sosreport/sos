@@ -175,7 +175,7 @@ class IPv6MapTests(unittest.TestCase):
         for first, second in zip(ordered, ordered[1:]):
             self.assertFalse(first.overlaps(second), f'{first} {second}')
 
-    def test_ipv6_networks_keep_prefix_and_never_nest(self):
+    def test_ipv6_networks_keep_prefix_and_only_a_96_nests(self):
         ipv6_map = SoSIPv6Map()
         items = ['2a02:6b8::/32', '2a02:6b8:1337::/48',
                  '2a02:6b8:1337:1::/64', '2a02:6b8:1337:2::/64',
@@ -192,6 +192,11 @@ class IPv6MapTests(unittest.TestCase):
             self.assertEqual(int(net.network_address) & (0xffff << 112),
                              PRIVATE_PREFIX if item.startswith('fd')
                              else GLOBAL_PREFIX)
+        # a /96 is placed inside the /64 that holds it, and no other
+        # network inside or around another
+        nested = fakes.pop(items.index('2a02:6b8:1337:2:0:1::/96'))
+        self.assertTrue(ip_network(nested).subnet_of(
+            ip_network(fakes[items.index('2a02:6b8:1337:2::/64')])))
         self._assert_disjoint([ip_network(f) for f in fakes])
         self.assertEqual(ipv6_map.fallback, [])
 

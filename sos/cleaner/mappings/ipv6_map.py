@@ -11,6 +11,7 @@
 import bisect
 import ipaddress
 import logging
+import math
 
 from sos.cleaner.mappings import (OccupiedRanges, SoSMap, has_prefix_length,
                                   no_prefix_length)
@@ -63,6 +64,16 @@ def solicited_node(item, _kind=None):
         return False
 
 
+def _shortest_first(item):
+    """Each shortest prefix length first, so that a /96 is placed inside
+    the network holding it that the same round finds, see
+    ``SoSIPv6Map._nested_96()``."""
+    try:
+        return ipaddress.IPv6Interface(item).network.prefixlen
+    except ValueError:
+        return 129
+
+
 def plain_address(item, _kind=None):
     """Whether ``item`` is an address with no prefix length, and not a
     solicited-node group."""
@@ -80,9 +91,10 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
     local address under ``fd53::/16``. A real network keeps its prefix
     length: its fake is the prefix with a per-length counter placed at the
     network position, checked so that no fake network lies inside or around
-    another. Hosts count up from the fake network address. Addresses of
-    ``/16`` and shorter networks, link-local addresses and the loopback and
-    unspecified addresses are left unchanged.
+    another, apart from a /96 inside the known network that holds it, see
+    ``_nested_96()``. Hosts count up from the fake network address.
+    Addresses of ``/16`` and shorter networks, link-local addresses and the
+    loopback and unspecified addresses are left unchanged.
 
     If an IPv6 address is encountered without a netmask and it lies in no
     known network, it is assumed to be a /64 address.
@@ -97,7 +109,7 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
     version = 1
     # networks after the IPv4 networks and before the IPv4 bare addresses,
     # then bare addresses, see SoSIPMap.allocation_steps
-    allocation_steps = ((20, has_prefix_length, None),
+    allocation_steps = ((20, has_prefix_length, _shortest_first),
                         (40, plain_address, None),
                         (45, solicited_node, None))
 
@@ -297,9 +309,12 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
         net.host_cursor = offset
         return self._new_single(net.prefix)
 
-    def _enclosing_network(self, ip):
-        """The longest known network that contains ``ip``, or None."""
+    def _enclosing_network(self, ip, shorter_than=129):
+        """The longest known network that contains ``ip``, and whose prefix
+        is shorter than ``shorter_than``, or None."""
         for plen in sorted(self._net_index, reverse=True):
+            if plen >= shorter_than:
+                continue
             shift = 128 - plen
             # shifted right and back, ip loses its last 128 - plen bits:
             # what is left is its network address at plen bits
@@ -318,7 +333,10 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
         if net is None:
             prefix = self._prefix_for(network)
             try:
-                fake_int = self._allocate_network(prefix, network.prefixlen)
+                fake_int = self._nested_96(network)
+                if fake_int is None:
+                    fake_int = self._allocate_network(prefix,
+                                                      network.prefixlen)
                 net = ObfuscatedIPv6Network(network, fake_int)
                 refused = self.refusal(str(network), net.obfuscated_address)
                 if refused:
@@ -337,6 +355,34 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
             self.networks[network] = net
             self.insert_to_dataset(str(network), net.obfuscated_address)
         return net
+
+    def _nested_96(self, network):
+        """The fake network address of ``network``, a /96, inside the value
+        of the longest known network that holds it: that network's own
+        address where the two start together, else the first /96 of it
+        that no item's value and no real address is in. None for any other
+        network, and for one no placed network holds, which is given a
+        range of its own.
+
+        An address whose last 32 bits are written as an IPv4 address gives
+        such a /96, see ``embedded_addresses()``. In a range of its own it
+        would take in the hosts of the /64 it is part of whose next 32 bits
+        are zero, as its gateway '::1', and write them outside the /64's
+        value.
+        """
+        if network.prefixlen != 96:
+            return None
+        parent = self._enclosing_network(network.network_address, 96)
+        if parent is None or parent.fallen:
+            return None
+        if network.network_address == parent.real.network_address:
+            return parent.fake_int
+        for number in range(1, 1 << (96 - parent.prefixlen)):
+            start = parent.fake_int | (number << 32)
+            if self.value_free(ipaddress.IPv6Address(start).compressed) \
+                    and self._first_real(start, start | 0xffffffff) is None:
+                return start
+        return None
 
     def _index_network(self, net):
         self._net_index.setdefault(net.prefixlen, {})[
@@ -420,6 +466,25 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
                 self._single_cursor[prefix] = max(
                     self._single_cursor[prefix], fake_int & SINGLE_MASK)
 
+    def _occupy_loaded(self, start, end):
+        """Occupy a loaded network's range, unless an occupied one holds
+        it, as a /96's that is placed inside another network's value, see
+        ``_nested_96()``; one it holds, loaded before it, it takes the
+        place of.
+        """
+        ellingson = self._blocker(start, end)
+        if ellingson is not None and \
+                ellingson[0] <= start and end <= ellingson[1]:
+            return
+        # sorted and apart, the ranges that start in it are next to each
+        # other, and all but the last end in it
+        occupied = self._occupied
+        low = bisect.bisect_left(occupied, (start,))
+        high = bisect.bisect_right(occupied, (end, math.inf))
+        occupied[low:high] = [pair for pair in occupied[low:high]
+                              if pair[1] > end]
+        self._occupy(start, end)
+
     def load_config(self, entries, section=None):
         """Rebuild the networks, their hosts, the fake-side index, the
         occupied ranges and every cursor from the section, as maxima, so the
@@ -453,6 +518,18 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
                                           fake - fake_int + 1)
                 else:
                     self._note_single(fake)
+        for net in self.networks.values():
+            # the next network of each length after the last one placed;
+            # one placed inside another, see _nested_96(), took none
+            end = net.fake_int | (net.capacity - 1)
+            if net.fallen or self._blocker(net.fake_int, end) != \
+                    (net.fake_int, end):
+                continue
+            key = (net.prefix, net.prefixlen)
+            # the network's number under its prefix, as _allocate_network()
+            # counts, and the next one after it
+            cursor = ((net.fake_int - net.prefix) >> (128 - net.prefixlen)) + 1
+            self._net_cursor[key] = max(self._net_cursor.get(key, 1), cursor)
 
     def _load_network(self, real, fake_int, fallen):
         """Take in a loaded network the map does not hold, and occupy its
@@ -467,12 +544,7 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
         self._index_network(net)
         # from the network's address to its last, with every host bit set
         # (capacity - 1 is 128 - prefixlen one bits)
-        self._occupy(fake_int, fake_int | (net.capacity - 1))
-        key = (net.prefix, net.prefixlen)
-        # the network's number under its prefix, as _allocate_network()
-        # counts, and the next one after it
-        cursor = ((fake_int - net.prefix) >> (128 - net.prefixlen)) + 1
-        self._net_cursor[key] = max(self._net_cursor.get(key, 1), cursor)
+        self._occupy_loaded(fake_int, fake_int | (net.capacity - 1))
         return net
 
     def new_entries(self, entries):

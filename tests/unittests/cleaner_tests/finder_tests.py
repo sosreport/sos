@@ -64,11 +64,14 @@ class FinderTests(unittest.TestCase):
 
     def test_each_finder_of_a_parser_is_scanned_where_it_is_replaced(self):
         lines = {
-            SoSIPParser: ['Reference ID    : 0A141E28 (time.example.net)'],
+            SoSIPParser: ['Reference ID    : 0A141E28 (time.example.net)',
+                          'query: 41.30.20.10.in-addr.arpa IN PTR'],
             SoSIPv6Parser: [
                 'tcp6 0 0 fd12:3456:789a::5:22 fd12:3456:789a::6:4022 EST',
                 'nat64 peer 2a02:1234:5678:9abc::10.20.30.50 end',
-                '20010db8000000000000000000000009 01 40 00 80 eth0'],
+                '20010db8000000000000000000000009 01 40 00 80 eth0',
+                'zone "c.b.a.9.8.7.6.5.4.3.2.1.2.1.d.f.ip6.arpa" IN {',
+                'from /fd12:3456:789a:0:0:0:0:7:51234'],
             SoSMacParser: [
                 'inet6 fe80::5054:ff:fe12:3456/64 scope link',
                 'dev enx525400123457 up',
