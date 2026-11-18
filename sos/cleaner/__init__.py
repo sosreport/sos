@@ -675,7 +675,8 @@ third party.
     def restore_targets(self):
         """Give each directory target back the modes, times and owners its
         paths came with, see ``restore_tree()``, when the run stops before
-        it would have.
+        it would have, with no cleaned copy left in it, see
+        ``FileEngine.remove_temps()``.
         """
         targets = [self.main_archive, self.nested_archive] + \
             list(getattr(self, 'report_paths', None) or [])
@@ -685,6 +686,10 @@ third party.
                 continue
             seen.add(id(archive))
             try:
+                left = archive.engine.remove_temps()
+                if left:
+                    self.log_debug(f"Removed {left} cleaned copies left in "
+                                   f"{archive.archive_name}")
                 self.restore_tree(archive)
             except Exception as err:
                 self.log_debug(f"Could not restore {archive.archive_name}: "

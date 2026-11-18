@@ -416,20 +416,43 @@ class NestedArchiveTests(unittest.TestCase):
         self.assertFalse(cleaner.incomplete)
 
 
+def _by_root(member):
+    """``member`` of a fixture tarball, owned by root if under
+    var/log/remote"""
+    if '/var/log/remote/' in member.name:
+        member.uid = member.gid = 0
+        member.uname = member.gname = 'root'
+    return member
+
+
+def _noting(method, path, name):
+    """``method``, which first notes ``name`` in the file at ``path``, as
+    the child processes that call it cannot tell a mock"""
+    def noted(engine, *args):
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(f"{name}\n")
+        return method(engine, *args)
+    return noted
+
+
 class NodePipelineTests(unittest.TestCase):
     """The nodes of a sos collect archive are cleaned two at a time, and
     what is written is what cleaning them one at a time writes."""
 
     NODES = ('acidburn', 'cereal', 'joey', 'nikon', 'plague')
+    # for what does not take them all: two cleaned at a time, and the next
+    FEW = NODES[:3]
 
     def _workdir(self):
         workdir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, workdir)
         return workdir
 
-    def _collect_dir(self, workdir, nodes=NODES):
+    def _collect_dir(self, workdir, nodes=NODES, big=False):
         """An extracted sos collect tarball. Every node's log names the
-        other nodes, and addresses of its own that no other file has."""
+        other nodes, and addresses of its own that no other file has; if
+        ``big``, a copy of it is named after the next node and owned by
+        root."""
         outer = join(workdir, 'sos-collector-gibson')
         os.makedirs(join(outer, 'sos_logs'))
         for number, node in enumerate(nodes):
@@ -446,6 +469,10 @@ class NodePipelineTests(unittest.TestCase):
                     for place, other in enumerate(nodes)),
                 'var/log/secure': f"{node}: 192.168.{number}.7 refused\n",
             }
+            if big:
+                after = nodes[(number + 1) % len(nodes)]
+                files[f"var/log/remote/{after}.example.com"] = \
+                    files['var/log/messages']
             for name, content in files.items():
                 os.makedirs(os.path.dirname(join(root, name)),
                             exist_ok=True)
@@ -453,7 +480,8 @@ class NodePipelineTests(unittest.TestCase):
                     f.write(content)
             with tarfile.open(join(outer, f"sosreport-{node}.tar.xz"),
                               'w:xz') as tar:
-                tar.add(root, arcname=f"sosreport-{node}")
+                tar.add(root, arcname=f"sosreport-{node}",
+                        filter=_by_root)
             shutil.rmtree(root)
         with open(join(outer, 'sos_logs/sos.log'), 'w',
                   encoding='utf-8') as f:
@@ -461,12 +489,12 @@ class NodePipelineTests(unittest.TestCase):
                     f"172.{16 + len(nodes) - 1}.39.1\n")
         return outer
 
-    def _cleaner(self, workdir, **opts):
+    def _cleaner(self, workdir, nodes=NODES, big=False, **opts):
         opts.setdefault('jobs', 3)
         cleaner, _ = _in_place_cleaner(self, join(workdir, 'run'),
                                        start=False, quiet=True,
                                        domains=['example.com'], **opts)
-        cleaner.set_target_path(self._collect_dir(workdir))
+        cleaner.set_target_path(self._collect_dir(workdir, nodes, big))
         return cleaner
 
     @staticmethod
@@ -523,6 +551,52 @@ class NodePipelineTests(unittest.TestCase):
                 self.assertEqual(runs[name][1], nodes)
                 self.assertEqual(runs[name][2], log)
 
+    def test_large_files_of_nodes_are_scanned_and_cleaned_in_parts(self):
+        runs = {}
+        for limit in (None, 512):
+            workdir = self._workdir()
+            cleaner = self._cleaner(workdir, self.FEW, big=True)
+            noted = join(workdir, 'parts')
+            with contextlib.ExitStack() as stack:
+                if limit is not None:
+                    for module in ('engine', 'engine.collect'):
+                        stack.enter_context(mock.patch(
+                            f"sos.cleaner.{module}.split_limit",
+                            return_value=limit))
+                for name in ('scan_part', 'obfuscate_part'):
+                    stack.enter_context(mock.patch.object(
+                        FileEngine, name,
+                        _noting(getattr(FileEngine, name), noted, name)))
+                _, tarballs = cleaner.execute()
+            cleaner.finalize()
+            runs[limit] = self._written(cleaner, tarballs) + (
+                self._members(tarballs),)
+            took = set()
+            if os.path.exists(noted):
+                with open(noted, encoding='utf-8') as f:
+                    took = set(f.read().split())
+            self.assertEqual(took, {'scan_part', 'obfuscate_part'}
+                             if limit else set())
+        self.assertEqual(runs[512], runs[None])
+        for members in runs[512][3].values():
+            # renamed, and written as the member it was made from
+            self.assertEqual(
+                [m[3:] for m in members if '/var/log/remote/' in m[0]],
+                [(0, 0, 'root', 'root')])
+            self.assertFalse([m for m in members if 'example.com' in m[0]])
+        self._no_children_left()
+
+    @staticmethod
+    def _members(tarballs):
+        """Each member's name, type, mode and owners, by tarball"""
+        members = {}
+        for tarball in tarballs:
+            with tarfile.open(tarball) as tar:
+                members[os.path.basename(tarball)] = sorted(
+                    (m.name, m.type, m.mode, m.uid, m.gid, m.uname, m.gname)
+                    for m in tar.getmembers())
+        return members
+
     def test_nodes_with_one_top_directory_keep_their_own_files(self):
         workdir = self._workdir()
         cleaner = self._cleaner(workdir)
@@ -573,30 +647,56 @@ class NodePipelineTests(unittest.TestCase):
             f.write(data)
 
     def test_a_damaged_node_is_left_out(self):
-        cleaner = self._cleaner(self._workdir())
+        cleaner = self._cleaner(self._workdir(), self.FEW)
         self._damage(cleaner, 'cereal')
         with self.assertLogs('sos_ui', level='INFO') as logs:
             _, tarballs = cleaner.execute()
         cleaner.finalize()
         self.assertEqual(cleaner.left_out, ['sosreport-cereal.tar.xz'])
-        self.assertEqual(len(tarballs), len(self.NODES) - 1)
+        self.assertEqual(len(tarballs), len(self.FEW) - 1)
         self.assertIn('the tarball is damaged', '\n'.join(logs.output))
         self._no_children_left()
+
+    def test_a_scanner_that_is_killed_fails_the_run(self):
+        scan = FileEngine.scan_arc_file
+
+        def killed(engine, path, found):
+            # as the OOM killer stops one, with a file in hand
+            if path.endswith('sosreport-cereal/var/log/messages'):
+                os._exit(9)
+            return scan(engine, path, found)
+
+        def gone(*_):
+            # before the parent hands it one
+            os._exit(9)
+
+        for name, patched in (('FileEngine.scan_arc_file', killed),
+                              ('collect.scan_worker', gone)):
+            cleaner = self._cleaner(self._workdir(), self.FEW)
+            with self.subTest(name=name), \
+                    mock.patch(f"sos.cleaner.engine.{name}", patched):
+                with self.assertRaises(CleanerFatalError) as err:
+                    cleaner.execute()
+                self.assertEqual(
+                    str(err.exception), 'a scanner exited with code 9; some '
+                                        'files were not scanned')
+                self.assertEqual(cleaner.results.completed_reports, [])
+            self._no_children_left()
 
     def test_a_damaged_node_is_left_out_of_a_dry_run(self):
         # no node is extracted: the stream alone can tell
         with mock.patch.object(SoSCleaner, 'dry_run', return_value=True,
                                new_callable=mock.PropertyMock):
-            cleaner = self._cleaner(self._workdir())
-            self._damage(cleaner, 'plague')
+            cleaner = self._cleaner(self._workdir(), self.FEW)
+            self._damage(cleaner, 'joey')
             with self.assertLogs('sos_ui', level='INFO') as logs, \
                     self.assertRaises(SystemExit) as stop:
                 cleaner.execute()
         self.assertEqual(stop.exception.code, 1)
-        self.assertEqual(cleaner.results.unscanned, ['sosreport-plague'])
+        self.assertEqual(cleaner.results.unscanned, ['sosreport-joey'])
         said = '\n'.join(logs.output)
         self.assertIn('the tarball is damaged', said)
-        self.assertIn('1 of 5 archives could not be scanned', said)
+        self.assertIn('1 of 3 archives could not be scanned', said)
         self._no_children_left()
 
     def test_two_nodes_extracted_and_jobs_workers_at_most(self):
@@ -845,7 +945,7 @@ class NodePipelineTests(unittest.TestCase):
 
         for step, opts in (('extract', {}), ('pack', {}),
                            ('pack', {'no_overlap': True})):
-            cleaner = self._cleaner(self._workdir(), **opts)
+            cleaner = self._cleaner(self._workdir(), self.FEW, **opts)
             with self.subTest(step=step, **opts), \
                     self._extracting(full(extract) if step == 'extract'
                                      else extract), \
@@ -865,7 +965,7 @@ class NodePipelineTests(unittest.TestCase):
             self._no_children_left()
 
     def test_what_an_extraction_logs_is_logged_by_the_parent(self):
-        cleaner = self._cleaner(self._workdir())
+        cleaner = self._cleaner(self._workdir(), self.FEW)
         text = 'mess with the best, hack'
         events = []
         heard = logging.Handler()
@@ -886,12 +986,12 @@ class NodePipelineTests(unittest.TestCase):
                 mock.patch.object(CollectScan, '_hide_bar', hide):
             _, tarballs = cleaner.execute()
         cleaner.finalize()
-        self.assertEqual(len(tarballs), len(self.NODES))
+        self.assertEqual(len(tarballs), len(self.FEW))
         said = [place for place, event in enumerate(events)
                 if event != 'hide'
                 and event.getMessage() == f"{text} the planet"]
         # once a node, by this process, with the progress bar out of the way
-        self.assertEqual(len(said), len(self.NODES))
+        self.assertEqual(len(said), len(self.FEW))
         for place in said:
             self.assertEqual(events[place].process, os.getpid())
             self.assertEqual(events[place - 1], 'hide')

@@ -8,6 +8,7 @@
 
 import ast
 import codecs
+import contextlib
 import errno
 import grp
 import json
@@ -27,7 +28,7 @@ import sos.utilities
 from sos.cleaner.archives.members import FIRST_USER_ID
 from sos.cleaner.exceptions import CleanerFatalError
 from sos.cleaner.archives import MANIFEST
-from sos.cleaner.engine import FileEngine
+from sos.cleaner.engine import TEMP_PREFIX, FileEngine, FilePart
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.mappings.ip_map import SoSIPMap
@@ -36,9 +37,11 @@ from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.mappings.username_map import SoSUsernameMap
-from sos.cleaner.engine.scan import SCAN, ScanResult
-from sos.cleaner.engine.pipeline import ArchiveRun
-from tests.unittests.cleaner_tests.cleaner_utils import _ArchiveFixture
+from sos.cleaner.engine.scan import (CERTIFICATE, FAILED, KEEP, SCAN,
+                                     FileAction, ScanResult)
+from sos.cleaner.engine.pipeline import ArchiveRun, archive_worker
+from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
+                                                         _big_log)
 
 
 class PassOneScanTests(_ArchiveFixture, unittest.TestCase):
@@ -897,3 +900,254 @@ class EnginePackageTests(unittest.TestCase):
                         (f"{package}/{name}", what) for what in imported
                         if what.startswith('sos.cleaner.engine'))
         self.assertEqual(found, [])
+
+
+def _audit_log(lines):
+    """An audit log whose records hold host names in their hex fields"""
+    return ''.join(
+        f"type=USER_CMD msg=audit(1700000000.{i:03d}:{i}): "
+        f"cmd={f'ping host{i % 5}.example.com'.encode().hex().upper()} "
+        f"addr=10.1.{i % 9}.{i % 199 + 1}\n" for i in range(lines)).encode()
+
+
+class SplitFileTests(_ArchiveFixture, unittest.TestCase):
+    """A large text file is cut in parts at the ends of its lines, which
+    the workers of either pass take side by side: what is written, the
+    maps and the counts are what cleaning it whole gives."""
+
+    LINES = 600
+
+    def _tree(self, odd_line=None):
+        workdir, root = self._fixture({
+            'etc/hosts': '10.9.9.9 crash-override.example.com\n',
+            'etc/motd': 'welcome\n'})
+        for name, content in (
+                ('var/log/messages', _big_log(self.LINES, odd_line)),
+                ('var/log/remote/zero-cool.example.com', _big_log(300)),
+                ('var/log/audit/audit.log', _audit_log(400))):
+            os.makedirs(os.path.dirname(join(root, name)), exist_ok=True)
+            with open(join(root, name), 'wb') as f:
+                f.write(content)
+        return workdir, root
+
+    def _clean(self, workdir, root, limit=None):
+        """Clean a copy of ``root`` with four jobs, its files larger than
+        ``limit`` cut in parts, or none; return the cleaner, the copy, and
+        each pass's work."""
+        label = f"cut-{limit}"
+        copy = join(workdir, label, os.path.basename(root))
+        shutil.copytree(root, copy, symlinks=True)
+        cleaner = self._cleaner(join(workdir, f"run-{label}"), jobs=4,
+                                start=True)
+        cleaner.generate_parser_item_regexes()
+        plans = []
+        plan_work = FileEngine.plan_work
+
+        def planned(engine, *args):
+            plans.append(plan_work(engine, *args))
+            return plans[-1]
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(FileEngine, 'plan_work', planned))
+            if limit is not None:
+                stack.enter_context(mock.patch(
+                    'sos.cleaner.engine.split_limit', return_value=limit))
+            archive = DataDirArchive(copy, cleaner.tmpdir, False,
+                                     'obfuscate')
+            archive.engine.parsers = cleaner.parsers
+            cleaner.results.completed_reports = []
+            cleaner.clean_archives([archive], 1)
+        return cleaner, copy, plans
+
+    @staticmethod
+    def _written(cleaner, copy):
+        files = {}
+        for dirname, _, names in os.walk(copy):
+            for name in names:
+                with open(join(dirname, name), 'rb') as f:
+                    files[os.path.relpath(join(dirname, name), copy)] = \
+                        f.read()
+        section = cleaner.cleaner_md.add_section.return_value
+        counts = [call.args for call in section.add_field.call_args_list
+                  if call.args[0] in ('files_obfuscated',
+                                      'total_substitutions',
+                                      'pass_two_misses')]
+        return (files, cleaner.rounds.mapping_dict(), counts,
+                cleaner.results.missed, cleaner.results.failed_files)
+
+    @staticmethod
+    def _cut(plans):
+        """Whether each pass took var/log/messages in parts"""
+        return [any(isinstance(work[0], FilePart) and
+                    work[0].path.endswith('var/log/messages')
+                    for work in plan) for plan in plans]
+
+    def test_a_file_cleaned_in_parts_is_written_as_it_is_whole(self):
+        workdir, root = self._tree()
+        whole, whole_copy, plans = self._clean(workdir, root)
+        self.assertEqual(self._cut(plans), [False, False])
+        cut, cut_copy, plans = self._clean(workdir, root, limit=2048)
+        self.assertEqual(self._cut(plans), [True, True])
+        written = self._written(cut, cut_copy)
+        self.assertEqual(written, self._written(whole, whole_copy))
+        files = written[0]
+        self.assertTrue(any(isinstance(work[0], FilePart) and
+                            work[0].path.endswith('zero-cool.example.com')
+                            for work in plans[1]))
+        self.assertEqual(
+            len([name for name in files if 'var/log/remote/' in name]), 1)
+        self.assertFalse([name for name in files if 'example.com' in name])
+        self.assertNotIn(b'example.com', files['var/log/messages'])
+        self.assertNotIn(b'52:54:00', files['var/log/messages'])
+        self.assertIn(b'\xff\xfe raw', files['var/log/messages'])
+        # example.com, in the hex of the records
+        self.assertNotIn(b'6578616D706C652E636F6D',
+                         files['var/log/audit/audit.log'])
+        self.assertFalse([name for name in files
+                          if '.sos-clean-' in name])
+
+    def test_a_file_a_part_fails_on_is_removed_as_a_whole_one_is(self):
+        workdir, root = self._tree(odd_line=self.LINES // 2 + 1)
+        obfuscate_line = FileEngine.obfuscate_line
+
+        def failing(engine, line, parsers=None):
+            if 'davinci' in line:
+                raise RuntimeError('garbage')
+            return obfuscate_line(engine, line, parsers)
+
+        runs = []
+        with mock.patch.object(FileEngine, 'obfuscate_line', failing):
+            for limit in (None, 2048):
+                cleaner, copy, plans = self._clean(workdir, root, limit)
+                runs.append(self._written(cleaner, copy))
+        self.assertEqual(self._cut(plans), [True, True])
+        self.assertEqual(runs[1], runs[0])
+        files, _, _, _, failed = runs[1]
+        self.assertEqual(failed, ['var/log/messages'])
+        self.assertNotIn('var/log/messages', files)
+        self.assertIn('var/log/audit/audit.log', files)
+        self.assertFalse([name for name in files
+                          if '.sos-clean-' in name])
+
+    def test_a_file_pass_one_fails_on_in_a_part_is_removed(self):
+        workdir, root = self._tree(odd_line=self.LINES // 2 + 1)
+        scan_lines = FileEngine._scan_lines
+
+        def failing(lines, parsers, rel_name, result):
+            lines = list(lines)
+            if any('davinci' in line for line in lines):
+                raise RuntimeError('garbage')
+            return scan_lines(lines, parsers, rel_name, result)
+
+        runs = []
+        with mock.patch.object(FileEngine, '_scan_lines',
+                               staticmethod(failing)):
+            for limit in (None, 2048):
+                cleaner, copy, plans = self._clean(workdir, root, limit)
+                runs.append(self._written(cleaner, copy))
+        self.assertEqual(self._cut(plans), [True, False])
+        self.assertEqual(runs[1], runs[0])
+        self.assertEqual(runs[1][4], ['var/log/messages'])
+        self.assertNotIn('var/log/messages', runs[1][0])
+
+    def _parts(self, workdir, root):
+        engine = DataDirArchive(root, workdir, False, 'obfuscate').engine
+        engine.archive.extract()
+        cleaner = self._cleaner(join(workdir, 'run'), jobs=2, start=True)
+        engine.parsers = cleaner.parsers
+        return engine, engine.cut(join(root, 'var/log/messages'), 2)
+
+    @staticmethod
+    def _copies(root):
+        return [name for _, _, names in os.walk(root) for name in names
+                if name.startswith(TEMP_PREFIX)]
+
+    def test_a_part_stopped_part_way_leaves_no_copy(self):
+        workdir, root = self._tree()
+        engine, parts = self._parts(workdir, root)
+        with mock.patch.object(FileEngine, '_clean_lines',
+                               side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                engine.obfuscate_part(parts[0])
+        self.assertEqual(self._copies(root), [])
+
+    def test_a_worker_that_stops_removes_the_parts_it_wrote(self):
+        for stop, stops in ((KeyboardInterrupt(), None),
+                            (CleanerFatalError('disk full'), SystemExit)):
+            with self.subTest(stop=type(stop).__name__):
+                workdir, root = self._tree()
+                engine, parts = self._parts(workdir, root)
+                self.addCleanup(
+                    lambda parsers=engine.parsers: [
+                        p.mapping.thaw() for p in parsers])
+                pool = mock.Mock(archive=engine.archive, task='obfuscate')
+                # the first part is written, then the worker is stopped
+                pool.next_file.side_effect = [(parts[0], 1), stop]
+                with contextlib.ExitStack() as stack:
+                    if stops:
+                        stack.enter_context(self.assertRaises(stops))
+                    archive_worker(pool)
+                pool.send.assert_not_called()
+                self.assertEqual(self._copies(root), [])
+
+    def test_a_file_is_cut_at_the_ends_of_its_lines(self):
+        workdir, root = self._tree()
+        engine = DataDirArchive(root, workdir, False, 'obfuscate').engine
+        engine.archive.extract()
+        engine.parsers = self._cleaner(join(workdir, 'run')).parsers
+        path = join(root, 'var/log/messages')
+        with open(path, 'rb') as f:
+            data = f.read()
+        parts = engine.cut(path, 3)
+        self.assertEqual([part.index for part in parts], [0, 1, 2])
+        self.assertEqual((parts[0].start, parts[-1].end), (0, len(data)))
+        for before, after in zip(parts, parts[1:]):
+            self.assertEqual(before.end, after.start)
+            self.assertEqual(data[after.start - 1:after.start], b'\n')
+        self.assertEqual({part.count for part in parts}, {3})
+        # as many as it has ends of lines
+        for name, content in (('few', b'a\nb'), ('none', b'abc' * 100),
+                              ('utf16', codecs.BOM_UTF16_LE +
+                               'a\nb\nc\n'.encode('utf-16-le'))):
+            with open(join(root, name), 'wb') as f:
+                f.write(content)
+        self.assertEqual(len(engine.cut(join(root, 'few'), 5)), 2)
+        self.assertIsNone(engine.cut(join(root, 'none'), 2))
+        self.assertIsNone(engine.cut(join(root, 'utf16'), 2))
+        # only a file every parser that cleans it cleans in full
+        for action in (FileAction(SCAN, ('ip_map',), ('hostname_map',)),
+                       FileAction(CERTIFICATE, ('ip_map',)),
+                       FileAction(KEEP, ())):
+            with self.subTest(action=action):
+                self.assertIsNone(engine.cut(path, 3, action))
+
+    def test_the_items_of_parts_are_put_at_the_lines_of_their_file(self):
+        parts = [FilePart('f', 'f', index, 2, 0, 0,
+                          FileAction(SCAN, ('ip_map',)))
+                 for index in range(2)]
+        first = ScanResult()
+        first.add('ip_map', '10.0.0.1', ('f', 3, 0))
+        second = ScanResult()
+        second.add('ip_map', '10.0.0.2', ('f', 1, 5))
+        second.add('ip_map', '10.0.0.1', ('f', 2, 0))
+        workers = [ScanResult(), ScanResult()]
+        workers[0].add_part(parts[1], 'f', 4, second)
+        workers[1].add_part(parts[0], 'f', 10, first)
+        result = ScanResult()
+        for worker in workers:
+            result.merge(worker)
+        result.join_parts()
+        self.assertEqual(result.items['ip_map'],
+                         {'10.0.0.1': ('f', 3, 0), '10.0.0.2': ('f', 11, 5)})
+        self.assertEqual(result.parts, {})
+        # a part pass one failed on, or one missing, fails the file
+        failed = ScanResult()
+        failed.add_part(parts[0], 'f', 10, first)
+        failed.add_part(parts[1], 'f', None, None)
+        missing = ScanResult()
+        missing.add_part(parts[1], 'f', 4, second)
+        for result in (failed, missing):
+            result.join_parts()
+            self.assertEqual(result.files['f'].action, FAILED)
+            self.assertNotIn('ip_map', result.items)

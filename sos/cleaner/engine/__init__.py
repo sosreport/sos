@@ -19,17 +19,20 @@ content hold, and its content and name cleaned."""
 
 import codecs
 import contextlib
+import io
 import os
 import shlex
 import shutil
 import tempfile
+
+from collections import namedtuple
 
 from sos.cleaner.engine.audit import (hex_fields, is_audit_log,
                                       rewrite_hex_fields)
 from sos.cleaner.mappings import LineTokens
 from sos.cleaner.engine.scan import (CERTIFICATE, CLEANED, FAILED, KEEP,
                                      PACKED, REMOVE, SCAN, SKIP, SYMLINK,
-                                     UNPARSED, FileAction)
+                                     UNPARSED, FileAction, ScanResult)
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
 from sos.utilities import (file_is_binary, sos_get_command_output,
                            file_is_certificate)
@@ -40,6 +43,74 @@ _BOMS = (
     (codecs.BOM_UTF32_LE, 'utf-32-le'), (codecs.BOM_UTF32_BE, 'utf-32-be'),
     (codecs.BOM_UTF16_LE, 'utf-16-le'), (codecs.BOM_UTF16_BE, 'utf-16-be'),
 )
+
+
+# a text file larger than this, or than an even share of the files of its
+# pass per job where that is larger, is cleaned in parts, see
+# FileEngine.plan_work()
+SPLIT_SIZE = 64 * 1024 * 1024
+# the cleaned copies written beside the files being cleaned, named for the
+# process that started the run, so that what a stopped run left in a
+# directory target is known for its own, see FileEngine.remove_temps()
+TEMP_PREFIX = f'.sos-clean-{os.getpid()}-'
+# how much is read at a time for the end of the line a cut falls in
+_CUT_READ = 64 * 1024
+
+FilePart = namedtuple('FilePart', ('path', 'key', 'index', 'count', 'start',
+                                   'end', 'action', 'read'),
+                      defaults=(None,))
+FilePart.__doc__ = """One of the ``count`` parts of the file at ``path``
+that ``FileEngine.cut()`` made, whose workers' results are put together
+by ``key``: its lines from byte ``start`` up to ``end``, as pass one
+classified the file, ``action``. A part is read from ``read`` if given, as
+a link to the file in a scanner's scratch directory, else from ``path``.
+"""
+
+PartWritten = namedtuple('PartWritten', ('part', 'temp', 'subs', 'changed',
+                                         'error'))
+PartWritten.__doc__ = """What pass two made of a ``FilePart``: the file it
+was written to, ``temp``, the matches it found, whether a line of it
+changed, and if it could not be cleaned, why, with no file written."""
+
+
+def split_limit(total, jobs):
+    """The size above which a text file of a pass over ``total`` bytes of
+    files with ``jobs`` workers is cut in parts, see ``SPLIT_SIZE``."""
+    return max(SPLIT_SIZE, total // max(jobs, 1))
+
+
+class _Slice(io.RawIOBase):
+    """The bytes of a file from ``start`` up to ``end``, read as a file"""
+
+    def __init__(self, path, start, end):
+        super().__init__()
+        # pylint: disable=consider-using-with
+        self._file = open(path, 'rb')
+        self._file.seek(start)
+        self._left = end - start
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if self._left <= 0:
+            return 0
+        got = self._file.readinto(memoryview(buffer)[:self._left])
+        self._left -= got
+        return got
+
+    def close(self):
+        self._file.close()
+        super().close()
+
+
+def open_part(part, encoding, errors, newline=None):
+    """The lines of ``part``, a ``FilePart``, read as text as the whole
+    file would be from where the part starts."""
+    return io.TextIOWrapper(
+        io.BufferedReader(_Slice(part.read or part.path, part.start,
+                                 part.end)),
+        encoding=encoding, errors=errors, newline=newline)
 
 
 def text_encoding(filename):
@@ -346,40 +417,62 @@ class FileEngine():
         :returns:   The number of matches the parsers found
         :rtype:     ``int``
         """
-        subs = 0
-        changed = False
         encoding = text_encoding(filename)
         errors = 'surrogateescape' if encoding == 'utf-8' else 'strict'
-        # pylint: disable=consider-using-with
-        cleaned = tempfile.NamedTemporaryFile(
-            mode='w', encoding=encoding, errors=errors, newline='',
-            dir=os.path.dirname(filename), prefix='.sos-clean-', delete=False)
+        cleaned = self._cleaned_copy(filename, encoding, errors)
         try:
             with cleaned, open(filename, 'r', encoding=encoding,
                                errors=errors, newline='') as raw:
-                for line in raw:
-                    new_line, cnt = self.obfuscate_line(line, parsers)
-                    if audit:
-                        new_line, more = rewrite_hex_fields(
-                            new_line,
-                            lambda part: self.obfuscate_line(part, parsers))
-                        cnt += more
-                    subs += cnt
-                    changed = changed or new_line != line
-                    cleaned.write(new_line)
+                subs, changed = self._clean_lines(raw, cleaned, parsers,
+                                                  audit)
             if changed:
-                was = os.stat(filename)
-                shutil.copystat(filename, cleaned.name)
-                try:
-                    os.chown(cleaned.name, was.st_uid, was.st_gid)
-                except OSError:
-                    # without root the copy stays ours, as the file was
-                    pass
-                os.replace(cleaned.name, filename)
+                self._put_in_place(cleaned.name, filename)
         finally:
             if os.path.exists(cleaned.name):
                 os.remove(cleaned.name)
         return subs
+
+    @staticmethod
+    def _cleaned_copy(filename, encoding, errors):
+        """A new file beside ``filename`` to write its cleaned lines to"""
+        # pylint: disable=consider-using-with
+        return tempfile.NamedTemporaryFile(
+            mode='w', encoding=encoding, errors=errors, newline='',
+            dir=os.path.dirname(filename), prefix=TEMP_PREFIX, delete=False)
+
+    def _clean_lines(self, raw, cleaned, parsers, audit):
+        """Write each line of ``raw`` to ``cleaned`` as ``parsers`` clean
+        it, see ``_rewrite_file()``.
+
+        :returns:   The number of matches, and whether a line changed
+        :rtype:     ``tuple``
+        """
+        subs = 0
+        changed = False
+        for line in raw:
+            new_line, cnt = self.obfuscate_line(line, parsers)
+            if audit:
+                new_line, more = rewrite_hex_fields(
+                    new_line,
+                    lambda part: self.obfuscate_line(part, parsers))
+                cnt += more
+            subs += cnt
+            changed = changed or new_line != line
+            cleaned.write(new_line)
+        return subs, changed
+
+    @staticmethod
+    def _put_in_place(cleaned, filename):
+        """Have the cleaned copy at ``cleaned`` take the place of
+        ``filename`` in one step, with its modes, times and owners."""
+        was = os.stat(filename)
+        shutil.copystat(filename, cleaned)
+        try:
+            os.chown(cleaned, was.st_uid, was.st_gid)
+        except OSError:
+            # without root the copy stays ours, as the file was
+            pass
+        os.replace(cleaned, filename)
 
     def _drop_failed_file(self, filename, rel_name, err):
         """Remove a file that could not be obfuscated, in whatever state
@@ -450,7 +543,13 @@ class FileEngine():
 
     @staticmethod
     def _scan_lines(lines, parsers, rel_name, result):
+        """Record the items each of ``lines`` holds for ``parsers``.
+
+        :returns:   How many lines there are
+        :rtype:     ``int``
+        """
         audit = is_audit_log(rel_name)
+        lineno = 0
         for lineno, line in enumerate(lines, start=1):
             if not line.strip():
                 continue
@@ -464,6 +563,7 @@ class FileEngine():
                         result.add(parser.map_file_key, item,
                                    (rel_name, lineno, at + column),
                                    parser.match_kind(text, column))
+        return lineno
 
     def scan_name(self, name, rel_name, result, column=0):
         """Record the items in a name that renaming it would allocate. A
@@ -480,6 +580,247 @@ class FileEngine():
                 result.add(parser.map_file_key, item,
                            (rel_name, 0, column + col),
                            parser.match_kind(name, col))
+
+    def _rel(self, filename):
+        return os.path.relpath(filename, start=self.archive.extracted_path)
+
+    def cut(self, filename, count, action=None, key=None):
+        """``filename`` cut at the ends of lines into ``count`` parts of
+        about one size, which the workers of either pass clean side by
+        side, see ``scan_part()`` and ``obfuscate_part()``: no parser
+        carries anything from one line to the next. Only a file in UTF-8
+        that every parser cleaning it cleans in full is cut.
+
+        :param action:  Pass one's classification of the file; it is
+                        classified if not given
+        :type action:   ``FileAction``
+
+        :param key:     What its parts' results are put together by; its
+                        path if not given
+
+        :returns:   The parts, or None for a file not to cut, as one that
+                    holds too few ends of lines
+        :rtype:     ``list`` of ``FilePart``
+        """
+        if action is None:
+            action = self.classify_file(filename)
+        if action.action != SCAN or action.lookups or \
+                text_encoding(filename) != 'utf-8':
+            return None
+        size = os.path.getsize(filename)
+        starts = [0]
+        with open(filename, 'rb') as raw:
+            for number in range(1, count):
+                at = max(size * number // count, starts[-1])
+                raw.seek(at)
+                cut = None
+                while cut is None:
+                    block = raw.read(_CUT_READ)
+                    if not block:
+                        break
+                    end = block.find(b'\n')
+                    if end >= 0:
+                        cut = at + end + 1
+                    at += len(block)
+                if cut is None or cut >= size:
+                    break
+                starts.append(cut)
+        if len(starts) < 2:
+            return None
+        ends = starts[1:] + [size]
+        return [FilePart(filename, filename if key is None else key, index,
+                         len(starts), start, end, action)
+                for index, (start, end) in enumerate(zip(starts, ends))]
+
+    def plan_work(self, files, jobs, actions=None):
+        """The work of either pass over ``files``: each file as it is, but
+        a text file larger than ``split_limit()`` in parts, see ``cut()``,
+        as many as that size takes up to ``jobs``. The work is given as
+        files are, ``(path or FilePart, size)``, largest first.
+
+        :param files:   ``(path, size)`` of each file
+        :type files:    ``list``
+
+        :param actions: Pass one's classification of each file, by its
+                        path in the archive, for pass two
+        :type actions:  ``dict``
+
+        :raises CleanerFatalError: if the system fails a file's read
+        """
+        limit = split_limit(sum(size for _, size in files), jobs)
+        work = []
+        for path, size in files:
+            parts = None
+            action = None
+            if actions is not None:
+                action = actions.get(self._rel(path))
+            if jobs > 1 and size > limit and (actions is None or action):
+                try:
+                    parts = self.cut(path, min(jobs, -(-size // limit)),
+                                     action)
+                except Exception as err:
+                    if system_failure(err):
+                        raise CleanerFatalError(
+                            f"'{self._rel(path)}' could not be read: "
+                            f"{err!r}") from err
+                    # the file is taken whole, by a worker that says why
+                    # it cannot be
+            if parts:
+                work.extend((part, part.end - part.start) for part in parts)
+            else:
+                work.append((path, size))
+        work.sort(key=lambda item: item[1], reverse=True)
+        return work
+
+    def scan_part(self, part, result):
+        """Pass one over one part of a file, a ``FilePart``, as
+        ``scan_arc_file()`` goes over a whole one: its lines are recorded
+        apart, see ``ScanResult.add_part()``. The first part records the
+        file's classification and the items of its name.
+        """
+        rel_name = self._rel(part.path)
+        try:
+            if part.index == 0:
+                result.files[rel_name] = part.action
+                self.scan_name(os.path.basename(rel_name), rel_name, result)
+            found = ScanResult()
+            with open_part(part, 'utf-8', 'replace') as content:
+                lines = self._scan_lines(
+                    content, self._cleaning_parsers(part.action), rel_name,
+                    found)
+            result.add_part(part, rel_name, lines, found)
+        except CleanerFatalError:
+            raise
+        except Exception as err:
+            if system_failure(err):
+                raise CleanerFatalError(
+                    f"'{rel_name}' could not be scanned: {err!r}") from err
+            self.archive.log_info(f"'{rel_name}' could not be scanned and "
+                                  f"is to be removed: {err}")
+            result.add_part(part, rel_name, None, None)
+
+    def obfuscate_part(self, part):
+        """Pass two over one part of a file, a ``FilePart``, written to a
+        file of its own beside it, for ``join_parts()``: a part this fails
+        for is left out, and its file removed then.
+
+        :rtype:     ``PartWritten``
+
+        :raises CleanerFatalError: if the system fails the part
+        """
+        rel_name = self._rel(part.path)
+        self.archive.log_debug(
+            f"    pid={os.getpid()}: obfuscating part {part.index + 1} of "
+            f"{part.count} of {part.path}")
+        self.set_miss_context(rel_name)
+        cleaned = None
+        try:
+            cleaned = self._cleaned_copy(part.path, 'utf-8',
+                                         'surrogateescape')
+            with cleaned, open_part(part, 'utf-8', 'surrogateescape',
+                                    newline='') as raw:
+                subs, changed = self._clean_lines(
+                    raw, cleaned, self._cleaning_parsers(part.action),
+                    is_audit_log(rel_name))
+        except Exception as err:
+            if cleaned is not None:
+                os.remove(cleaned.name)
+            if isinstance(err, CleanerFatalError):
+                raise
+            if system_failure(err):
+                raise CleanerFatalError(
+                    f"'{rel_name}' could not be obfuscated: {err!r}"
+                ) from err
+            return PartWritten(part, None, 0, False, str(err))
+        except BaseException:
+            # a Ctrl-C
+            if cleaned is not None and os.path.exists(cleaned.name):
+                os.remove(cleaned.name)
+            raise
+        return PartWritten(part, cleaned.name, subs, changed, None)
+
+    @staticmethod
+    def drop_parts(written):
+        """Remove the files ``obfuscate_part()`` wrote ``written`` to, for a
+        worker that stops before it hands them on."""
+        for done in written:
+            if done.temp is not None and os.path.exists(done.temp):
+                os.remove(done.temp)
+
+    def remove_temps(self):
+        """Remove the cleaned copies, see ``TEMP_PREFIX``, that a run
+        stopped part way left in the archive: those of the files being
+        rewritten, and the parts no one put together.
+
+        :returns:   How many were removed
+        :rtype:     ``int``
+        """
+        removed = 0
+        for dirname, _, names in os.walk(self.archive.extracted_path):
+            for name in names:
+                if name.startswith(TEMP_PREFIX):
+                    os.remove(os.path.join(dirname, name))
+                    removed += 1
+        return removed
+
+    def join_parts(self, written):
+        """Put each file whose parts pass two cleaned, see
+        ``obfuscate_part()``, together in its place as ``_rewrite_file()``
+        writes a whole one, and give it its name as
+        ``obfuscate_arc_file()`` does. A file a part failed on is removed.
+        The parent runs this after the workers, with the maps frozen.
+
+        :param written: What each worker's parts gave
+        :type written:  ``list`` of ``PartWritten``
+
+        :returns:   How many files had matches, and how many matches
+        :rtype:     ``tuple``
+
+        :raises CleanerFatalError: if a file can be neither put together
+                                   nor removed
+        """
+        by_file = {}
+        for done in written:
+            by_file.setdefault(done.part.key, []).append(done)
+        changed_files = total = 0
+        for done in sorted(by_file.values(), key=lambda d: d[0].part.path):
+            done.sort(key=lambda d: d.part.index)
+            filename = done[0].part.path
+            rel_name = self._rel(filename)
+            temps = [d.temp for d in done if d.temp is not None]
+            error = next((d.error for d in done if d.error is not None),
+                         None)
+            if error is None and len(done) < done[0].part.count:
+                error = 'a part of it was not cleaned'
+            try:
+                if error is None and any(d.changed for d in done):
+                    with open(temps[0], 'ab') as whole:
+                        for temp in temps[1:]:
+                            with open(temp, 'rb') as rest:
+                                shutil.copyfileobj(rest, whole)
+                            os.remove(temp)
+                    self._put_in_place(temps[0], filename)
+            except Exception as err:
+                error = err
+            finally:
+                for temp in temps:
+                    if os.path.exists(temp):
+                        os.remove(temp)
+            if error is not None:
+                self._drop_failed_file(filename, rel_name, error)
+                continue
+            subs = sum(d.subs for d in done)
+            if subs:
+                changed_files += 1
+                total += subs
+            try:
+                self.set_miss_context(rel_name)
+                self.obfuscate_filename(rel_name, filename)
+            except CleanerFatalError:
+                raise
+            except Exception as err:
+                self._drop_failed_file(filename, rel_name, err)
+        return changed_files, total
 
     def certificate_to_text(self, fname):
         """Convert a certificate to text. This is used when cleaner encounters

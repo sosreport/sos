@@ -89,6 +89,29 @@ def no_prefix_length(item, _kind=None):
     return '/' not in item
 
 
+class _ItemRegexes(dict):
+    """A token-lookup map's regex of each item, compiled the first time a
+    line holds the item rather than for every item a map loads.
+
+    :param items:   The items the map has regexes for
+    :type items:    ``set``
+
+    :param make:    Compiles the regex of an item
+    :type make:     callable
+    """
+
+    def __init__(self, items, make):
+        super().__init__()
+        self._items = items
+        self._make = make
+
+    def __missing__(self, item):
+        if item not in self._items:
+            raise KeyError(item)
+        regex = self[item] = self._make(item)
+        return regex
+
+
 class OccupiedRanges():
     """For the address maps: the integer ranges of fake addresses taken,
     kept in ``self._occupied`` as sorted ``(start, end)`` pairs that never
@@ -774,11 +797,11 @@ class SoSMap():
             # from scratch every time we add something like we would do if we
             # tracked/saved the item and the Pattern() object in a dict or in
             # the set above
-            _reg = self.get_regex_result(item)
             if self.use_token_lookup:
-                self._regex_dict[item] = _reg
+                # its regex is compiled when a line first holds it
                 self._file_token_item(item)
             else:
+                _reg = self.get_regex_result(item)
                 self.compiled_regexes.append((item, _reg))
                 self.compiled_regexes.sort(
                     key=lambda x: len(x[0]), reverse=True)
@@ -788,9 +811,8 @@ class SoSMap():
         keys = sorted(self._regexes_made, key=len, reverse=True)
         if self.use_token_lookup:
             if not only_search:
-                self._regex_dict = {
-                    item: self.get_regex_result(item) for item in keys
-                }
+                self._regex_dict = _ItemRegexes(self._regexes_made,
+                                                self.get_regex_result)
             self._simple_tokens = set()
             self._complex_items = []
             self._complex_index = {}
