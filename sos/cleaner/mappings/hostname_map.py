@@ -10,15 +10,37 @@
 
 import re
 
-from sos.cleaner.mappings import SoSMap
+from sos.cleaner.mappings import ESCAPE_END, SoSMap
+
+# the domains of vendors and public projects, whose hosts a report names as
+# any report would: the preppers seed none, and a name under one is never
+# taken for a host's for being under a domain of one label
+VENDOR_DOMAINS = (
+    'almalinux.org',
+    'canonical.com',
+    'centos.org',
+    'debian.org',
+    'fedoraproject.org',
+    # Google Cloud's own services, as its metadata server
+    'google.internal',
+    'opensuse.org',
+    'oracle.com',
+    'redhat.com',
+    'redhat.io',
+    'rockylinux.org',
+    'suse.com',
+    'ubuntu.com',
+)
 
 
-def _is_domain(item):
-    return item.count('.') == 1
+def _is_domain(item, kind=None):
+    """Whether a candidate is taken as a domain: one of two labels, or one
+    a wildcard stands under, see ``SoSHostnameParser.match_kind()``"""
+    return kind == 'wildcard' or item.count('.') == 1
 
 
-def _not_domain(item):
-    return item.count('.') != 1
+def _not_domain(item, kind=None):
+    return not _is_domain(item, kind)
 
 
 class SoSHostnameMap(SoSMap):
@@ -93,7 +115,7 @@ class SoSHostnameMap(SoSMap):
     ))
 
     # single labels no site's own domain is: public and reserved top-level
-    # domains, of which every country's has two letters
+    # domains, of which every country's has two letters, see add_domain()
     public_labels = frozenset((
         'arpa', 'biz', 'com', 'edu', 'gov', 'info', 'int', 'local',
         'localdomain', 'localhost', 'mil', 'net', 'org'))
@@ -106,9 +128,8 @@ class SoSHostnameMap(SoSMap):
     # made the parser linear in the number of hosts and dominated the
     # wall-clock on archives with thousands of them
     use_token_lookup = True
-    strict_token_lookup = True
-    # after the addresses: names with two labels, domains, first, then the
-    # rest by length, so that a name precedes every longer name holding it
+    # after the addresses: domains first, then the rest by length, so that
+    # a name precedes every longer name holding it
     allocation_steps = ((50, _is_domain, None), (60, _not_domain, len))
 
     def __init__(self, *args, **kwargs):
@@ -166,10 +187,34 @@ class SoSHostnameMap(SoSMap):
         return value.lower()
 
     def add_item(self, item, kind=None):
-        """A domain is loaded whole, see ``add_domain()``."""
+        """A domain is loaded whole, see ``add_domain()``, and a name a
+        wildcard stands under is a domain too, see ``add_wildcard()``.
+        """
         if kind == 'domain':
             return self.add_domain(item)
+        if kind == 'wildcard':
+            return self.add_wildcard(item)
         return super().add_item(item, kind)
+
+    def add_wildcard(self, name):
+        """Give ``name``, which a wildcard stands under, as
+        'apps.example.com' in '*.apps.example.com', its value as a domain,
+        so that the wildcard and the hosts under the name are written under
+        it. A name of a host is still one: its first label is made a host's
+        short name, as for any name in a domain, so that 'razorblade'
+        alone in a log is replaced where 'razorblade.example.com' has a
+        wildcard under it.
+
+        :returns:   Its value
+        :rtype:     ``str``
+        """
+        labels = name.lower().split('.')
+        new = self.known(name) is None and \
+            '.'.join(labels[:-1]) not in self._domains
+        value = self.add_domain(name)
+        if new and len(labels) > 2 and len(labels[0]) > 2:
+            self.sanitize_short_name(labels[0])
+        return value
 
     def add_domain(self, domain):
         """Give ``domain``, a domain the report's configuration names, its
@@ -182,8 +227,13 @@ class SoSHostnameMap(SoSMap):
         :type domain:   ``str``
 
         A domain of one label, as 'lan', has no value: it is kept, as a
-        top-level domain is, and a name under it, as 'razorblade.lan', is
-        given one as a name in a domain. The word alone is not replaced.
+        top-level domain is, and a name of two labels under it, as
+        'razorblade.lan', is a host's, 'host3.lan', whose short name is
+        replaced as any other host's. The word alone is not replaced, nor
+        a name under it that a setting is, as Java's 'java.home=', or that
+        a file name holds, as 'razorblade.lan.bak', nor one under a vendor
+        domain, as 'metadata.google.internal'. It is saved in the mapping
+        file, see ``export_section()``.
 
         :returns:       Its value, or ``domain`` when it has no two labels
         :rtype:         ``str``
@@ -191,7 +241,7 @@ class SoSHostnameMap(SoSMap):
         domain = domain.rstrip('.')
         if '.' not in domain:
             label = domain.lower()
-            if self._label_re.fullmatch(label) and \
+            if len(label) > 2 and self._label_re.fullmatch(label) and \
                     label not in self.public_labels:
                 self._single_labels.add(label)
             return domain
@@ -276,13 +326,15 @@ class SoSHostnameMap(SoSMap):
             # Enhanced word boundary: also split on escape sequences
             # Reuse strict lookbehind from base class _apply_word_boundaries
             lookbehind = (r'(?:(?<=%[0-9a-fA-F]{2})|(?<=#[0-9]{3})|'
-                          r'(?<=[\[0-9;][0-9]m)|(?<![a-z0-9]))')
+                          rf'(?<=[\[0-9;][0-9]m)|{ESCAPE_END}|'
+                          r'(?<![a-z0-9]))')
             # Use negative lookahead (hostname-specific) to ensure we don't
             # match partial hostnames, stricter than base class
             lookahead = r'(?![a-z0-9])'
             return rf'{lookbehind}{item}{lookahead}'
-        # Original hostname behavior: negative lookahead on both sides
-        return rf'(?<![a-z0-9]){item}(?![a-z0-9])'
+        # Original hostname behavior: negative lookahead on both sides, or
+        # an escape's end before it, see ESCAPE_END
+        return rf'(?:(?<![a-z0-9])|{ESCAPE_END}){item}(?![a-z0-9])'
 
     # what a name is written with in place of its dots: as a file or
     # resource name, 'gibson_example_com' or 'gibson-example-com', and
@@ -385,16 +437,34 @@ class SoSHostnameMap(SoSMap):
         mapping file section, so that names under a loaded domain are found
         and the counters continue where the file left them.
         """
+        for label in (section or {}).get('single_labels', []):
+            self.add_domain(label)
         for item, value in entries.items():
             self.insert_to_dataset(item, value)
             self._learn_entry(item.lower(), value.lower())
         self.set_initial_counts()
+
+    def export_section(self):
+        """The section, with the domains of one label the map holds, which
+        no entry gives: those of the names under them are their hosts'.
+        """
+        section = super().export_section()
+        if self._single_labels:
+            section['single_labels'] = sorted(self._single_labels)
+        return section
 
     def _learn_entry(self, item, value):
         labels = item.split('.')
         if len(labels) == 1:
             if self._host_re.match(value):
                 self.hosts[item] = value
+            return
+        if len(labels) == 2 and value.endswith(f".{labels[1]}") and \
+                self._host_value_re.match(value):
+            # a host under a domain of one label
+            self._single_labels.add(labels[1])
+            if self._host_re.match(value.split('.')[0]):
+                self.hosts[labels[0]] = value.split('.')[0]
             return
         match = self._domain_value_re.match(value)
         if match:
@@ -440,9 +510,36 @@ class SoSHostnameMap(SoSMap):
             return domain in self.hosts
         return self._under_loaded_domain(domain)
 
-    def _under_loaded_domain(self, name):
+    def _under_single_label(self, labels, tld):
+        """Whether the name of ``labels`` then ``tld``, in lower case, is
+        under a loaded domain of one label, see ``add_domain()``, and not
+        under a vendor's. 'www.lan' names no host.
+        """
+        if tld not in self._single_labels or not labels or \
+                not all(labels):
+            return False
+        if len(labels) == 1 and labels[0] in self.skip_keys:
+            return False
+        return not any(
+            '.'.join(labels[start:] + [tld]) in VENDOR_DOMAINS
+            for start in range(len(labels)))
+
+    def single_label_name(self, item):
+        """Whether ``item``, a match, is no name the map knows and is
+        taken for one only for being under a domain of one label, see
+        ``add_domain()``.
+        """
+        _, item, _ = self._strip_edges(item)
+        lowered = item.lower()
+        if self.known(lowered) is not None or \
+                self._under_loaded_domain(lowered, single=False):
+            return False
+        labels = lowered.split('.')
+        return self._under_single_label(labels[:-1], labels[-1])
+
+    def _under_loaded_domain(self, name, single=True):
         """Check if ``name``, in lower case, is a loaded domain or a name
-        under one.
+        under one, or, if ``single``, a name under a domain of one label.
 
         The labels before the last must end, on a label boundary, with a
         loaded domain, so that 'us-acentos.map.gz' does not match a loaded
@@ -453,7 +550,7 @@ class SoSHostnameMap(SoSMap):
         """
         labels = name.split('.')
         tld = labels.pop()
-        if tld in self._single_labels and all(labels):
+        if single and self._under_single_label(labels, tld):
             return True
         return any(tld in self._domain_tlds.get('.'.join(labels[start:]), ())
                    for start in range(len(labels)))
@@ -482,7 +579,8 @@ class SoSHostnameMap(SoSMap):
         and 'katello-ca-consumer-gibson.example.com-1.0-3.noarch'. None of
         these ends with a top-level domain, so the loaded domain check
         fails for them as a whole. The longest name that passes it is the
-        one taken.
+        one taken; a name under a domain of one label is not, as
+        'razorblade.lan.bak' would be any file's 'file.lan.bak'.
 
         :returns:   ``(name, rest)``, or None when ``item`` does not start
                     with a name in a loaded domain
@@ -498,7 +596,7 @@ class SoSHostnameMap(SoSMap):
             cut = max(lowered.rfind('.', 0, cut), lowered.rfind('-', 0, cut))
             if cut <= first_dot:
                 return None
-            if self._under_loaded_domain(lowered[:cut]):
+            if self._under_loaded_domain(lowered[:cut], single=False):
                 return item[:cut], item[cut:]
 
     def candidate(self, item):
@@ -578,7 +676,16 @@ class SoSHostnameMap(SoSMap):
         if len(host) == 1:
             # we have a shortname for a host
             return self.sanitize_short_name(host[0].lower())
-        if len(host) == 2 or self._loading_domain or \
+        if len(host) == 2 and not self._loading_domain and \
+                host[1].lower() in self._single_labels and \
+                host[0].lower() not in self._domains:
+            # a host under a domain of one label, as 'razorblade.lan'
+            if len(host[0]) > 2:
+                ob_item = self.sanitize_short_name(host[0].lower())
+            else:
+                ob_item = 'unknown'
+            ob_item = f"{ob_item}.{host[1].lower()}"
+        elif len(host) == 2 or self._loading_domain or \
                 '.'.join(host[:-1]).lower() in self._domains:
             # a domain, e.g. example.com, or one the configuration names,
             # loaded whole, in this case or another

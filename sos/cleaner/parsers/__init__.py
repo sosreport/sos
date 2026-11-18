@@ -523,11 +523,23 @@ class SoSCleanerParser():
     def matches_as_written(self, line):
         """Every match of the pattern in ``line``, as written, that is not
         one of the map's own values: what ``scan_line()`` would ask the
-        map about, for a reader that cannot ask it yet.
+        map about, for a reader that cannot ask it yet. Each comes with its
+        kind, see ``match_kind()``.
 
-        :rtype:     ``list`` of ``str``
+        :rtype:     ``list`` of ``(str, str or None)``
         """
-        return [item for item, _ in self._scan_matches(line, _as_written)]
+        return [(item, self.match_kind(line, column))
+                for item, column in self._scan_matches(line, _as_written)]
+
+    def match_kind(self, line, start):  # pylint: disable=unused-argument
+        """The kind of the item a match that starts at ``start`` in
+        ``line`` is, which the allocation round hands to the map's
+        ``add_item()``, or None for a plain one. Parsers whose items are
+        of a kind by where they stand override this.
+
+        :rtype:     ``str`` or ``None``
+        """
+        return None
 
     def scan_name(self, name):
         """``scan_line()`` for a file or directory name, finding what

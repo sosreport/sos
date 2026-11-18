@@ -51,7 +51,8 @@ class Harvest():
     files and links. ``names`` and ``in_names`` hold, by map key, what the
     pattern of each parser that reads ahead matched, as written, in the
     content and in the names of the files that pass one would scan, each
-    with the path of the file it was first seen in.
+    with the path of the file it was first seen in. ``kinds`` holds, by
+    map key, the kind of a match that is not a plain one.
     """
 
     def __init__(self, source=''):
@@ -60,14 +61,18 @@ class Harvest():
         self.members = []
         self.names = {}
         self.in_names = {}
+        self.kinds = {}
 
-    def found(self, key, kind, matches, rel_name):
-        """Note ``matches`` of map ``key`` as first seen in ``rel_name``,
-        unless seen before. ``kind`` is 'names' or 'in_names'.
+    def found(self, key, where, matches, rel_name):
+        """Note ``matches`` of map ``key``, ``(match, kind)`` pairs, as
+        first seen in ``rel_name``, unless seen before. ``where`` is
+        'names' or 'in_names'.
         """
-        seen = getattr(self, kind).setdefault(key, {})
-        for match in matches:
+        seen = getattr(self, where).setdefault(key, {})
+        for match, kind in matches:
             seen.setdefault(match, rel_name)
+            if kind is not None:
+                self.kinds.setdefault(key, {})[match] = kind
 
     def found_in_name(self, matches, rel_name):
         """Note ``matches``, ``{map key: matches}`` in a file's or a

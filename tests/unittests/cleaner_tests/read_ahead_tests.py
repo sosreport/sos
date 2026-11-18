@@ -126,6 +126,24 @@ class ReadAheadTests(unittest.TestCase):
                             tar.extractfile(member).read().decode()
         return found
 
+    def test_a_wildcard_in_one_node_makes_a_domain_of_a_name_in_another(self):
+        self.NODES = {
+            'acidburn': {'var/log/messages': 'domain: apps.ocp.example.com\n'},
+            'zerocool': {'var/log/messages':
+                         'san: DNS:*.apps.ocp.example.com\n'
+                         'route: grafana.apps.ocp.example.com\n'},
+        }
+        cleaner, names = self._clean()
+        _, tarballs = cleaner.execute()
+        cleaner.finalize()
+        domain = names.known('apps.ocp.example.com')
+        self.assertRegex(domain, r'^obfuscateddomain\d+\.com$')
+        grafana = names.known('grafana.apps.ocp.example.com')
+        self.assertRegex(grafana, rf'^host\d+\.{domain}$')
+        self.assertEqual(sorted(self._messages(tarballs).values()),
+                         [f"domain: {domain}\n",
+                          f"san: DNS:*.{domain}\nroute: {grafana}\n"])
+
     def test_a_short_name_a_later_archive_names_is_replaced_everywhere(self):
         cleaner, names = self._clean()
         _, tarballs = cleaner.execute()

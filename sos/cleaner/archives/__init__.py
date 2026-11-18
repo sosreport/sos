@@ -790,7 +790,8 @@ class SoSObfuscationArchive():
             for parser in parsers:
                 for item, column in parser.scan_line(line):
                     result.add(parser.map_file_key, item,
-                               (rel_name, lineno, column))
+                               (rel_name, lineno, column),
+                               parser.match_kind(line, column))
 
     def scan_name(self, name, rel_name, result, column=0):
         """Record the items in a name that renaming it would allocate. A
@@ -805,7 +806,8 @@ class SoSObfuscationArchive():
         for parser in self.parsers:
             for item, col in parser.scan_name(name):
                 result.add(parser.map_file_key, item,
-                           (rel_name, 0, column + col))
+                           (rel_name, 0, column + col),
+                           parser.match_kind(name, col))
 
     @classmethod
     def check_is_type(cls, arc_path):

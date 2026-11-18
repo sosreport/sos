@@ -130,7 +130,8 @@ class AddressPatternTests(unittest.TestCase):
                             ('at 12:34:56 and abc:1::5', ['abc:1::5']),
                             ('release 1.2:abcd::1', [])):
             with self.subTest(line=line):
-                self.assertEqual(parser.matches_as_written(line), found)
+                self.assertEqual(parser.matches_as_written(line),
+                                 [(item, None) for item in found])
 
     def test_unspecified_and_loopback_kept_however_written(self):
         # a cgroup v2 line names its hierarchy 0, and '0::' is '::'

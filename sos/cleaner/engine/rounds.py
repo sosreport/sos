@@ -250,9 +250,10 @@ class AllocationRounds():
         items are first seen rather than the order workers meet them. Each
         goes through its map's ``get()`` as in a cleaning pass, which
         sees what the round already gave, so an address joins its network
-        and a host keeps its value under a longer name. A candidate an
-        earlier one resolved, such as an address its CIDR form named, is
-        skipped.
+        and a host keeps its value under a longer name; a candidate pass one
+        found to be of a kind is given its value as the map gives an item
+        of that kind, see ``SoSMap.add_item()``. A candidate an earlier one
+        resolved, such as an address its CIDR form named, is skipped.
 
         :param result:  What pass one found, to which what its candidates
                         imply is added, see ``SoSMap.implied_items()``,
@@ -279,7 +280,11 @@ class AllocationRounds():
             if mapping is None or mapping.candidate(item) is None:
                 continue
             count = len(mapping.dataset)
-            mapping.get(item)
+            kind = result.kind(key, item)
+            if kind is None:
+                mapping.get(item)
+            else:
+                mapping.add_item(item, kind)
             for new in added_keys(mapping, count):
                 summary.setdefault(key, {}).setdefault(
                     new, result.items[key][item][0])

@@ -10,11 +10,96 @@ import shutil
 import tempfile
 import unittest
 from os.path import join
+from unittest import mock
 
+from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
-from tests.unittests.cleaner_tests.cleaner_utils import (_in_place_cleaner,
+from sos.cleaner.engine.scan import ScanResult
+from sos.cleaner.preppers.hostname import HostnamePrepper
+from sos.options import SoSOptions
+from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
+                                                         _in_place_cleaner,
                                                          _write_tree)
+
+
+class WildcardDomainTests(_ArchiveFixture, unittest.TestCase):
+    """A name right after '*.' is a domain: the wildcard, the name and the
+    hosts the wildcard stands for are written under one domain value."""
+
+    PROBE = ['domain: apps.ocp.example.com',
+             'san: DNS:*.apps.ocp.example.com, DNS:api.ocp.example.com',
+             'url: https://grafana.apps.ocp.example.com/login']
+
+    def _clean(self, lines, known=()):
+        """Clean ``lines`` as a file of one archive, with example.com
+        loaded; return the lines written and the hostname map."""
+        workdir, root = self._fixture(
+            {'etc/ingress.yaml': ''.join(f"{line}\n" for line in lines)})
+        cleaner = self._cleaner(join(workdir, 'run'), known=known,
+                                start=True)
+        cleaner.generate_parser_item_regexes()
+        archive = DataDirArchive(root, cleaner.tmpdir, False, 'obfuscate')
+        archive.set_parsers(cleaner.parsers)
+        cleaner.completed_reports = []
+        cleaner.clean_archives([archive], 1)
+        self.assertEqual(cleaner.report_errors, [])
+        names = {p.map_file_key: p.mapping
+                 for p in cleaner.parsers}['hostname_map']
+        with open(join(root, 'etc/ingress.yaml'), encoding='utf-8') as f:
+            return f.read().splitlines(), names
+
+    def test_a_wildcard_makes_a_domain_of_its_name(self):
+        # the wildcard after the bare name, and before it
+        for lines in (self.PROBE, self.PROBE[1:] + self.PROBE[:1]):
+            with self.subTest(first=lines[0]):
+                written, names = self._clean(lines)
+                domain = names.known('apps.ocp.example.com')
+                self.assertRegex(domain, r'^obfuscateddomain\d+\.com$')
+                self.assertIn(f"domain: {domain}", written)
+                self.assertIn(f"DNS:*.{domain},", ' '.join(written))
+                grafana = names.known('grafana.apps.ocp.example.com')
+                self.assertRegex(grafana, rf'^host\d+\.{domain}$')
+                self.assertIn(f"url: https://{grafana}/login", written)
+
+    def test_the_short_name_of_a_host_with_a_wildcard_is_replaced(self):
+        written, names = self._clean([
+            'san: DNS:razorblade.example.com, DNS:*.razorblade.example.com',
+            'rsync to razorblade finished'])
+        domain = names.known('razorblade.example.com')
+        self.assertRegex(domain, r'^obfuscateddomain\d+\.com$')
+        short = names.known('razorblade')
+        self.assertRegex(short, r'^host\d+$')
+        self.assertEqual(written, [f"san: DNS:{domain}, DNS:*.{domain}",
+                                   f"rsync to {short} finished"])
+
+    def test_a_wildcard_under_an_unknown_domain_is_left_as_written(self):
+        line = 'other: *.dev.zerocool.org web.dev.zerocool.org'
+        written, names = self._clean([line])
+        self.assertEqual(written, [line])
+        self.assertIsNone(names.known('dev.zerocool.org'))
+
+    def test_a_name_held_as_a_host_keeps_its_value(self):
+        # as a mapping file written before wildcards were known has it
+        written, names = self._clean(
+            self.PROBE, known=[('hostname_map', 'apps.ocp.example.com')])
+        held = names.known('apps.ocp.example.com')
+        self.assertRegex(held, r'^host\d+\.obfuscateddomain\d+\.com$')
+        self.assertIn(f"DNS:*.{held},", ' '.join(written))
+        self.assertIn(f"domain: {held}", written)
+
+    def test_a_kind_any_worker_found_is_kept(self):
+        plain, wild = ScanResult(), ScanResult()
+        plain.add('hostname_map', 'apps.example.com', ('a', 1, 0))
+        wild.add('hostname_map', 'apps.example.com', ('b', 1, 2), 'wildcard')
+        for first, second in ((plain, wild), (wild, plain)):
+            merged = ScanResult()
+            merged.merge(first)
+            merged.merge(second)
+            self.assertEqual(merged.kind('hostname_map', 'apps.example.com'),
+                             'wildcard')
+            self.assertEqual(merged.items['hostname_map'],
+                             {'apps.example.com': ('a', 1, 0)})
 
 
 class DomainPathTests(unittest.TestCase):
@@ -118,6 +203,28 @@ class DomainPathTests(unittest.TestCase):
         self.assertEqual([key for key in parser.mapping.dataset
                           if key[:2] in ('2f', '22', '40')], [])
 
+    def test_a_name_whose_first_letters_are_hex_digits_is_whole(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add_domain('ellingson.example.com')
+        for name in ('dbserver', 'dev01', 'cache02', 'ad', 'fe'):
+            whole = f"{name}.ellingson.example.com"
+            for line in (f"%{whole}", f"LIKE '%{whole}'", f"%2F{whole}",
+                         f"%3a%2f%2f{whole}", f"%40{whole}", f"%7E{whole}"):
+                with self.subTest(line=line):
+                    # pass one finds no name but the whole one
+                    self.assertLessEqual(
+                        {item for item, _ in parser.scan_line(line)},
+                        {whole})
+                    self.assertEqual(
+                        parser.parse_line(line)[0],
+                        line.replace(whole, parser.mapping.get(whole)))
+        names = ('dbserver', 'dev01', 'cache02', 'ad', 'fe')
+        full = {f"{name}.ellingson.example.com" for name in names}
+        # no name made of what follows the first two letters
+        self.assertLessEqual(full, set(parser.mapping.dataset))
+        self.assertLessEqual(set(parser.mapping.dataset),
+                             full | set(names) | {'ellingson.example.com'})
+
     def test_a_name_after_a_literal_percent_starts_after_it(self):
         parser = SoSHostnameParser(config={})
         parser.mapping.add_domain('ellingson.example.com')
@@ -217,3 +324,100 @@ class DomainPathTests(unittest.TestCase):
         self.assertNotIn('ACIDBURN.EXAMPLE.COM', names.dataset)
         self.assertEqual(names.get('ACIDBURN.EXAMPLE.COM'),
                          names.get('acidburn.example.com').upper())
+
+
+class SingleLabelDomainTests(unittest.TestCase):
+    """A name under a domain of one label, as 'razor.lan' under resolv.conf's
+    'search lan', is a host's"""
+
+    @staticmethod
+    def _parser(*labels):
+        parser = SoSHostnameParser(config={})
+        for label in labels:
+            parser.mapping.add_item(label, 'domain')
+        return parser
+
+    def test_a_name_under_one_is_a_host(self):
+        parser = self._parser('lan')
+        for line in ('razor.lan is up', 'GIBSON.LAN', 'ab.lan'):
+            parser.parse_line(line)
+        self.assertEqual(parser.parse_line('razor.lan is up; RAZOR.LAN')[0],
+                         'host0.lan is up; HOST0.LAN')
+        self.assertEqual(parser.mapping.get('gibson.lan'), 'host1.lan')
+        # a short name cut short, as for any domain
+        self.assertEqual(parser.mapping.get('ab.lan'), 'unknown.lan')
+        # its short name is a host's, wherever it stands
+        self.assertEqual(parser.parse_line('Nov 18 razor sshd[1]: ok')[0],
+                         'Nov 18 host0 sshd[1]: ok')
+        self.assertEqual(parser.mapping.hosts['razor'], 'host0')
+
+    def test_what_only_looks_like_a_name_under_one_stays(self):
+        parser = self._parser('lan', 'home', 'internal', 'de')
+        for line in ('-Djava.home=/usr/lib/jvm -Dcatalina.home=/opt/tc',
+                     'user.home=/root ipmitool lan print www.lan',
+                     '${user.home}/.m2 and ${catalina.home}/conf',
+                     'GET metadata.google.internal/computeMetadata',
+                     'restored file.lan.bak and nas01.lan-1.tar',
+                     'gibson.de'):
+            with self.subTest(line=line):
+                self.assertEqual(parser.scan_line(line), [])
+                self.assertEqual(parser.parse_line(line)[0], line)
+        # a name the map knows is one before an '=' too
+        parser.parse_line('razor.home is up')
+        self.assertEqual(parser.parse_line('razor.home=1')[0],
+                         'host0.home=1')
+        self.assertEqual(
+            [item for item, _ in parser.scan_line('razor.internal up')],
+            ['razor.internal'])
+        # and so is one in braces that no '$' stands before
+        self.assertEqual(
+            [item for item, _ in parser.scan_line('host {gibson.home}')],
+            ['gibson.home'])
+        # or before a file's extension, found once in any case
+        self.assertEqual(
+            [item for item, _ in parser.scan_line(
+                'razor.lan and nas01.lan.log; NAS01.LAN')],
+            ['razor.lan', 'nas01.lan'])
+
+    def test_one_is_kept_in_the_mapping_file(self):
+        parser = self._parser('lan')
+        parser.parse_line('razor.lan is up')
+        section = parser.mapping.export_section()
+        self.assertEqual(section['single_labels'], ['lan'])
+        # as a file written without the key has it, from its hosts
+        for loaded in (section, dict(section, single_labels=[])):
+            with self.subTest(single_labels=loaded['single_labels']):
+                again = SoSHostnameParser(config={})
+                again.mapping = SoSHostnameMap(config=loaded)
+                self.assertFalse(again.mapping.section_discarded)
+                # as the cleaner does once every map is loaded
+                again.generate_item_regexes()
+                self.assertEqual(
+                    [item for item, _ in again.scan_line('nas03.lan up')],
+                    ['nas03.lan'])
+                again.parse_line('nas03.lan up')
+                self.assertEqual(again.mapping.get('nas03.lan'), 'host1.lan')
+                self.assertEqual(again.parse_line('razor')[0], 'host0')
+        self.assertNotIn('single_labels',
+                         self._parser().mapping.export_section())
+
+    def test_the_last_label_of_an_own_name_of_two_is_one(self):
+        files = {
+            'sos_commands/host/hostname_-f': 'gibson.lan\n',
+            'etc/hosts': '10.1.1.2 razor.lan razor\n',
+        }
+        archive = mock.Mock(
+            spec_set=('is_sos', 'is_insights', 'get_file_content'),
+            is_sos=True, is_insights=False,
+            get_file_content=lambda name: files.get(name, ''))
+        prepper = HostnamePrepper(SoSOptions(domains=[]))
+        items = prepper.sort_items(
+            'hostname', prepper.get_items_for_map('hostname', archive))
+        kinds = prepper.item_kinds('hostname')
+        # as prepare_archive() hands them to the map
+        parser = SoSHostnameParser(config={})
+        for item in items:
+            parser.mapping.add_item(item, kinds.get(item))
+        self.assertEqual(parser.mapping.get('gibson.lan'), 'host0.lan')
+        self.assertEqual(parser.mapping.get('razor.lan'), 'host1.lan')
+        self.assertEqual(parser.parse_line('nas01.lan up')[0], 'host2.lan up')

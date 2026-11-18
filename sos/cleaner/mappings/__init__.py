@@ -31,6 +31,13 @@ _SPLIT_TABLE = bytes(
 # a group of complex items of this size or smaller is looked for item by
 # item, see SoSMap._complex_in()
 SMALL_GROUP = 8
+# where a backslash escape ends, as JSON and C write a newline, '\n', a
+# tab, '\t', or a character, '\u0027': a word may start there, though the
+# escape's letter or digit is right before it. After two backslashes, the
+# first escapes the second, and what follows is no escape
+ESCAPE_END = r'(?<=(?<!\\)\\[ntr])|(?<=(?<!\\)\\u[0-9a-fA-F]{4})'
+# the word after each such escape, in a line in lower case
+_ESCAPED_WORD = re.compile(r'(?<!\\)\\(?:[ntr]|u[0-9a-f]{4})([a-z0-9]+)')
 
 
 class LineTokens():
@@ -62,17 +69,22 @@ class LineTokens():
             else:
                 tokens = set(splitter.split(self.lower))
                 tokens.discard('')
+            if '\\' in self.lower:
+                # the word after an escape, 'gibson' in '\ngibson', as well
+                # as the word with the escape's letter, which may be one
+                # too, as 'nikon' in 'ELLINGSON\nikon'
+                tokens.update(_ESCAPED_WORD.findall(self.lower))
             self._sets[splitter] = tokens
             return tokens
 
 
-def has_prefix_length(item):
+def has_prefix_length(item, _kind=None):
     """Whether ``item`` is written with a prefix length, as a network is,
     for the allocation steps of the address maps."""
     return '/' in item
 
 
-def no_prefix_length(item):
+def no_prefix_length(item, _kind=None):
     """Whether ``item`` is written without a prefix length."""
     return '/' not in item
 
@@ -122,9 +134,11 @@ class SoSMap():
     kept_names = frozenset()
     # the steps in which an allocation round takes the map's candidates,
     # as (rank, test, order), see scan.allocation_order(): every map's are
-    # taken by rank, each candidate passing the test, by the order and then
-    # where it was first seen. A map that declares none is taken after all
-    # that do, by map key, by where each was first seen
+    # taken by rank, each candidate passing the test, which is given the
+    # candidate and its kind, by the order and then where it was first
+    # seen. What no step takes, as every candidate of a map that declares
+    # none, is taken after all steps, by map key, by where each was first
+    # seen
     allocation_steps = ()
     match_full_words_only = False
     # When True, also treat special escape sequences as word boundaries:
@@ -140,21 +154,17 @@ class SoSMap():
     # for the pre-filter in _parse_line_with_compiled_regexes.
     # Suitable for parsers with simple word items (username, keyword).
     use_token_lookup = False
-    # When True together with use_token_lookup, honour strict_tokenisation
-    # in the token splitter as well, so the pre-filter finds the same items
-    # the strict word-boundary regexes would match, e.g. a hostname that
-    # directly follows a %XX escape sequence.
-    strict_token_lookup = False
-
     _token_split_re = BASIC_SPLIT
     # Strict version treats complete escape sequences as delimiters
     # Matches: non-alphanumeric OR escape sequences (URI, octal, ANSI)
     # ANSI: real \x1B[params m OR corrupted b;N;Nm (lowercase; input is
     # .lower()'d before split)
+    # Each unit is tried before a single other character, so an escape
+    # right after one, as in '/%2fgibson', is a delimiter too
     _token_split_re_strict = re.compile(
-        r'%[0-9a-fA-F]{2}|#[0-9]{3}'
+        r'(?:%[0-9a-fA-F]{2}|#[0-9]{3}'
         r'|\x1B\[(?:\d+;)*\d+m'
-        r'|(?<![a-z0-9])b(?:;[0-9]+)+m|[^a-z0-9]+'
+        r'|(?<![a-z0-9])b(?:;[0-9]+)+m|[^a-z0-9])+'
     )
 
     # version of this map's section in the mapping file
@@ -209,23 +219,15 @@ class SoSMap():
         self._complex_always = []
         self._regex_dict = {}
         self._static_regex = _static_regex
-        # Select token splitter based on strict_tokenisation setting.
-        # NOTE: Token lookup parsers always use basic splitting, regardless of
-        # strict_tokenisation setting. This avoids false positives from escape
-        # sequences that may appear mid-word (e.g., "admin%1Bistrator" which
-        # could be "administrator" corrupted, not "admin" as a separate word).
-        # Strict word boundaries are still enforced via regex matching for
-        # correctly delimited words like "%1Badmin%20" or "#033admin".
-        if self.use_token_lookup and not self.strict_token_lookup:
-            # Token lookup: always use basic splitting (conservative)
-            self._token_splitter = self._token_split_re
-        else:
-            # Regex-only parsers: apply strict splitting if enabled
-            self._token_splitter = (
-                self._token_split_re_strict
-                if self.strict_tokenisation
-                else self._token_split_re
-            )
+        # The token lookup finds the items whose regexes are run on a line,
+        # so with strict_tokenisation it splits where the strict word
+        # boundaries do: an item it did not find there would never be
+        # matched, as 'gibson' in '%2Fgibson' would not
+        self._token_splitter = (
+            self._token_split_re_strict
+            if self.strict_tokenisation
+            else self._token_split_re
+        )
         # every match of a whole-word item regex starts right after a
         # non-alphanumeric, where the basic splitter starts a token, so
         # the token there is the item's first token. Strict boundaries
@@ -947,16 +949,18 @@ class SoSMap():
             # unusable here;
             # [\[0-9;] matches '[' (real ANSI) or ';'/digit (corrupted ANSI).
             lookbehind = (r'(?:(?<=%[0-9a-fA-F]{2})|(?<=#[0-9]{3})|'
-                          r'(?<=[\[0-9;][0-9]m)|(?<![a-z0-9]))')
+                          rf'(?<=[\[0-9;][0-9]m)|{ESCAPE_END}|'
+                          r'(?<![a-z0-9]))')
             # Lookahead: not followed by a letter or digit, which lets the
             # %XX and #NNN sequences through, or followed by a real or
             # corrupted ANSI sequence, which starts with a letter
             lookahead = r'(?:(?![a-z0-9])|(?=B(?:;[0-9]+)+m))'
             return rf'{lookbehind}{item}{lookahead}'
-        # the item is a whole word when no letter or digit touches it. A
-        # word boundary would do for the right side only if every item
-        # ended in a letter or digit: 'c++' and 'corp.' do not
-        return rf'(?<![a-z0-9]){item}(?![a-z0-9])'
+        # the item is a whole word when no letter or digit touches it, or
+        # an escape ends right before it. A word boundary would do for the
+        # right side only if every item ended in a letter or digit: 'c++'
+        # and 'corp.' do not
+        return rf'(?:(?<![a-z0-9])|{ESCAPE_END}){item}(?![a-z0-9])'
 
     def get_regex_fullword(self, item):
         item = rf'(?:{item})'
