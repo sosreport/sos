@@ -28,14 +28,18 @@ import tempfile
 from collections import namedtuple
 
 from sos.cleaner.engine.audit import (hex_fields, is_audit_log,
-                                      rewrite_hex_fields)
+                                      is_audit_record, rewrite_hex_fields)
 from sos.cleaner.mappings import LineTokens
 from sos.cleaner.engine.scan import (CERTIFICATE, CLEANED, FAILED, KEEP,
                                      PACKED, REMOVE, SCAN, SKIP, SYMLINK,
-                                     UNPARSED, FileAction, ScanResult)
+                                     UNPARSED, FileAction, ScanResult,
+                                     plugins_of)
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
 from sos.utilities import (file_is_binary, sos_get_command_output,
                            file_is_certificate)
+
+# a report's own account of what it holds, which names the plugins that ran
+MANIFEST = 'sos_reports/manifest.json'
 
 # the byte order marks of the encodings a file to clean may be in besides
 # UTF-8, longest first: a UTF-32 mark starts with the UTF-16 one
@@ -388,6 +392,7 @@ class FileEngine():
             self.archive.log_debug(f"Obfuscating {rel_name or filename}")
             with contextlib.ExitStack() as looking:
                 for _p in _parsers:
+                    looking.enter_context(_p.cleaning_file(rel_name))
                     if _p.map_file_key in action.lookups:
                         looking.enter_context(_p.looking_up_only())
                 subs = self._rewrite_file(filename, _parsers,
@@ -451,7 +456,7 @@ class FileEngine():
         changed = False
         for line in raw:
             new_line, cnt = self.obfuscate_line(line, parsers)
-            if audit:
+            if audit or is_audit_record(line):
                 new_line, more = rewrite_hex_fields(
                     new_line,
                     lambda part: self.obfuscate_line(part, parsers))
@@ -514,6 +519,10 @@ class FileEngine():
         try:
             action = self.classify_file(filename)
             result.files[rel_name] = action
+            if rel_name == MANIFEST and os.path.isfile(filename):
+                with open(filename, 'r', encoding='utf-8',
+                          errors='replace') as manifest:
+                    result.plugins.update(plugins_of(manifest.read()))
             if action.action in (SKIP, REMOVE, UNPARSED, SYMLINK):
                 return
             name = os.path.basename(rel_name)
@@ -554,12 +563,14 @@ class FileEngine():
             if not line.strip():
                 continue
             texts = [(line, 0)]
-            if audit:
+            record = audit or is_audit_record(line)
+            if record:
                 texts += [(part, start) for start, _, parts in
                           hex_fields(line) for part in parts]
             for text, at in texts:
                 for parser in parsers:
-                    for item, column in parser.scan_line(text):
+                    scan = parser.scan_record if record else parser.scan_line
+                    for item, column in scan(text):
                         result.add(parser.map_file_key, item,
                                    (rel_name, lineno, at + column),
                                    parser.match_kind(text, column))
@@ -717,11 +728,14 @@ class FileEngine():
         try:
             cleaned = self._cleaned_copy(part.path, 'utf-8',
                                          'surrogateescape')
+            parsers = self._cleaning_parsers(part.action)
             with cleaned, open_part(part, 'utf-8', 'surrogateescape',
-                                    newline='') as raw:
+                                    newline='') as raw, \
+                    contextlib.ExitStack() as files:
+                for _p in parsers:
+                    files.enter_context(_p.cleaning_file(rel_name))
                 subs, changed = self._clean_lines(
-                    raw, cleaned, self._cleaning_parsers(part.action),
-                    is_audit_log(rel_name))
+                    raw, cleaned, parsers, is_audit_log(rel_name))
         except Exception as err:
             if cleaned is not None:
                 os.remove(cleaned.name)

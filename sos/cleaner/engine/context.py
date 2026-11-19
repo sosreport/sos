@@ -19,6 +19,7 @@ its ``RunResults`` once they are done.
 from collections import namedtuple
 
 from sos.cleaner.exceptions import CleanerFatalError
+from sos.cleaner.engine.scan import plugins_in
 
 
 def cleaner_message(msg, caller=None):
@@ -150,6 +151,30 @@ class RunContext():
 
     def log_info(self, msg, caller=None):
         self.soslog.info(cleaner_message(msg, caller))
+
+    def leave_plugin_words(self, plugins, paths):
+        """Have each map keep as words the words of the names of the
+        plugins that ran for the archive, or for any report of a collect:
+        ``plugins`` as pass one read them from a report's manifest, and the
+        directories right under sos_commands/ of ``paths``, see
+        ``SoSMap.leave_plugin_words()``. The console says how many names
+        are kept as words, or as common words, and the log, at info level,
+        which: they are left as written in the logs too, which ship in the
+        archive, but are no more than such words.
+        """
+        plugins = set(plugins) | plugins_in(paths)
+        cereal = set()
+        for parser in self.parsers:
+            cereal.update(parser.mapping.leave_plugin_words(plugins))
+        if not cereal:
+            return
+        msg = (f"Host names that are common words, or words sos itself "
+               f"writes in a report's paths, are obfuscated only where they "
+               f"stand with more than the word, as in a full host name: "
+               f"{len(cereal)} of them. Name any with --keywords to have it "
+               f"obfuscated wherever it stands.")
+        self.ui_log.warning(f"WARNING: {msg}")
+        self.log_info(f"{msg} The names: {', '.join(sorted(cereal))}")
 
     def obfuscate_string(self, string_data):
         """The obfuscated form of a name: an archive's, a map's, or one

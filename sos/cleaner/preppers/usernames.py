@@ -10,8 +10,10 @@
 
 import re
 
-from sos.cleaner.mappings.username_map import bare_name
-from sos.cleaner.preppers import SoSPrepper
+from sos.cleaner.mappings.hostname_map import SoSHostnameMap
+from sos.cleaner.mappings.username_map import SoSUsernameMap, bare_name
+from sos.cleaner.preppers import (SoSPrepper, kernel_module_words,
+                                  plugin_names)
 
 
 class UsernamePrepper(SoSPrepper):
@@ -94,6 +96,15 @@ class UsernamePrepper(SoSPrepper):
         'monitoring', 'node', 'operator', 'platform', 'proxy', 'runner',
         'scanner', 'server', 'service', 'storage', 'system', 'test',
         'tomcat', 'user', 'web', 'worker'))
+
+    # the output of last in reports of older sos, which cuts a name longer
+    # than eight characters to its first eight, see _cut_names()
+    cut_name_files = ('sos_commands/login/last', 'sos_commands/login/last_-F')
+    # words such a cut name is no name of its own for being, as 'security'
+    # of 'security01' is that of etc/security: those the hostname map
+    # keeps as words, and the names of the report's plugins and the words
+    # of its kernel modules' names, see _cut_names()
+    cut_word_guard = SoSHostnameMap.common_words | SoSHostnameMap.path_words
 
     def __init__(self, options):
         super().__init__(options)
@@ -189,6 +200,7 @@ class UsernamePrepper(SoSPrepper):
 
     def _get_items_for_username(self, archive):
         items = set()
+        cut = set()
         self.read_os_names(archive)
         _files = [
             'sos_commands/login/lastlog_-u_1000-60000',
@@ -217,7 +229,10 @@ class UsernamePrepper(SoSPrepper):
                             user = line.split()[1].lower()
                         else:
                             continue
-                    if user and user not in self.skip_list:
+                    if _file in self.cut_name_files and \
+                            len(user) == SoSUsernameMap.shown_width:
+                        cut.add(user)
+                    elif user and user not in self.skip_list:
                         items.add(user)
                         # the name alone, for DOMAIN\\user and user@domain
                         bare = self.bare_name(user)
@@ -236,7 +251,41 @@ class UsernamePrepper(SoSPrepper):
                 items.add(bare)
 
         items.update(self._get_items_from_sssd_conf(archive))
+        # a system account's name, as 'operator', is no person's
+        people = {login.lower() for login, uid, _ in self._accounts(archive)
+                  if uid >= self.uid_min}
+        lord_nikon = self.cut_word_guard | plugin_names(archive) | \
+            kernel_module_words(archive)
+        items.update(self._cut_names(cut, items | people, lord_nikon))
 
+        return items
+
+    def _cut_names(self, cut, names, guard):
+        """The names of ``cut``, read from a file of ``cut_name_files`` and
+        as long as it writes a name, that are names of their own: all but a
+        word of ``guard`` that is none of ``names``, the names read
+        elsewhere, which is a longer name cut short and stays as a word
+        where it stands. Where exactly one longer of ``names`` starts with a
+        cut name, that name is taken too, as getent alone may give it, and
+        the map makes the cut name its cut form, see
+        ``SoSUsernameMap.add_regex_item()``. A cut name that is no word is
+        still a name of its own, as a login of exactly eight characters
+        beside a longer one is, as 'rgoodfel' beside 'rgoodfel-adm', and
+        keeps its own value everywhere.
+        """
+        items = set()
+        for user in cut.difference(self.skip_list):
+            if user not in names:
+                longer = [name for name in names if len(name) > len(user)
+                          and name.startswith(user)]
+                if len(longer) == 1 and longer[0] not in self.skip_list:
+                    items.add(longer[0])
+                if user in guard:
+                    continue
+            items.add(user)
+            bare = self.bare_name(user)
+            if bare and bare not in self.skip_list:
+                items.add(bare)
         return items
 
 # vim: set et ts=4 sw=4 :

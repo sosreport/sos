@@ -8,6 +8,9 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import contextlib
+import re
+
 from sos.cleaner.parsers import SoSCleanerParser
 from sos.cleaner.mappings.username_map import SoSUsernameMap, bare_name
 
@@ -26,6 +29,31 @@ class SoSUsernameParser(SoSCleanerParser):
     map_file_key = 'username_map'
     map_class = SoSUsernameMap
     cleans_owner_names = True
+    # the output, by any plugin, of the commands that cut a long user name
+    # short, as ps, top, w, who and last without -w do, see
+    # SoSUsernameMap.cut_forms_on()
+    cut_short_files = re.compile(
+        r'sos_commands/[^/]+/(?:ps|top|iotop|pidstat|w|who|last)(?:_|$)')
+    # set while a file of cut_short_files is cleaned, see cleaning_file()
+    in_cut_short_file = False
+
+    @contextlib.contextmanager
+    def cleaning_file(self, rel_name):
+        """In a file of ``cut_short_files``, look for the forms long names
+        are cut short to as well."""
+        self.in_cut_short_file = bool(self.cut_short_files.match(rel_name))
+        try:
+            yield
+        finally:
+            self.in_cut_short_file = False
+
+    def _parse_known_forms(self, line):
+        count = 0
+        if self.in_cut_short_file:
+            for form, reg in self.mapping.cut_forms_on(line):
+                line, more = self._put_known(line, form, reg)
+                count += more
+        return line, count
 
     def take_options(self, opts):
         """The names given with --usernames: each is replaced wherever it

@@ -48,6 +48,7 @@ class HostnamePrepper(SoSPrepper):
         r'(?=\S*[a-zA-Z])[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)+'
     )
     audit_logs_re = r'\shostname=(' + hostname_re.pattern + r')'
+    audit_kind = 'audit'
 
     local_hostnames = []
     # one label, as resolv.conf may name a domain: elsewhere, as in sssd's
@@ -141,8 +142,7 @@ class HostnamePrepper(SoSPrepper):
 
     def get_audit_items(self, line):
         """A name under a vendor's domain, as a client 'access.redhat.com'
-        in a login record, is not seeded, as from the configuration: it
-        would make 'access' a host's word.
+        in a login record, is not seeded, as from the configuration.
         """
         return [item for item in super().get_audit_items(line)
                 if not self.is_vendor_domain(item)]

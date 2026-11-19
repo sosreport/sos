@@ -290,7 +290,7 @@ class Prepping():
             try:
                 for prepper, parser in parser_audits_map:
                     for item in prepper.get_audit_items(line):
-                        parser.mapping.add(item)
+                        parser.mapping.add_item(item, prepper.audit_kind)
                         if parser.mapping.too_short(item):
                             self.short_names.add(item)
             except CleanerFatalError:

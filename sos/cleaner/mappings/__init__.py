@@ -426,6 +426,22 @@ class SoSMap():
         if items:
             raise ValueError(f"{self.cname} keeps no items as written")
 
+    def leave_plugin_words(self, plugins):  # pylint: disable=unused-argument
+        """Of the items replaced as a word wherever they stand, stop
+        replacing so those that are words of the names of ``plugins``, the
+        plugins that ran for the report: their files and commands put those
+        words in the report's paths. Such an item is then only replaced in
+        the forms that hold more than the word. The base map leaves none.
+
+        :param plugins: The names of the plugins that ran for the archive,
+                        or for every report of a collect
+        :type plugins:  iterable
+
+        :returns:   Every item left so
+        :rtype:     ``set``
+        """
+        return set()
+
     def implied_items(self, item):  # pylint: disable=unused-argument
         """The items that giving ``item`` its value gives a value as well,
         which an allocation round takes as candidates of their own, placed

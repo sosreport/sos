@@ -158,6 +158,44 @@ class NestedArchiveTests(unittest.TestCase):
         self.assertNotIn('plague', log)
         self.assertNotIn('10.0.0.4', log)
 
+    def test_a_plugin_word_of_one_node_is_kept_in_every_node(self):
+        workdir = self._workdir()
+        outer = join(workdir, 'sos-collector-gibson')
+        os.makedirs(join(outer, 'sos_logs'))
+        manifest = json.dumps(
+            {'components': {'report': {'plugins': {'samba': {}}}}})
+        nodes = {
+            'acidburn': {
+                'etc/hosts': '10.0.0.2 acidburn.example.com\n',
+                'sos_reports/manifest.json': manifest},
+            'plague': {
+                'etc/hosts': '10.0.0.4 plague.example.com\n'
+                             '10.0.0.9 samba.example.com\n',
+                'var/log/messages':
+                    'samba: share up\nconnected to samba.example.com\n'}}
+        for node, files in nodes.items():
+            root = join(workdir, f"sosreport-{node}")
+            for name, content in files.items():
+                os.makedirs(os.path.dirname(join(root, name)), exist_ok=True)
+                with open(join(root, name), 'w', encoding='utf-8') as f:
+                    f.write(content)
+            self._tar(root, join(outer, f"sosreport-{node}.tar.xz"))
+        with open(join(outer, 'sos_logs/sos.log'), 'w',
+                  encoding='utf-8') as f:
+            f.write('collected from plague.example.com\n')
+        target = f"{outer}.tar.xz"
+        self._tar(outer, target)
+        cleaner = self._clean(workdir, target)
+        _, written = cleaner.execute()
+        cleaner.finalize()
+        members = {}
+        for tarball in written:
+            for name, content in self._members(tarball).items():
+                members[name.split('/', 1)[1]] = content
+        self.assertRegex(members['var/log/messages'],
+                         r'^samba: share up\nconnected to host\d+\.'
+                         r'obfuscateddomain\d+\.com\n$')
+
     def test_links_among_the_collects_own_files_are_kept_as_links(self):
         from sos.archive import TarFileArchive
         from sos.policies import Policy

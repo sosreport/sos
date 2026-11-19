@@ -13,6 +13,32 @@ import re
 
 from collections import defaultdict
 
+# where a report lists the kernel modules that were loaded: lsmod's output,
+# and the file lsmod reads
+MODULE_LISTS = ('sos_commands/kernel/lsmod', 'proc/modules')
+
+
+def kernel_module_words(archive):
+    """The words of the names of the kernel modules ``archive`` lists as
+    loaded, in lower case and split at '_': 'snd_hda_intel' gives 'snd',
+    'hda' and 'intel'. The kernel names these, never a site or its people,
+    and they stand in the report's paths, as sys/module/intel_idle.
+    """
+    words = set()
+    for path in MODULE_LISTS:
+        for line in archive.get_file_content(path).splitlines():
+            fields = line.split()
+            if fields and fields[0] != 'Module':
+                words.update(fields[0].lower().split('_'))
+    return words
+
+
+def plugin_names(archive):
+    """The names of the plugins whose commands wrote under sos_commands/
+    in ``archive``, as the directories right under it are named."""
+    return {path.split('/')[1]
+            for path in archive.glob_files('sos_commands/*/*')}
+
 
 class SoSPrepper():
     """
@@ -57,6 +83,9 @@ class SoSPrepper():
     priority = 100
     skip_list = []
     audit_logs_re = None
+    # the kind, see SoSMap.add_item(), of the items get_audit_items() gives,
+    # or None for plain items
+    audit_kind = None
     sssd_conf_patterns = [
         'etc/sssd/sssd.conf*',
         'etc/sssd/conf.d/*'

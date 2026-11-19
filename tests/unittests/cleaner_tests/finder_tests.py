@@ -13,6 +13,7 @@ import time
 import unittest
 from os.path import join
 
+from sos.cleaner.engine.audit import hex_fields, rewrite_hex_fields
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser, with_eui64
 from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser, compact_form
@@ -450,8 +451,8 @@ class AuditHexTests(_ArchiveFixture, unittest.TestCase):
         f"type=PROCTITLE {HEAD} proctitle={_hex('sshd: zerocool [priv]')}",
         f"type=EXECVE {HEAD} argc=3 a0=\"ping\" a1=\"-c1\" "
         f"a2={_hex('-I 10.44.13.201')}",
-        # keystrokes that are no UTF-8, and a system call's arguments, are
-        # no text
+        # keystrokes, one of them no UTF-8, and a system call's arguments,
+        # which are no text
         f"type=TTY {HEAD} data=1B5B41FF0D",
         f"type=SYSCALL {HEAD} a0=41 a1=7FFD12340000 a2=3 exe=\"/bin/ls\"",
         f"type=PROCTITLE {HEAD} proctitle=6C73",
@@ -501,6 +502,100 @@ class AuditHexTests(_ArchiveFixture, unittest.TestCase):
             self._text(lines[8]),
             f"\x1b[Aping {maps['ip_map'].get('10.44.13.203')}\x7f")
 
-    def test_only_audit_logs_are_read_for_hex(self):
-        lines, _ = self._clean('var/log/audit-copy.txt')
-        self.assertIn(_hex('sshd: zerocool [priv]'), lines[2])
+    def test_audit_records_in_any_file_are_read_for_hex(self):
+        # the kernel's, as it writes them when auditd does not take them
+        lines, maps = self._clean('var/log/messages')
+        user = maps['username_map'].get('zerocool')
+        self.assertEqual(self._text(lines[2]), f"sshd: {user} [priv]")
+        # an address only the hex holds is found before values are given
+        self.assertNotIn('10.44.13.', self._text(lines[3]))
+        title = _hex('sshd: zerocool [priv]')
+        workdir, root = self._fixture({
+            'var/log/messages':
+                f"Nov 18 12:00:01 kernel: audit: type=1327 "
+                f"audit(1700000000.123:456): proctitle={title}\n"
+                f"Nov 18 12:00:02 kernel: name={title}\n",
+            'sos_commands/login/lastlog_-u_1000-60000':
+                'Username Port From Latest\nzerocool pts/0 - Mon\n',
+            'sos_logs/sos.log': 'quiet\n'})
+        _run_cleaner(self, join(workdir, 'run'), root, False)
+        with open(join(root, 'var/log/messages'), encoding='utf-8') as f:
+            lines = f.read().splitlines()
+        self.assertNotIn(title, lines[0])
+        self.assertEqual(self._text(lines[0]), f"sshd: {user} [priv]")
+        # and no field of a line that is no audit record
+        self.assertTrue(lines[1].endswith(f"name={title}"))
+
+    def test_execve_arguments_are_read_as_every_writer_writes_them(self):
+        argument = _hex('ping -c1 10.44.13.205')
+        for line in (
+                # the kernel's, and the journal's
+                'Nov 18 12:00:01 kernel: audit: type=1309 audit(1700000000.'
+                f'123:456): argc=3 a0="sh" a1="-c" a2={argument}',
+                'Nov 18 12:00:01 audit[812]: EXECVE argc=3 a0="sh" a1="-c" '
+                f'a2={argument}',
+                # 'commit' starts with 'comm', and '/srv/data' ends in
+                # 'data', and neither is a field
+                f'type=EXECVE {self.HEAD} argc=4 a0="git" a1="commit" '
+                f'a2="/srv/data" a3={argument}',
+                'Nov 18 12:00:01 kernel: audit: type=1309 audit(1700000000.'
+                f'123:456): argc=4 a0="git" a1="commit" a2="/srv/data" '
+                f'a3={argument}',
+                'Nov 18 12:00:01 audit[812]: EXECVE argc=4 a0="git" '
+                f'a1="commit" a2="/srv/data" a3={argument}'):
+            with self.subTest(line=line):
+                self.assertEqual(
+                    [parts for _, _, parts in hex_fields(line)],
+                    [['ping -c1 10.44.13.205']])
+                self.assertEqual(
+                    rewrite_hex_fields(line, lambda part: (
+                        part.replace('10.44.13.205', '98.0.0.9'), 1)),
+                    (line.replace(argument, _hex('ping -c1 98.0.0.9')), 1))
+        # a system call's arguments stay numbers
+        self.assertEqual(list(hex_fields(
+            'audit[812]: SYSCALL arch=c000003e syscall=59 a0=41 a1=7FFD1234')),
+            [])
+
+    def test_bytes_that_are_no_utf8_are_written_back_as_they_were(self):
+        # the kernel cuts a proctitle at 128 bytes, inside a character as
+        # may be, and an argument may be Latin-1
+        for text, address in (
+                (b'curl\x00http://10.44.13.206/caf\xc3', b'10.44.13.206'),
+                (b'wget http://10.44.13.207/caf\xe9', b'10.44.13.207')):
+            line = f"type=PROCTITLE {self.HEAD} proctitle={text.hex().upper()}"
+            with self.subTest(line=line):
+                parts = [part for _, _, found in hex_fields(line)
+                         for part in found]
+                self.assertTrue(parts[-2].endswith(
+                    f"http://{address.decode()}/caf"))
+                cleaned, _ = rewrite_hex_fields(
+                    line, lambda part, address=address: (
+                        part.replace(address.decode(), '98.0.0.9'), 1))
+                self.assertEqual(
+                    bytes.fromhex(cleaned.rsplit('=', 1)[1]),
+                    text.replace(address, b'98.0.0.9'))
+                self.assertEqual(rewrite_hex_fields(
+                    line, lambda part: (part, 0)), (line, 0))
+
+    def test_text_with_what_it_would_not_print_outside_ascii(self):
+        # a no-break space pasted with a command, a zero-width space and a
+        # line separator split the text as a NUL does, and stay as written
+        text = ('ssh\u00a0nfs01.example.com\u200b:/x\u2028'
+                'ping 10.44.13.204')
+        line = f"type=PROCTITLE {self.HEAD} proctitle={_hex(text)}"
+        self.assertEqual([parts for _, _, parts in hex_fields(line)], [
+            ['ssh', 'nfs01.example.com', ':/x', 'ping 10.44.13.204']])
+        workdir, root = self._fixture({
+            'var/log/audit/audit.log': f"{line}\n",
+            'sos_logs/sos.log': 'quiet\n'})
+        cleaner, _ = _run_cleaner(self, join(workdir, 'run'), root,
+                                  False)
+        maps = {p.map_file_key: p.mapping for p in cleaner.parsers}
+        with open(join(root, 'var/log/audit/audit.log'),
+                  encoding='utf-8') as f:
+            cleaned = self._text(f.read())
+        host = maps['hostname_map'].get('nfs01.example.com')
+        address = maps['ip_map'].get('10.44.13.204')
+        self.assertNotEqual(host, 'nfs01.example.com')
+        self.assertEqual(cleaned, text.replace('nfs01.example.com', host)
+                         .replace('10.44.13.204', address))

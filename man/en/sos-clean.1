@@ -87,10 +87,18 @@ be obfuscated, as will 'www.redhat.com' and subdomains such as 'foo.redhat.com'.
 
 The short name of a host that is found under such a domain, 'foo' for 'foo.redhat.com',
 is also obfuscated wherever it stands alone. A short name that is a common word, such as
-the 'time' of 'time.redhat.com' or the 'mail' of 'mail.redhat.com', is left as written
-where it stands alone, since it would otherwise be replaced in ordinary text throughout
-the report; the full name is still obfuscated. This does not apply to the name of the
-host that generated the report or to names in its /etc/hosts, which are always
+the 'time' of 'time.redhat.com' or the 'mail' of 'mail.redhat.com', a word that sos itself
+writes in the paths of common reports, such as the 'system' of
+\fIusr/lib/systemd/system\fR, or a word of the name of a plugin that ran for the report,
+such as 'samba', is left as written where it stands alone, since it would otherwise be
+replaced in ordinary text and paths throughout the report. The full name is still
+obfuscated, and so is the short name on a line that also holds the full name, as an
+\fI/etc/hosts\fR entry does. The console says how many short names are left so, and the
+log names them. Any other short name is obfuscated in the names of files too, as those of
+virtual machines and cluster nodes are, which sos names files after. The short name of a
+host that only audit records, sshd's and PAM's log lines, or faillock's list of failed
+logins name as the client of a login is also left as written where it stands alone. This
+does not apply to the name of the host that generated the report, which is always
 obfuscated.
 
 A name under such a domain that is written after '*.', as 'apps.redhat.com' is in the
@@ -146,6 +154,12 @@ warning says how many there are. The names themselves are printed on the
 console only, since the logs ship in the archive, where the names stay as
 written. A username of two or three characters given with this option is
 obfuscated, and any such name can be given with \fB\-\-keywords\fR.
+
+A username longer than eight characters is also obfuscated where \fBps\fR,
+\fBtop\fR, \fBw\fR, \fBwho\fR or \fBlast\fR cut it short, as in 'crashov+'
+or 'crashove' for 'crashoverride', in the output of those commands, and of
+\fBiotop\fR and \fBpidstat\fR, that a report holds. Elsewhere such a form is
+left as written, since it may be an ordinary word, as 'security' is.
 .TP
 .B \-\-treat-certificates {obfuscate|keep|remove}
 How to treat certificate files (.csr, .crt, .pem, .key) found in the archive.

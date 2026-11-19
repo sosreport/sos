@@ -25,7 +25,8 @@ from sos.cleaner.preppers.usernames import UsernamePrepper
 from sos.cleaner.archives.sos import SoSReportArchive
 from sos.cleaner.engine.prep import Prepping, get_preppers
 from sos.options import SoSOptions
-from tests.unittests.cleaner_tests.cleaner_utils import (_in_place_cleaner,
+from tests.unittests.cleaner_tests.cleaner_utils import (_globbed,
+                                                         _in_place_cleaner,
                                                          _write_tree)
 
 
@@ -86,9 +87,10 @@ class PrepperTests(unittest.TestCase):
     def _report(files, is_sos=True, is_insights=False):
         """A stand-in for a report archive holding ``files``."""
         return mock.Mock(spec_set=('is_sos', 'is_insights',
-                                   'get_file_content'),
+                                   'get_file_content', 'glob_files'),
                          is_sos=is_sos, is_insights=is_insights,
-                         get_file_content=lambda path: files.get(path, ''))
+                         get_file_content=lambda path: files.get(path, ''),
+                         glob_files=lambda pattern: _globbed(files, pattern))
 
     def _host_items(self, files, **kwargs):
         prepper = HostnamePrepper(SoSOptions(domains=[]))
@@ -809,6 +811,9 @@ class PrepperTests(unittest.TestCase):
             is_sos = True
             is_insights = False
 
+            def glob_files(self, _pattern):
+                return []
+
             def get_file_content(self, path):
                 if 'lastlog' in path or 'last' in path:
                     return ('nova                     pts/0    10.0.0.1'
@@ -849,6 +854,9 @@ class PrepperTests(unittest.TestCase):
         class MockArchive:
             is_sos = True
             is_insights = False
+
+            def glob_files(self, _pattern):
+                return []
 
             def get_file_content(self, path):
                 if path == 'etc/sssd/sssd.conf':
@@ -949,9 +957,11 @@ class PrepperTests(unittest.TestCase):
                 'joey@ellingson.example pts/0 10.0.0.1 Mon\n'
                 'ELLINGSON\\cereal pts/1 10.0.0.2 Tue\n',
         }
-        archive = mock.Mock(spec_set=('get_file_content',),
+        archive = mock.Mock(spec_set=('get_file_content', 'glob_files'),
                             get_file_content=lambda path: files.get(path,
-                                                                    ''))
+                                                                    ''),
+                            glob_files=lambda pattern: _globbed(files,
+                                                                pattern))
         prepper = UsernamePrepper(SoSOptions(usernames=['test', 'ubuntu',
                                                         'razor']))
         items = prepper.get_items_for_map('username', archive)
@@ -968,6 +978,9 @@ class PrepperTests(unittest.TestCase):
         class MockArchive:
             is_sos = True
             is_insights = False
+
+            def glob_files(self, _pattern):
+                return []
 
             def get_file_content(self, path):
                 if path == 'etc/sssd/sssd.conf':
@@ -1084,6 +1097,88 @@ class PrepSourceReadingTests(unittest.TestCase):
         self.assertIn('cerealkiller', items)
         self.assertIn('acidburn', items)
 
+    def test_a_name_older_last_cuts_short_is_the_cut_form_of_its_name(self):
+        line = 'pts/0  10.0.0.5  Sun Nov 15 10:01:02 2026   still logged in'
+        prepper = UsernamePrepper(SoSOptions(usernames=[]))
+        items = prepper.get_items_for_map('username', PrepperTests._report({
+            'sos_commands/login/last': ''.join(
+                f"{name} {line}\n" for name in (
+                    'security', 'rgoodfel', 'cerealki', 'database',
+                    'zerocool')),
+            'sos_commands/login/last_-F': f"acidburn {line}\n",
+            'sos_commands/login/lastlog_-u_1000-60000':
+                'security01 pts/0\nrgoodfellow pts/1\ncerealkiller pts/2\n'
+                'cerealkilled pts/3\n',
+            'sos_commands/getent/getent_passwd':
+                'acidburnout:x:1009:1009::/home/acidburnout:/bin/bash\n',
+        }))
+        # a word sos keeps is the cut form of the one longer name it starts,
+        # and any other a name of its own, as a login of eight characters is
+        self.assertEqual(sorted(items), [
+            'acidburn', 'acidburnout', 'cerealki', 'cerealkilled',
+            'cerealkiller', 'rgoodfel', 'rgoodfellow', 'security01',
+            'zerocool'])
+        parser = SoSUsernameParser(config={})
+        for item in items:
+            parser.mapping.add(item)
+        parser.generate_item_regexes()
+        get = parser.mapping.get
+        with parser.cleaning_file('sos_commands/login/last_-F'):
+            self.assertEqual(
+                parser.parse_line('security pts/0; acidburn pts/1')[0],
+                f"{get('security01')} pts/0; {get('acidburn')} pts/1")
+        for name in ('etc/security/limits.conf',
+                     'sos_commands/networking/iptables_-t_security_-nvL'):
+            self.assertEqual(parser.parse_string_for_keys(name), name)
+        self.assertEqual(parser.parse_line('a security hole')[0],
+                         'a security hole')
+
+    def test_a_login_of_eight_characters_beside_a_longer_one_is_a_name(self):
+        # a directory user sssd keeps out of lastlog and getent, beside a
+        # local account
+        line = 'pts/0  10.0.0.5  Sun Nov 15 10:01:02 2026   still logged in'
+        prepper = UsernamePrepper(SoSOptions(usernames=[]))
+        items = prepper.get_items_for_map('username', PrepperTests._report({
+            'sos_commands/login/last_-F': f"rgoodfel {line}\n",
+            'sos_commands/login/lastlog_-u_1000-60000':
+                'rgoodfel-adm pts/0\n',
+        }))
+        self.assertEqual(sorted(items), ['rgoodfel', 'rgoodfel-adm'])
+        parser = SoSUsernameParser(config={})
+        for item in items:
+            parser.mapping.add(item)
+        parser.generate_item_regexes()
+        get = parser.mapping.get
+        self.assertEqual(
+            parser.parse_line('Accepted password for rgoodfel from')[0],
+            f"Accepted password for {get('rgoodfel')} from")
+        self.assertEqual(parser.parse_string_for_keys('home/rgoodfel/x'),
+                         f"home/{get('rgoodfel')}/x")
+        with parser.cleaning_file('sos_commands/login/last_-F'):
+            self.assertEqual(parser.parse_line(f"rgoodfel {line}")[0],
+                             f"{get('rgoodfel')} {line}")
+
+    def test_a_cut_name_that_names_a_plugin_or_module_is_a_word(self):
+        line = 'pts/0  10.0.0.5  Sun Nov 15 10:01:02 2026   still logged in'
+        prepper = UsernamePrepper(SoSOptions(usernames=[]))
+        items = prepper.get_items_for_map('username', PrepperTests._report({
+            'sos_commands/login/last_-F': ''.join(
+                f"{name} {line}\n" for name in (
+                    'watchdog', 'thinkpad', 'database')),
+            'sos_commands/getent/getent_passwd':
+                'watchdog01:x:1201:1201::/home/watchdog01:/bin/bash\n'
+                'thinkpad01:x:1202:1202::/home/thinkpad01:/bin/bash\n'
+                'database01:x:1203:1203::/home/database01:/bin/bash\n'
+                # a system account is no person
+                'database:x:27:27::/var/lib/database:/sbin/nologin\n',
+            'sos_commands/watchdog/wdctl': 'Device: /dev/watchdog\n',
+            'sos_commands/kernel/lsmod':
+                'Module                  Size  Used by\n'
+                'thinkpad_acpi         163840  0\n',
+        }))
+        self.assertEqual(sorted(items),
+                         ['database01', 'thinkpad01', 'watchdog01'])
+
     def test_a_long_name_is_found_as_ps_and_w_cut_it(self):
         parser = SoSUsernameParser(config={})
         for name in ('CrashOverride', 'phantom_phreak', 'acidburn',
@@ -1092,18 +1187,47 @@ class PrepSourceReadingTests(unittest.TestCase):
         parser.generate_item_regexes()
         get = parser.mapping.get
         crash, phreak = get('CrashOverride'), get('phantom_phreak')
-        self.assertEqual(
-            parser.parse_line('crashov+  1234  0.0 bash; crashove pts/0; '
-                              'phantom+ 99; phantom_ pts/1 phantom_phreak')[0],
-            f"{crash}  1234  0.0 bash; {crash} pts/0; {phreak} 99; "
-            f"{phreak} pts/1 {phreak}")
-        # a name of its own keeps its value, and a form two names are cut
-        # short to is left as written
-        line = 'acidburn acidbur+ cerealki cerealk+ cerealkiller'
-        self.assertEqual(
-            parser.parse_line(line)[0],
-            f"{get('acidburn')} {get('acidburnout')} cerealki cerealk+ "
-            f"{get('cerealkiller')}")
+        line = ('crashov+  1234  0.0 bash; crashove pts/0; phantom+ 99; '
+                'phantom_ pts/1 phantom_phreak')
+        with parser.cleaning_file('sos_commands/process/ps_auxwwwm'):
+            self.assertEqual(
+                parser.parse_line(line)[0],
+                f"{crash}  1234  0.0 bash; {crash} pts/0; {phreak} 99; "
+                f"{phreak} pts/1 {phreak}")
+            # a name of its own keeps its value, and a form two names are
+            # cut short to is left as written
+            self.assertEqual(
+                parser.parse_line('acidburn acidbur+ cerealki cerealk+ '
+                                  'cerealkiller')[0],
+                f"{get('acidburn')} {get('acidburnout')} cerealki cerealk+ "
+                f"{get('cerealkiller')}")
+            self.assertEqual(parser.parse_string_for_keys('etc/crashove'),
+                             'etc/crashove')
+        # anywhere else the forms are no names, in a file or a path
+        self.assertEqual(parser.parse_line(line)[0],
+                         f"crashov+  1234  0.0 bash; crashove pts/0; "
+                         f"phantom+ 99; phantom_ pts/1 {phreak}")
+        self.assertEqual(parser.parse_string_for_keys('etc/crashove/x'),
+                         'etc/crashove/x')
+
+    def test_names_are_cut_short_in_the_tables_of_processes_and_logins(self):
+        match = SoSUsernameParser.cut_short_files.match
+        for path in ('sos_commands/process/ps_auxwwwm',
+                     'sos_commands/process/ps_axo_pid_ppid_user',
+                     'sos_commands/process/iotop_-b_-o',
+                     'sos_commands/process/pidstat_-tl',
+                     'sos_commands/kvm/top_-b_-d_1_-n_5',
+                     'sos_commands/selinux/ps_auxZww',
+                     'sos_commands/login/w', 'sos_commands/login/who_-a',
+                     'sos_commands/login/last', 'sos_commands/login/last_-F'):
+            self.assertTrue(match(path), path)
+        for path in ('sos_commands/login/lastlog',
+                     'sos_commands/login/lslogins', 'etc/passwd',
+                     'var/log/secure', 'sos_commands/login/wtmp', 'ps',
+                     'sos_commands/podman/podman_ps',
+                     'sos_commands/process/pstree_-lp',
+                     'sos_commands/ceph_mon/ceph/ps_x'):
+            self.assertFalse(match(path), path)
 
     def test_tarball_cut_short_gives_no_content(self):
         with tempfile.TemporaryDirectory() as workdir:

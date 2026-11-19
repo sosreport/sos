@@ -7,6 +7,7 @@
 # See the LICENSE file in the source distribution for further information.
 
 import io
+import json
 import os
 import shutil
 import tarfile
@@ -16,10 +17,12 @@ from os.path import join
 from unittest import mock
 
 from sos.cleaner.archives.members import FIRST_USER_ID, MemberLedger
+from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
 from sos.cleaner.parsers.username_parser import SoSUsernameParser
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings.username_map import SoSUsernameMap
+from sos.cleaner.engine.scan import plugins_in, plugins_of
 from sos.cleaner.preppers.hostname import HostnamePrepper
 from sos.cleaner.preppers.usernames import UsernamePrepper
 from sos.cleaner.archives.sos import SoSReportArchive
@@ -164,9 +167,309 @@ class CommonWordHostTests(unittest.TestCase):
             'gibson.ellingson.com': 'host1.obfuscateddomain0.com'}}
         parser = SoSHostnameParser(config={'hostname_map': section})
         parser.generate_item_regexes()
+        self.assertEqual(parser.parse_line('time on gibson')[0],
+                         'time on host1')
+        self.assertEqual(parser.parse_line('ntp: time.ellingson.com')[0],
+                         'ntp: host0.obfuscateddomain0.com')
+
+
+class ReportWordTests(_ArchiveFixture, unittest.TestCase):
+    """A host's short name that is a word sos itself writes in a report's
+    paths, or a word of the name of a plugin that ran, is replaced only
+    where it stands with more than the word"""
+
+    def test_only_fixed_words_and_plugin_names_are_kept_as_words(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add('ellingson.com')
+        # as the cleaner feeds what the hostname prepper found
+        parser.mapping.mark_known(['gibson'])
+        for name in ('system.ellingson.com', 'razor.ellingson.com',
+                     'gibson.ellingson.com', 'samba.ellingson.com',
+                     'zerocool.ellingson.com', 'nova.ellingson.com'):
+            parser.mapping.add(name)
+        held = parser.mapping.leave_plugin_words(
+            {'samba', 'openstack_nova', 'ceph_mon'})
+        # a guest named after its host names a file after the host, but
+        # no path holds a name back any more; the report's own host is
+        # replaced wherever it stands
+        self.assertEqual(held, {'system', 'samba', 'nova'})
         self.assertEqual(
-            parser.parse_line('time on gibson, time.ellingson.com')[0],
-            'time on host1, host0.obfuscateddomain0.com')
+            parser.parse_line('system samba nova by razor, zerocool and '
+                              'gibson')[0],
+            'system samba nova by host1, host4 and host2')
+        self.assertEqual(
+            parser.parse_string_for_keys('etc/libvirt/qemu/zerocool.xml'),
+            'etc/libvirt/qemu/host4.xml')
+        for path in ('usr/lib/systemd/system', 'etc/samba/smb.conf'):
+            self.assertEqual(parser.parse_string_for_keys(path), path)
+        parser.mapping.add_regex_item('samba')
+        self.assertEqual(parser.parse_line('samba')[0], 'samba')
+
+    def test_plugin_names_come_from_the_manifest_and_sos_commands(self):
+        report = {'components': {'report': {'plugins': {
+            'samba': {'files': [{'specification': '/srv/zerocool/x'}]},
+            'openstack_nova': {}}}}}
+        self.assertEqual(plugins_of(json.dumps(report)),
+                         {'samba', 'openstack_nova'})
+        # a collect's manifest names no plugin, nor does one that is cut
+        self.assertEqual(plugins_of(json.dumps(
+            {'components': {'collect': {'nodes': ['zerocool']}}})), set())
+        self.assertEqual(plugins_of('{"components": {"rep'), set())
+        self.assertEqual(plugins_in([
+            'sos_commands/virsh/virsh_-r_dominfo_zerocool',
+            'sos_commands/kubernetes/razor/pods',
+            'sos_commands/top_level_file', 'etc/samba/smb.conf']),
+            {'virsh', 'kubernetes'})
+
+    def test_a_line_with_the_full_name_has_its_short_name_replaced(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add('ellingson.com')
+        for name in ('mail.ellingson.com', 'system.ellingson.com'):
+            parser.mapping.add(name)
+        self.assertEqual(
+            parser.parse_line('10.0.0.5 mail.ellingson.com mail')[0],
+            '10.0.0.5 host0.obfuscateddomain0.com host0')
+        self.assertEqual(
+            parser.parse_line('system.ellingson.com,system ssh-rsa AAAA')[0],
+            'host1.obfuscateddomain0.com,host1 ssh-rsa AAAA')
+        # with no full name on the line, or one of another domain's host
+        self.assertEqual(parser.parse_line('mail system')[0], 'mail system')
+        self.assertEqual(parser.parse_line('mail.example.org mail')[0],
+                         'mail.example.org mail')
+
+    def test_a_report_keeps_the_words_and_logs_which(self):
+        manifest = json.dumps(
+            {'components': {'report': {'plugins': {'samba': {}}}}})
+        workdir, root = self._fixture({
+            'etc/hosts': '10.0.0.5 system.example.com system\n'
+                         '10.0.0.6 zerocool.example.com\n'
+                         '10.0.0.7 samba.example.com\n',
+            'etc/libvirt/qemu/zerocool.xml': '<name>zerocool</name>\n',
+            'sos_reports/manifest.json': manifest,
+            'usr/lib/systemd/system/sshd.service': 'WantedBy=multi-user\n',
+            'var/log/messages': 'system booted; samba up; zerocool on\n'})
+        cleaner = self._cleaner(workdir, start=True)
+        self.addCleanup(cleaner.finalize)
+        cleaner.generate_parser_item_regexes()
+        with self.assertLogs('sos_ui', level='WARNING') as console, \
+                self.assertLogs('sos', level='INFO') as logs:
+            _ArchiveFixture._clean_with(cleaner, root)
+        self.assertTrue([line for line in console.output
+                         if 'words sos itself writes' in line and
+                         ': 2 of them' in line])
+        self.assertFalse([line for line in console.output
+                          if 'samba' in line or 'system' in line])
+        self.assertTrue([line for line in logs.output
+                         if line.startswith('INFO:') and
+                         line.endswith('The names: samba, system')])
+        read = _ArchiveFixture._read
+        hosts = read(join(root, 'etc/hosts')).splitlines()
+        self.assertRegex(hosts[0], r'^\S+ (host\d+)\.obfuscateddomain0\.com '
+                                   r'\1$')
+        self.assertRegex(read(join(root, 'var/log/messages')),
+                         r'^system booted; samba up; host\d+ on\n$')
+        guests = os.listdir(join(root, 'etc/libvirt/qemu'))
+        self.assertEqual(len(guests), 1)
+        self.assertRegex(guests[0], r'^host\d+\.xml$')
+        self.assertEqual(read(join(root, 'etc/libvirt/qemu', guests[0])),
+                         f"<name>{guests[0][:-4]}</name>\n")
+        self.assertTrue(os.path.isfile(
+            join(root, 'usr/lib/systemd/system/sshd.service')))
+
+
+class AuditNameTests(unittest.TestCase):
+    """A name only an audit record gives is replaced in full, but its short
+    name is not replaced where it stands alone"""
+
+    SCANNER = 'static.88.99.1.2.clients.example.net'
+    RECORD = ("type=USER_LOGIN msg=audit(1700000000.379:101): pid=1 uid=0 "
+              "auid=4294967295 msg='op=login acct=\"root\" "
+              "exe=\"/usr/sbin/sshd\" hostname=%s addr=10.1.2.3 "
+              "terminal=ssh res=failed'\n")
+
+    def test_its_short_name_has_a_value_but_no_key(self):
+        parser = SoSHostnameParser(config={})
+        mapping = parser.mapping
+        value = mapping.add_item(self.SCANNER, 'audit')
+        self.assertEqual(mapping.add_item(self.SCANNER, 'audit'), value)
+        self.assertNotIn('static', mapping.dataset)
+        self.assertEqual(parser.parse_line('proto static')[0],
+                         'proto static')
+        # met again in a record, the name gives nothing; anywhere else, the
+        # short name, for the round to give its key
+        record = self.RECORD % self.SCANNER
+        self.assertEqual(parser.scan_record(record), [])
+        self.assertEqual(
+            parser.scan_line(f"Invalid user admin from {self.SCANNER}"),
+            [('static', 24)])
+        # and so after a mapping file, which holds no key for it
+        section = mapping.export_section()
+        self.assertNotIn('static', section['entries'])
+        again = SoSHostnameParser(config={'hostname_map': section})
+        self.assertEqual(again.scan_record(record), [])
+        self.assertEqual(
+            again.scan_line(f"Invalid user admin from {self.SCANNER}"),
+            [('static', 24)])
+        again.mapping.freeze()
+        for item in (self.SCANNER, 'static'):
+            again.mapping.get(item)
+            self.assertNotIn('static', again.mapping.dataset)
+        self.assertEqual(again.mapping.get(self.SCANNER), value)
+        again.mapping.thaw()
+        self.assertEqual(
+            again.scan_line(f"Invalid user admin from {self.SCANNER}"),
+            [('static', 24)])
+        # a name from anywhere else gives the short name its key, with the
+        # value the name has
+        again = SoSHostnameParser(config={'hostname_map': section})
+        again.mapping.add('static.ellingson.com')
+        self.assertEqual(again.mapping.get('static'),
+                         value.split('.', maxsplit=1)[0])
+        again.generate_item_regexes()
+        self.assertEqual(again.parse_line('proto static')[0],
+                         f"proto {value.split('.', maxsplit=1)[0]}")
+
+    def test_a_login_line_names_its_client_as_an_audit_record_does(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add_item(self.SCANNER, 'audit')
+        for line in (
+                f"Nov 17 10:00:01 gibson sshd[812]: Invalid user admin from "
+                f"{self.SCANNER} port 41022",
+                f"Nov 17 10:00:02 gibson sshd-session[813]: Connection "
+                f"closed by {self.SCANNER} port 41022 [preauth]",
+                f"Nov 17 10:00:03 gibson vsftpd[90]: pam_unix(vsftpd:auth): "
+                f"authentication failure; logname= uid=0 euid=0 tty=ftp "
+                f"ruser= rhost={self.SCANNER}  user=root",
+                f"2026-11-17 10:00:04 RHOST {self.SCANNER}{' ' * 16}V"):
+            with self.subTest(line=line):
+                self.assertEqual(parser.scan_line(line), [])
+                self.assertEqual(
+                    parser.match_kind(line, line.index(self.SCANNER)),
+                    'audit')
+        # the host that wrote the line is no client
+        line = (f"Nov 17 10:00:01 {self.SCANNER} sshd[812]: Server "
+                f"listening on :: port 22.")
+        self.assertEqual(parser.scan_line(line), [('static', 16)])
+        self.assertIsNone(parser.match_kind(line, 16))
+        # nor is a host a rule of hosts.allow names for sshd
+        line = f"sshd: {self.SCANNER}"
+        self.assertEqual(parser.scan_line(line), [('static', 6)])
+        self.assertIsNone(parser.match_kind(line, 6))
+
+    def _clean(self, files):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir, ignore_errors=True)
+        target = join(workdir, 'sosreport-gibson')
+        for name, content in files.items():
+            os.makedirs(os.path.dirname(join(target, name)), exist_ok=True)
+            with open(join(target, name), 'w', encoding='utf-8') as f:
+                f.write(content)
+        cleaner, parsers = _in_place_cleaner(self, workdir, start=False,
+                                             jobs=1, quiet=True)
+        cleaner.set_target_path(target)
+        with mock.patch('sys.stdout', io.StringIO()):
+            cleaner.execute()
+        cleaner.finalize()
+        cleaned = {}
+        for name in files:
+            with open(join(target, name), encoding='utf-8') as f:
+                cleaned[name] = f.read()
+        return cleaned, parsers['hostname_map'].mapping
+
+    def test_a_report_keeps_the_word_unless_another_file_names_the_host(self):
+        files = {
+            'sos_logs/sos.log': '',
+            'sos_commands/host/hostname': 'gibson.ellingson.com\n',
+            'var/log/audit/audit.log': self.RECORD % self.SCANNER,
+            'var/log/messages':
+                'kernel: audit: type=1112 ' + self.RECORD % self.SCANNER +
+                'NetworkManager: route proto static metric 100\n',
+        }
+        cleaned, mapping = self._clean(files)
+        value = mapping.dataset[self.SCANNER]
+        self.assertNotIn(self.SCANNER, ''.join(cleaned.values()))
+        self.assertIn(value, cleaned['var/log/audit/audit.log'])
+        self.assertIn('route proto static metric', cleaned['var/log/messages'])
+        # sshd and PAM name the scanner too, and a host under the report's
+        # domain the audit logs do not hold
+        other = 'static.vpn.ellingson.com'
+        files['var/log/secure'] = (
+            f"Nov 17 10:00:01 gibson sshd[812]: Invalid user admin from "
+            f"{self.SCANNER} port 41022\n"
+            f"Nov 17 10:00:02 gibson sshd[814]: pam_unix(sshd:auth): "
+            f"authentication failure; logname= uid=0 euid=0 tty=ssh ruser= "
+            f"rhost={other}  user=root\n")
+        files['sos_commands/pam/faillock'] = (
+            f"root:\nWhen                Type  Source{' ' * 43}Valid\n"
+            f"2026-11-17 10:00:03 RHOST {self.SCANNER}{' ' * 16}V\n")
+        cleaned, mapping = self._clean(files)
+        text = ''.join(cleaned.values())
+        for name in (self.SCANNER, other):
+            with self.subTest(name=name):
+                self.assertNotIn(name, text)
+                self.assertIn(mapping.dataset[name], text)
+        self.assertIn('route proto static metric', cleaned['var/log/messages'])
+        # a file that names the scanner otherwise, as last's list of the
+        # logins that got in, gives the short name its key
+        files['sos_commands/login/last_-F_-w'] = (
+            f"admin    pts/0        {self.SCANNER} Mon Nov 17 10:00:05 2026"
+            f"   still logged in\n")
+        cleaned, mapping = self._clean(files)
+        value = mapping.dataset[self.SCANNER]
+        self.assertIn(f"route proto {value.split('.', maxsplit=1)[0]} metric",
+                      cleaned['var/log/messages'])
+
+
+class CutShortNameTests(_ArchiveFixture, unittest.TestCase):
+    """The forms ps, w and the like cut a long user name to are that name
+    in their output alone"""
+
+    def test_a_cut_form_that_is_a_word_stays_a_word_elsewhere(self):
+        workdir, root = self._fixture({
+            'etc/security/limits.conf': '# Security policy for this host\n',
+            'etc/passwd': 'operator:x:11:0:operator:/root:/sbin/nologin\n',
+            'sos_commands/process/ps_auxwwwm':
+                'security 812 0.0 sshd\noperator 9 0.0 cron\n',
+            'var/log/secure': 'session opened for user security01\n'})
+        cleaner = self._cleaner(workdir, start=True,
+                                known=(('username_map', 'security01'),
+                                       ('username_map', 'operator1')))
+        self.addCleanup(cleaner.finalize)
+        cleaner.generate_parser_item_regexes()
+        _ArchiveFixture._clean_with(cleaner, root)
+        read = _ArchiveFixture._read
+        self.assertEqual(read(join(root, 'etc/security/limits.conf')),
+                         '# Security policy for this host\n')
+        self.assertEqual(read(join(root, 'etc/passwd')),
+                         'operator:x:11:0:operator:/root:/sbin/nologin\n')
+        self.assertRegex(read(join(root, 'sos_commands/process/ps_auxwwwm')),
+                         r'^obfuscateduser(\d+) 812 0\.0 sshd\n'
+                         r'obfuscateduser(?!\1)\d+ 9 0\.0 cron\n$')
+        self.assertRegex(read(join(root, 'var/log/secure')),
+                         r'^session opened for user obfuscateduser\d+\n$')
+
+    def test_a_table_cleaned_in_parts_has_its_cut_forms_replaced(self):
+        table = 'sos_commands/process/ps_auxwwwm'
+        workdir, root = self._fixture({
+            table: ''.join(f"securit+ {pid} 0.0 sshd\n"
+                           for pid in range(400))})
+        engine = DataDirArchive(root, workdir, False, 'obfuscate').engine
+        engine.archive.extract()
+        cleaner = self._cleaner(join(workdir, 'run'), jobs=2, start=True,
+                                known=(('username_map', 'security01'),))
+        self.addCleanup(cleaner.finalize)
+        cleaner.generate_parser_item_regexes()
+        engine.parsers = cleaner.parsers
+        parts = engine.cut(join(root, table), 2)
+        self.assertEqual(len(parts), 2)
+        for part in parts:
+            written = engine.obfuscate_part(part)
+            self.addCleanup(os.remove, written.temp)
+            self.assertIsNone(written.error)
+            with open(written.temp, encoding='utf-8') as f:
+                content = f.read()
+            self.assertNotIn('securit', content)
+            self.assertIn('obfuscateduser', content)
 
 
 class ShortNameTests(unittest.TestCase):

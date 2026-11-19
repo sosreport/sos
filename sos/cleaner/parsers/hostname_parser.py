@@ -13,6 +13,27 @@ from sos.cleaner.parsers import SoSCleanerParser
 from sos.cleaner.mappings import ESCAPE_END
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 
+# where a line names the client of a login as an audit record does: after
+# sshd's tag, as in 'sshd[812]: Invalid user admin from <host> port 41022',
+# and after a PAM module's 'rhost=', as in 'pam_unix(vsftpd:auth):
+# authentication failure; ... rhost=<host>', in the secure log, the
+# messages and the journal, and after the type of a failed login in
+# faillock's list, as in '2026-11-17 10:00:01 RHOST <host>  V'. The name
+# before the tag is the host that wrote the line. The tag has the pid:
+# 'sshd: <host>' in hosts.allow is a rule
+_LOGIN = re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} RHOST +|'
+                    r'\bsshd(?:-session|-auth)?\[[0-9]+\]: |\brhost=')
+
+
+def _client_start(line):
+    """Where the part of ``line`` that names the client of a login starts,
+    see _LOGIN, or None for a line that names none."""
+    if 'sshd' not in line and 'rhost=' not in line and \
+            'RHOST' not in line:
+        return None
+    login = _LOGIN.search(line)
+    return None if login is None else login.end()
+
 
 class SoSHostnameParser(SoSCleanerParser):
 
@@ -55,8 +76,11 @@ class SoSHostnameParser(SoSCleanerParser):
 
     def _parse_stages(self, line, tokens):
         """We are overriding parent method since we need to swap ordering of
-        _parse_line_with_compiled_regexes and _parse_line calls.
+        _parse_line_with_compiled_regexes and _parse_line calls. A short
+        name kept as a word is replaced where the line holds its full name
+        too, see ``SoSHostnameMap.held_with_full_name()``.
         """
+        held = self.mapping.held_with_full_name(line)
         line, count = self._parse_known_forms(line)
         line, _count = self._parse_line(line)
         count += _count
@@ -64,6 +88,10 @@ class SoSHostnameParser(SoSCleanerParser):
             line, _rcount = self._parse_line_with_compiled_regexes(line,
                                                                    tokens)
             count += _rcount
+        for word in held:
+            line, _hcount = self._put_known(
+                line, word, self.mapping.get_regex_result(word))
+            count += _hcount
         return line, count
 
     def _matches(self, line):
@@ -156,12 +184,45 @@ class SoSHostnameParser(SoSCleanerParser):
     def scan_name(self, name):
         return self._scan_matches(name, self.mapping.candidate_in_name)
 
+    def scan_line(self, line):
+        """A line that names the client of a login, see _LOGIN, is scanned
+        as an audit record is from where it does, see scan_record().
+        """
+        found = super().scan_line(line)
+        start = _client_start(line) if found else None
+        if start is None:
+            return found
+        return self._without_held(found, start)
+
+    def scan_record(self, text):
+        """A known name an audit record holds gives no short name an audit
+        record held back its key, see ``SoSHostnameMap.add_item()``: such a
+        name's candidate is that short name.
+        """
+        found = super().scan_line(text)
+        if not found:
+            return found
+        return self._without_held(found)
+
+    def _without_held(self, found, start=0):
+        """``found`` without the short names an audit record held back that
+        the names from ``start`` on would give their keys."""
+        held_back = self.mapping.held_back
+        return [(item, at) for item, at in found
+                if at < start or held_back(item) != item]
+
     def match_kind(self, line, start):
         """A name right after '*.' is one a wildcard stands under, as
         'apps.example.com' in a certificate's '*.apps.example.com': the
         map gives it its value as a domain, see
-        ``SoSHostnameMap.add_wildcard()``.
+        ``SoSHostnameMap.add_wildcard()``. One where a line names the
+        client of a login, see _LOGIN, is given its value as a name the
+        audit logs gave the preppers, see ``SoSHostnameMap.add_item()``:
+        its short name is given no key.
         """
         if start >= 2 and line[start - 2:start] == '*.':
             return 'wildcard'
+        client = _client_start(line)
+        if client is not None and start >= client:
+            return 'audit'
         return None

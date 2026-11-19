@@ -211,6 +211,14 @@ class SoSCleanerParser():
         """
 
     @contextlib.contextmanager
+    def cleaning_file(self, rel_name):  # pylint: disable=unused-argument
+        """Clean, within this, the content of the file at ``rel_name``, a
+        path in the archive: a parser that reads some files otherwise sets
+        itself for them. The base parser cleans every file alike.
+        """
+        yield
+
+    @contextlib.contextmanager
     def looking_up_only(self):
         """Clean, within this, a file the parser skips by its own
         ``parser_skip_files``, in which what its pattern takes is often no
@@ -604,6 +612,15 @@ class SoSCleanerParser():
         if self._finders:
             found.sort(key=lambda item: item[1])
         return found
+
+    def scan_record(self, text):
+        """``scan_line()`` for ``text``, a line that may be an audit record,
+        or a field of one written as hex. The base parser scans it as any
+        line.
+
+        :rtype: ``list``
+        """
+        return self.scan_line(text)
 
     def match_kind(self, line, start):  # pylint: disable=unused-argument
         """The kind of the item a match that starts at ``start`` in

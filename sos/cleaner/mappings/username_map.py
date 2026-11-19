@@ -46,6 +46,8 @@ class SoSUsernameMap(SoSMap):
         # each form a name is cut short to, to the name, or to None where
         # two names are cut short to it
         self._cut_short = {}
+        # the regex each of those forms is found by, see cut_forms_on()
+        self._cut_regexes = {}
         super().__init__(*args, **kwargs)
 
     def ignore_item(self, item):
@@ -77,8 +79,9 @@ class SoSUsernameMap(SoSMap):
     def add_regex_item(self, item):
         """A name longer than ps, w and who write is looked for as they
         write it too, 'crashov+' and 'crashove' for 'crashoverride', and
-        written as the name, unless another name is cut short to the same
-        or the map holds that form as a name of its own.
+        written as the name, but only in their output, see
+        ``cut_forms_on()``, and unless another name is cut short to the
+        same or the map holds that form as a name of its own.
         """
         super().add_regex_item(item)
         lowered = item.lower()
@@ -89,13 +92,27 @@ class SoSUsernameMap(SoSMap):
         for form in (lowered[:width - 1] + '+', lowered[:width]):
             source = self._cut_short.setdefault(form, lowered)
             if source == lowered:
-                if form not in self._regexes_made:
-                    self._regex_source[form] = item
-                    super().add_regex_item(form)
+                self._regex_source.setdefault(form, item)
             elif source is not None:
                 self._cut_short[form] = None
                 if form not in self.dataset and \
                         self._regex_source.get(form) != form:
                     self._regex_source.pop(form, None)
-                    self._regexes_made.discard(form)
-                    self.generate_compiled_regexes()
+
+    def cut_forms_on(self, line):
+        """The forms long names are cut short to, see ``add_regex_item()``,
+        that ``line`` may hold, each with its regex: a form is a name only
+        in the output of the commands that cut names so, and a name of its
+        own, as 'security' is, keeps its own value.
+        """
+        lowered = line.lower()
+        found = []
+        for form, source in self._cut_short.items():
+            if source is None or form not in lowered or \
+                    form in self._regexes_made:
+                continue
+            if form not in self._cut_regexes:
+                self._cut_regexes[form] = re.compile(
+                    rf'(?<![\w.@-]){re.escape(form)}(?!\w)', re.I)
+            found.append((form, self._cut_regexes[form]))
+        return found

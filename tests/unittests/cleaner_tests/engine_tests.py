@@ -121,6 +121,15 @@ class PassOneScanTests(_ArchiveFixture, unittest.TestCase):
             'lord-nikon.example.conf', 'lord-nikon.example.conf.conf',
             'cereal-killer.example.com', 'cereal-killer.example.com.conf',
             'lord-nikon.example.org', 'example.com', '._.'))
+
+        def held():
+            mapping = hosts()
+            mapping.add_item('static.88.99.1.2.clients.example.net', 'audit')
+            return mapping
+
+        self._assert_candidate_matches_get(held, (
+            'static.88.99.1.2.clients.example.net', 'static', 'STATIC',
+            'STATIC.88.99.1.2.CLIENTS.EXAMPLE.NET', 'dynamic'))
         self._assert_candidate_matches_get(hosts, (
             'messages-lord-nikon.example.com',
             '_messages.cereal-killer.example.com',

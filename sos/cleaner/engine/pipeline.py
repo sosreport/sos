@@ -332,6 +332,7 @@ class ArchiveRun():
         result, self.result = self.result, None
         with rounds.locked(), rounds.values_as_found(self.archive):
             summary = rounds.allocate(result)
+        self.context.leave_plugin_words(result.plugins, result.files)
         if self.dry:
             for key, booty in summary.items():
                 for item, position in booty.items():

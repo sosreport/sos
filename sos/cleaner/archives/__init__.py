@@ -24,7 +24,7 @@ import re
 import zlib
 
 from pathlib import PurePosixPath
-from sos.cleaner.engine import FileEngine, is_binary
+from sos.cleaner.engine import MANIFEST, FileEngine, is_binary
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
 from sos.cleaner.archives.members import MemberLedger, member_parts
 from sos.cleaner.engine.workers import Children
@@ -35,8 +35,6 @@ from sos import __version__
 NAME_MAX = 255
 # longest file extension, in bytes, to keep when shortening a name
 NAME_EXT_MAX = 16
-# where an sos report or collect archive has its manifest
-MANIFEST = 'sos_reports/manifest.json'
 
 
 def _path_is_within(directory, target):
