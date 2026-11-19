@@ -125,15 +125,15 @@ def archive_worker(pool):
     engine = arc.engine
     result = ScanResult() if pool.task == 'scan' else None
     written = []
-    if pool.task == 'obfuscate':
-        arc.renames = []
-        for parser in engine.parsers:
-            parser.mapping.freeze()
-    # no map changes in this process from here on
-    for parser in engine.parsers:
-        parser.mapping.values_real = not arc.cleaned_before
-        parser.remember()
     try:
+        if pool.task == 'obfuscate':
+            arc.renames = []
+            for parser in engine.parsers:
+                parser.mapping.freeze()
+        # no map changes in this process from here on
+        for parser in engine.parsers:
+            parser.mapping.values_real = not arc.cleaned_before
+            parser.remember()
         while True:
             item = pool.next_file()
             if item is None:
@@ -430,10 +430,11 @@ class ArchiveRun():
 
         :raises CleanerFatalError: if the archive's name cannot be cleaned
         """
-        parsers = self.context.parsers
-        for parser in parsers:
-            parser.mapping.freeze()
+        frozen = []
         try:
+            for parser in self.context.parsers:
+                parser.mapping.freeze()
+                frozen.append(parser)
             joined = self.archive.engine.join_parts(written)
             unrenamed.extend(self.rename_directories())
             unrenamed.extend(self.rename_symlinks())
@@ -441,8 +442,9 @@ class ArchiveRun():
             return (self.context.obfuscate_string(self.archive.archive_name),
                     ) + joined
         finally:
+            # a map frozen already is another caller's to thaw
             add_misses(misses, {p.map_file_key: p.mapping.thaw()
-                                for p in parsers})
+                                for p in frozen})
 
     def rename_symlinks(self):
         """Iterate over symlinks in the archive and obfuscate their names.

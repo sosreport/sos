@@ -1349,7 +1349,12 @@ third party.
         return path
 
     def obfuscate_file(self, filename):
-        with self.rounds.late():
+        """Clean ``filename``, a log of the run's own, as a file of the
+        target is: the logs and the target's name hold the values of an
+        archive cleaned before, see ``SoSObfuscationArchive.cleaned_before``.
+        """
+        with self.rounds.late(), \
+                self.rounds.values_as_found(self.main_archive):
             self.main_archive.engine.obfuscate_arc_file(filename)
         self.results.failed_files.extend(
             self.context.report_failed_files(self.main_archive))
@@ -1359,9 +1364,11 @@ third party.
     def obfuscate_string(self, string_data):
         """The obfuscated form of a name: an archive's, a map's, or one
         report and collect write their output under, see
-        ``RunContext.obfuscate_string()``.
+        ``RunContext.obfuscate_string()``. Each is made from the target's
+        name, and so is cleaned as a name of the target is.
         """
-        return self.context.obfuscate_string(string_data)
+        with self.rounds.values_as_found(self.main_archive):
+            return self.context.obfuscate_string(string_data)
 
     def output_ledger(self):
         """The ledger for sos report or sos collect to write the archive

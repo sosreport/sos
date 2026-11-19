@@ -102,8 +102,9 @@ class SoSUsernameMap(SoSMap):
     def cut_forms_on(self, line):
         """The forms long names are cut short to, see ``add_regex_item()``,
         that ``line`` may hold, each with its regex: a form is a name only
-        in the output of the commands that cut names so, and a name of its
-        own, as 'security' is, keeps its own value.
+        in the output of the commands that cut names so, see the
+        CutUserNames finder, and a name of its own, as 'security' is,
+        keeps its own value.
         """
         lowered = line.lower()
         found = []

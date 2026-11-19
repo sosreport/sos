@@ -216,14 +216,16 @@ class RunContext():
         nothing gets a value it did not have.
         """
         ellingson = [p for p in self.parsers if p.cleans_owner_names]
-        for parser in ellingson:
-            parser.mapping.freeze()
+        frozen = []
         try:
+            for parser in ellingson:
+                parser.mapping.freeze()
+                frozen.append(parser)
             for parser in ellingson:
                 name = parser.parse_line(name)[0]
         finally:
             # after pass two, whose misses are already counted
-            for parser in ellingson:
+            for parser in frozen:
                 parser.mapping.thaw()
         return name
 

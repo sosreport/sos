@@ -841,6 +841,7 @@ class NodePipelineTests(unittest.TestCase):
             'sos_logs/sos.log': 'quiet\n'})
         cleaner.nested_archive = mock.Mock(extracted_path=collect,
                                            is_tarfile=False)
+        cleaner.main_archive = cleaner.nested_archive
         archive = mock.Mock()
 
         # pylint: disable-next=unused-argument
@@ -875,6 +876,7 @@ class NodePipelineTests(unittest.TestCase):
                 'sos_logs/sos.log': 'quiet\n'})
             cleaner.nested_archive = mock.Mock(
                 extracted_path=collect, is_tarfile=target_is_tarball)
+            cleaner.main_archive = cleaner.nested_archive
             tarball = join(workdir, 'sos-collector-obfuscated.tar.xz')
             archive = mock.Mock()
             archive.name.return_value = tarball

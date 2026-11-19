@@ -37,7 +37,7 @@ from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.mappings.username_map import SoSUsernameMap
-from sos.cleaner.engine.scan import (CERTIFICATE, FAILED, KEEP, SCAN,
+from sos.cleaner.engine.scan import (CERTIFICATE, FAILED, KEEP, SCAN, UNPARSED,
                                      FileAction, ScanResult)
 from sos.cleaner.engine.pipeline import ArchiveRun, archive_worker
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
@@ -605,7 +605,6 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
     def test_late_file_that_cannot_be_cleaned_is_removed_and_reported(self):
         workdir, root = self._fixture(self.FILES)
         cleaner, _ = self._clean(workdir, root)
-        cleaner.main_archive = self._clean_with(cleaner, root)
         self.assertEqual(cleaner.results.failed_files, [])
         late = join(root, 'sos_logs/sos.log')
         os.makedirs(os.path.dirname(late))
@@ -619,6 +618,31 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         self.assertEqual(cleaner.results.failed_files,
                          ['sos_logs/sos.log'])
         self.assertIn('sos_logs/sos.log', logs.output[0])
+
+    def test_late_files_and_names_take_a_value_as_the_target_does(self):
+        noted = json.dumps({'components': {
+            'report': {}, 'cleaner': {'cleaned_by': 'sos clean'}}})
+        for cleaned_before in (False, True):
+            with self.subTest(cleaned_before=cleaned_before):
+                files = {'var/log/messages': 'up\n'}
+                if cleaned_before:
+                    files[MANIFEST] = noted
+                workdir, root = self._fixture(files)
+                cleaner, maps = self._clean(
+                    workdir, root, known=(('ip_map', '10.0.0.1'),))
+                fake = maps['ip_map'].dataset['10.0.0.1']
+                late = join(root, 'sos_logs/sos.log')
+                os.makedirs(os.path.dirname(late))
+                with open(late, 'w', encoding='utf-8') as f:
+                    f.write(f"ran on {fake}\n")
+                cleaner.obfuscate_file(late)
+                name = cleaner.obfuscate_string(f"run on {fake}")
+                # a report sos clean has not cleaned holds real addresses
+                own = fake if cleaned_before else maps['ip_map'].dataset[fake]
+                self.assertNotIn(own, ('10.0.0.1', None))
+                with open(late, encoding='utf-8') as f:
+                    self.assertEqual(f.read(), f"ran on {own}\n")
+                self.assertEqual(name, f"run on {own}")
 
     def test_repacked_archive_names_an_unknown_person_by_id_only(self):
         workdir, root = self._fixture(self.FILES)
@@ -786,6 +810,31 @@ class FileEngineTests(unittest.TestCase):
         archive.update_sub_count.assert_called_once_with(1)
         self.assertEqual(engine.failed_files, [])
 
+    def test_an_engine_given_no_parsers_stops_the_run(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        os.makedirs(os.path.join(root, 'var', 'log'))
+        log_path = os.path.join(root, 'var', 'log', 'jam.log')
+        with open(log_path, 'w', encoding='utf-8') as log:
+            log.write('peer 10.20.30.40 up\n')
+        archive = mock.Mock(extracted_path=root)
+        archive.should_skip_file.return_value = False
+        archive.should_remove_file.return_value = False
+        archive.is_packed_dir_tarball.return_value = False
+        engine = FileEngine(archive, False, 'obfuscate')
+        # rather than keep every file as written
+        for step in (lambda: engine.classify_file(log_path),
+                     lambda: engine.scan_arc_file(log_path, ScanResult()),
+                     lambda: engine.obfuscate_arc_file(log_path),
+                     lambda: engine.obfuscate_string('jam.log')):
+            with self.assertRaises(CleanerFatalError):
+                step()
+        with open(log_path, encoding='utf-8') as log:
+            self.assertEqual(log.read(), 'peer 10.20.30.40 up\n')
+        # no parser at all is a choice a run can make
+        engine.parsers = []
+        self.assertEqual(engine.classify_file(log_path).action, UNPARSED)
+
 
 class NameFormTests(_ArchiveFixture, unittest.TestCase):
     """An address or MAC in a file or directory name is found as in file
@@ -890,7 +939,8 @@ class EnginePackageTests(unittest.TestCase):
     def test_no_plugin_package_imports_the_engine(self):
         cleaner_dir = os.path.dirname(sys.modules['sos.cleaner'].__file__)
         found = []
-        for package in ('mappings', 'parsers', 'preppers'):
+        for package in ('codecs', 'mappings', 'parsers', 'finders',
+                        'preppers'):
             directory = join(cleaner_dir, package)
             for name in sorted(os.listdir(directory)):
                 if not name.endswith('.py'):

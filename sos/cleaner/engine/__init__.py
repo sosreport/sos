@@ -10,8 +10,8 @@
 # See the LICENSE file in the source distribution for further information.
 
 """How a run of sos clean is carried out. What it finds and replaces is
-left to the maps, the parsers and the preppers, none of which imports
-this package.
+left to the maps, the parsers, the finders and the preppers, none of
+which imports this package.
 
 Both passes over the files of one extracted archive, one file at a
 time, as ``FileEngine``: how a file is handled, the items its name and
@@ -169,7 +169,8 @@ class FileEngine():
         self.archive = archive
         self.keep_binary_files = keep_binary_files
         self.treat_certificates = treat_certificates
-        self.parsers = ()
+        # given once the archive is prepped, see parsers
+        self._parsers = None
         # pass one's classification of each file, by relative path, which
         # the second pass acts on instead of classifying again
         self.file_actions = None
@@ -183,6 +184,23 @@ class FileEngine():
     # --keep-binary-files
     kernel_state_dirs = ('sys/firmware/', 'sys/fs/', 'sys/kernel/debug/',
                          'sys/module/')
+
+    @property
+    def parsers(self):
+        """The parsers that clean the archive's files, given the engine
+        once the archive is prepped.
+
+        :raises CleanerFatalError: if it was given none: an engine without
+                                   parsers keeps every file as written
+        """
+        if self._parsers is None:
+            raise CleanerFatalError(
+                "an archive was given no parsers to clean it with")
+        return self._parsers
+
+    @parsers.setter
+    def parsers(self, parsers):
+        self._parsers = parsers
 
     def obfuscate_string(self, string_data):
         """The obfuscated form of a file's name or a symlink's target. A
@@ -534,7 +552,8 @@ class FileEngine():
             parsers = self._cleaning_parsers(action)
             if action.action == CERTIFICATE:
                 lines = self.certificate_text(filename).splitlines()
-                self._scan_lines(lines, parsers, rel_name, result)
+                self._scan_lines(lines, parsers, rel_name, result,
+                                 f"{rel_name}.text")
                 return
             with open(filename, 'r', encoding=text_encoding(filename),
                       errors='replace') as content:
@@ -551,29 +570,36 @@ class FileEngine():
             result.files[rel_name] = FileAction(FAILED, ())
 
     @staticmethod
-    def _scan_lines(lines, parsers, rel_name, result):
-        """Record the items each of ``lines`` holds for ``parsers``.
+    def _scan_lines(lines, parsers, rel_name, result, cleaned_as=None):
+        """Record the items each of ``lines`` holds for ``parsers``, as
+        each runs in the file ``cleaned_as``, the path pass two cleans
+        them at, where that is not ``rel_name``: a certificate's text.
 
         :returns:   How many lines there are
         :rtype:     ``int``
         """
         audit = is_audit_log(rel_name)
         lineno = 0
-        for lineno, line in enumerate(lines, start=1):
-            if not line.strip():
-                continue
-            texts = [(line, 0)]
-            record = audit or is_audit_record(line)
-            if record:
-                texts += [(part, start) for start, _, parts in
-                          hex_fields(line) for part in parts]
-            for text, at in texts:
-                for parser in parsers:
-                    scan = parser.scan_record if record else parser.scan_line
-                    for item, column in scan(text):
-                        result.add(parser.map_file_key, item,
-                                   (rel_name, lineno, at + column),
-                                   parser.match_kind(text, column))
+        with contextlib.ExitStack() as files:
+            for parser in parsers:
+                files.enter_context(
+                    parser.cleaning_file(cleaned_as or rel_name))
+            for lineno, line in enumerate(lines, start=1):
+                if not line.strip():
+                    continue
+                texts = [(line, 0)]
+                record = audit or is_audit_record(line)
+                if record:
+                    texts += [(part, start) for start, _, parts in
+                              hex_fields(line) for part in parts]
+                for text, at in texts:
+                    for parser in parsers:
+                        scan = (parser.scan_record if record
+                                else parser.scan_line)
+                        for item, column in scan(text):
+                            result.add(parser.map_file_key, item,
+                                       (rel_name, lineno, at + column),
+                                       parser.match_kind(text, column))
         return lineno
 
     def scan_name(self, name, rel_name, result, column=0):

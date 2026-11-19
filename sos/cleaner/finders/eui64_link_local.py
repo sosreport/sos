@@ -1,0 +1,95 @@
+# Copyright 2026 Jake Hunsaker <jacob.r.hunsaker@gmail.com>
+
+# This file is part of the sos project: https://github.com/sosreport/sos
+#
+# This copyrighted material is made available to anyone wishing to use,
+# modify, copy, or redistribute it subject to the terms and conditions of
+# version 2 of the GNU General Public License.
+#
+# See the LICENSE file in the source distribution for further information.
+
+import ipaddress
+import re
+
+from sos.cleaner.finders import Finder
+from sos.cleaner.codecs.ipv6 import (compact_addresses, compact_form,
+                                     netstat_addresses)
+from sos.cleaner.parsers.mac_parser import colons, eui64_mac, with_eui64
+
+# a link-local IPv6 address, which may end in an interface ID formed from a
+# MAC address by modified EUI-64
+LINK_LOCAL = re.compile(
+    r'(?<![0-9a-fA-F:.])(fe80:[0-9a-fA-F:]*[0-9a-fA-F])(?![0-9a-fA-F:])',
+    re.IGNORECASE
+)
+
+
+class EUI64LinkLocal(Finder):
+    """The MAC address, or GUID, the interface ID of a link-local IPv6
+    address was formed from, see ``key()``. Such an address names the MAC
+    as surely as the MAC itself does, and the IPv6 parser keeps link-local
+    addresses as they are. Every one found is counted.
+
+    Each is found as ``(start, end, mac, (compact, flip))``: ``compact``
+    for an address /proc/net writes as 32 digits, and ``flip`` whether the
+    universal/local bit was flipped.
+    """
+
+    map_file_key = 'mac_map'
+    priority = 10
+    counts_all = True
+
+    def key(self, address):
+        """The address the interface ID of the link-local IPv6 ``address``
+        was formed from, and whether its universal/local bit was flipped: a
+        48-bit MAC address, by modified EUI-64, or a GUID the map knows,
+        flipped in an IPoIB address and as it is in a GID. None for any
+        other address.
+        """
+        mac = eui64_mac(address)
+        if mac is not None:
+            return mac, True
+        libby = self.mapping.guid_values()
+        try:
+            addr = ipaddress.IPv6Address(address)
+        except ValueError:
+            return None
+        if not libby or not addr.is_link_local:
+            return None
+        iid = addr.packed[8:]
+        for flip in (True, False):
+            digits = (bytes([iid[0] ^ (0x02 if flip else 0)]) + iid[1:]).hex()
+            if digits in libby:
+                return colons(digits), flip
+        return None
+
+    def find(self, line):
+        found = []
+        for start, end, item in compact_addresses(line):
+            key = self.key(item.split('/')[0])
+            if key is not None:
+                found.append((start, end, key[0], (True, key[1])))
+        if 'fe80:' not in line.lower():
+            return found
+        # netstat writes the port after the address, with a colon
+        columns = netstat_addresses(line)
+        spans = ((start, end, line[start:end])
+                 for start, end, _ in columns) if columns else \
+            ((match.start(1), match.end(1), match.group(1))
+             for match in LINK_LOCAL.finditer(line))
+        for start, end, address in spans:
+            key = self.key(address)
+            if key is not None:
+                found.append((start, end, key[0], (False, key[1])))
+        return found
+
+    def write(self, value, written, how=None):
+        """The address with the interface ID formed from the MAC's value,
+        so that the two stay as consistent as they were."""
+        compact, flip = how
+        if compact:
+            address = ipaddress.IPv6Address(int(written, 16))
+            return compact_form(with_eui64(address.compressed, value, flip))
+        return with_eui64(written, value, flip)
+
+# vim: set et ts=4 sw=4 :

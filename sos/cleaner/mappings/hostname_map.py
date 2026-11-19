@@ -446,7 +446,48 @@ class SoSHostnameMap(SoSMap):
     # escaped in a pattern, 'gibson\.example\.com'
     joined_separators = ('_', '-', '\\.')
 
-    def joined_values(self, sep):
+    def make_lookup_tables(self):
+        """Make the tables ``known_forms()`` and ``underscore_names()``
+        look names up in now, see ``SoSCleanerParser.prepare_lookups()``.
+        """
+        for sep in self.joined_separators:
+            self._joined_values(sep)
+        self._reversed_domains()
+        self.underscore_names()
+
+    def known_forms(self, line):
+        """The ``(start, end, value)`` of each name and domain the map
+        knows that ``line`` writes in another form, by lookup alone: with
+        '_' or '-' in place of each '.', as in 'gibson_acme_com', or
+        escaped, as in 'gibson\\.acme\\.com', the longest one that a run
+        of labels joined so ends in; and a domain written from its
+        top-level domain, as 'com.acme' in a Java package's name.
+        """
+        found = []
+        for sep in self.joined_separators:
+            if sep not in line:
+                continue
+            pattern, table, gate = self._joined_values(sep)
+            if pattern is None or not gate.search(line):
+                continue
+            for blade in pattern.finditer(line):
+                labels = blade.group().split(sep)
+                start = blade.start()
+                for first in range(len(labels) - 1):
+                    value = table.get(sep.join(labels[first:]).lower())
+                    if value is not None:
+                        found.append((start, blade.end(), value))
+                        break
+                    start += len(labels[first]) + len(sep)
+        if '.' in line:
+            pattern, table = self._reversed_domains()
+            if pattern is not None:
+                found.extend((match.start(), match.end(),
+                              table[match.group().lower()])
+                             for match in pattern.finditer(line))
+        return found
+
+    def _joined_values(self, sep):
         """The names and domains the map knows as they are written with
         ``sep`` in place of each '.', in lower case, real to fake; a
         pattern for a run of labels joined so that ends in one of their
@@ -478,7 +519,7 @@ class SoSHostnameMap(SoSMap):
                 table,
                 re.compile(rf'{sep}(?:{tlds})(?!{label})', re.I))
 
-    def reversed_domains(self):
+    def _reversed_domains(self):
         """The domains the map knows written label by label from the
         top-level domain, as a Java package or an iSCSI name writes them:
         'com.ellingson' for 'ellingson.com', real to fake in lower case,

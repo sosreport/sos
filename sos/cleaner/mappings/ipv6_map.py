@@ -365,7 +365,7 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
         range of its own.
 
         An address whose last 32 bits are written as an IPv4 address gives
-        such a /96, see ``embedded_addresses()``. In a range of its own it
+        such a /96, see the IPv4Embedded finder. In a range of its own it
         would take in the hosts of the /64 it is part of whose next 32 bits
         are zero, as its gateway '::1', and write them outside the /64's
         value.

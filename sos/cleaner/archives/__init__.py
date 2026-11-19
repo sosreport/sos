@@ -79,7 +79,7 @@ def _warn_skip_member(member, reason):
         "[cleaner] skipping tar member %r: %s", member.name, reason)
 
 
-def _make_safer_extract_filter(dest_path, warn=True):
+def make_safer_extract_filter(dest_path, warn=True):
     """Build a per-archive extraction filter (closure).
 
     PEP-706 ``data_filter`` is the primary check.  It rejects special files
@@ -206,7 +206,7 @@ def unpack_dir(path, root, rel_dir):
     if os.path.lexists(target):
         raise ValueError(f"'{rel_dir}' is in the archive already")
     not_root = os.getuid() != 0
-    filt = _make_safer_extract_filter(root)
+    filt = make_safer_extract_filter(root)
     with tarfile.open(path) as tar:
         members = tar.getmembers()
         _packed_members_ok(members, top)
@@ -245,7 +245,7 @@ def unpack_dir(path, root, rel_dir):
 
 def extract_archive(archive_path, tmpdir):
     """Extract the tarball at ``archive_path`` under ``tmpdir``, safely,
-    see ``_make_safer_extract_filter()``, into a directory of its own, so
+    see ``make_safer_extract_filter()``, into a directory of its own, so
     that two tarballs with one top directory, as nodes of a collect may
     be, are never extracted into each other.
 
@@ -269,7 +269,7 @@ def _extract_into(archive, path):
     """Extract the open tarball ``archive`` into the directory ``path``,
     see ``extract_archive()``.
     """
-    filt = _make_safer_extract_filter(path)
+    filt = make_safer_extract_filter(path)
     # Honored on 3.12+ (and 3.11.4+). Debian 12 ships 3.11.2, where
     # this attribute is ignored; members must still be pre-filtered.
     archive.extraction_filter = filt
@@ -306,13 +306,13 @@ def _extract_into(archive, path):
             "[cleaner] %d members of %s are outside its top directory, "
             "and are left out", outside, os.path.basename(archive.name))
     archive.extractall(path, members=members)
-    damage = _damage(archive)
+    damage = tarball_damage(archive)
     if damage:
         raise tarfile.ReadError(f"the tarball is damaged: {damage}")
     return os.path.join(path, top), ledger
 
 
-def _damage(archive, block=None):
+def tarball_damage(archive, block=None):
     """Why the tarball ``archive``, its members read, is damaged, or None.
     tarfile takes a header it cannot read, other than the first, for the
     end of the archive and says nothing, so what follows where it stopped

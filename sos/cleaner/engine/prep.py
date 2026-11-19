@@ -189,18 +189,19 @@ class Prepping():
         larger one that holds it is still placed inside it.
         """
         result = ScanResult()
-        for lineno, line in enumerate(content.splitlines(), start=1):
-            try:
-                for item, column in parser.scan_line(line):
-                    result.add(parser.map_file_key, item,
-                               (path, lineno, column),
-                               parser.match_kind(line, column))
-            except CleanerFatalError:
-                raise
-            except Exception as err:
-                self.context.log_debug(
-                    f"Failed to prep {parser_kind(parser)} map from {path}: "
-                    f"{err}")
+        with parser.cleaning_file(path):
+            for lineno, line in enumerate(content.splitlines(), start=1):
+                try:
+                    for item, column in parser.scan_line(line):
+                        result.add(parser.map_file_key, item,
+                                   (path, lineno, column),
+                                   parser.match_kind(line, column))
+                except CleanerFatalError:
+                    raise
+                except Exception as err:
+                    self.context.log_debug(
+                        f"Failed to prep {parser_kind(parser)} map from "
+                        f"{path}: {err}")
         self.context.rounds.allocate(result)
 
     def keep_items(self, preppers):
@@ -237,9 +238,11 @@ class Prepping():
             for _, _, found in prepped:
                 files, items = found[pname][:2]
                 real.extend(items)
-                for _, content in files:
-                    for line in content.splitlines():
-                        real.extend(item for item, _ in parser.scan_line(line))
+                for path, content in files:
+                    with parser.cleaning_file(path):
+                        for line in content.splitlines():
+                            real.extend(item for item, _ in
+                                        parser.scan_line(line))
             if real:
                 parser.mapping.reserve(real)
 
@@ -270,7 +273,8 @@ class Prepping():
                 sizes = dataset_sizes(audit_parsers)
                 # the log was read without the mapping file's lock; a
                 # round opens only if it holds an item that needs a value
-                with context.rounds.late():
+                with context.rounds.late(), \
+                        context.rounds.values_as_found(archive):
                     self.audit_content(content, parser_audits_map, _file)
                 self.note_first_seen(audit_parsers, sizes, archive,
                                      path=_file)
