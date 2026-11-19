@@ -11,10 +11,8 @@
 import ipaddress
 import re
 
-from sos.cleaner.parsers import Finder, SoSCleanerParser
-from sos.cleaner.parsers.ipv6_parser import (compact_addresses, compact_form,
-                                             netstat_addresses,
-                                             socket_addresses, socket_form)
+from sos.cleaner.codecs.ipv6 import socket_addresses, socket_form
+from sos.cleaner.parsers import SoSCleanerParser
 from sos.cleaner.mappings.mac_map import SoSMacMap
 
 
@@ -97,17 +95,6 @@ FRAME_ADDRESSES = (range(0, 6), range(6, 12))
 # how many octets an address the map holds may have, longest first: a
 # 64-bit address, a 48-bit one with an octet before it, a 48-bit one
 KEY_OCTETS = (8, 7, 6)
-# the name systemd gives an Ethernet, wireless or WWAN interface after its
-# MAC address: en, wl or ww, then x and the address's 12 digits
-MAC_NAME = re.compile(
-    r'(?<![0-9a-zA-Z])(?:en|wl|ww)x([0-9a-fA-F]{12})(?![0-9a-fA-F])')
-# a DHCP client identifier for an Ethernet address as dhclient writes one:
-# the hardware type 1, then each octet with no leading zero, as in
-# 'dhcp-client-identifier 1:0:c:29:7c:d1:5e;'
-CLIENT_ID_MAC = re.compile(
-    r'(?<![0-9a-fA-F:.\-])1:((?:[0-9a-fA-F]{1,2}:){5}[0-9a-fA-F]{1,2})'
-    r'(?![0-9a-fA-F:])'
-)
 # an address an Open vSwitch flow loads into a field that holds one, as
 # 'load:0x163e112233->NXM_OF_ETH_DST[]': a number in hex without its
 # leading zeros. Twelve digits are a bare address, see bare_macs()
@@ -145,15 +132,6 @@ QUAD = re.compile(r'([0-9a-fA-F]{4})([:-])([0-9a-fA-F]{4})\2([0-9a-fA-F]{4})'
 # a GUID as 16 digits, after '0x' as ibstat writes one, or alone
 GUID_DIGITS = re.compile(
     r'(?<![0-9a-zA-Z])(?:0x)?([0-9a-fA-F]{16})(?![0-9a-zA-Z])')
-# one the line names a GUID, as ibstat's 'Port GUID: 0x0002c90300a1b2c5'
-NAMED_GUID = re.compile(
-    r'GUID: *(?:0x)?([0-9a-fA-F]{16})(?![0-9a-zA-Z])', re.IGNORECASE)
-# a link-local IPv6 address, which may end in an interface ID formed from a
-# MAC address by modified EUI-64
-LINK_LOCAL = re.compile(
-    r'(?<![0-9a-fA-F:.])(fe80:[0-9a-fA-F:]*[0-9a-fA-F])(?![0-9a-fA-F:])',
-    re.IGNORECASE
-)
 
 
 def eui64_mac(address):
@@ -197,7 +175,7 @@ def bare_macs(line):
     return found
 
 
-def _colons(digits):
+def colons(digits):
     """12 or 16 hex ``digits`` as the map stores an address: in lower
     case, in pairs joined by colons."""
     digits = digits.lower()
@@ -211,7 +189,7 @@ def _quads(value, sep):
     return sep.join(digits[at:at + 4] for at in range(0, 16, 4))
 
 
-def _as_written(value, written):
+def as_written(value, written):
     """``value``, in upper case where ``written`` is."""
     return value.upper() if written.isupper() else value
 
@@ -230,32 +208,6 @@ def with_eui64(address, mac, flip=True):
     iid += octets[3:] if len(octets) == 8 else b'\xff\xfe' + octets[3:]
     formed = ipaddress.IPv6Address(addr.packed[:8] + iid)
     return formed.compressed if '::' in address else formed.exploded
-
-
-def _link_local_value(fake, written, compact, flip):
-    """What pass two writes in place of a link-local IPv6 address whose
-    interface ID was formed from a MAC address: the address with the
-    interface ID formed from the MAC's value, so that the two stay as
-    consistent as they were."""
-    if compact:
-        address = ipaddress.IPv6Address(int(written, 16))
-        return compact_form(with_eui64(address.compressed, fake, flip))
-    return with_eui64(written, fake, flip)
-
-
-def _named_value(fake, written):
-    """What pass two writes in place of the MAC address in an interface
-    name made of one: its value, in the same case."""
-    return _as_written(fake.replace(':', ''), written)
-
-
-def _client_id_value(fake, written):
-    """What pass two writes in place of the MAC address in a client
-    identifier dhclient writes: its value, with no leading zeros where the
-    address was written without them."""
-    if len(written) < 17:
-        fake = ':'.join(f"{int(octet, 16):x}" for octet in fake.split(':'))
-    return _as_written(fake, written)
 
 
 class SoSMacParser(SoSCleanerParser):
@@ -403,79 +355,6 @@ class SoSMacParser(SoSCleanerParser):
             found.append((text, start))
         return found
 
-    def _link_local_key(self, address):
-        """The address the interface ID of the link-local IPv6 ``address``
-        was formed from, and whether its universal/local bit was flipped: a
-        48-bit MAC address, by modified EUI-64, or a GUID the map knows,
-        flipped in an IPoIB address and as it is in a GID. None for any
-        other address.
-        """
-        mac = eui64_mac(address)
-        if mac is not None:
-            return mac, True
-        libby = self.mapping.guid_values()
-        try:
-            addr = ipaddress.IPv6Address(address)
-        except ValueError:
-            return None
-        if not libby or not addr.is_link_local:
-            return None
-        iid = addr.packed[8:]
-        for flip in (True, False):
-            digits = (bytes([iid[0] ^ (0x02 if flip else 0)]) + iid[1:]).hex()
-            if digits in libby:
-                return _colons(digits), flip
-        return None
-
-    def _link_local_items(self, line):
-        """The ``(start, end, mac, compact, flip)`` of every link-local
-        IPv6 address in ``line`` whose interface ID was formed from a MAC
-        address or a GUID, see ``_link_local_key()``, ``compact`` for one
-        /proc/net writes as 32 digits. Such an address names the MAC as
-        surely as the MAC itself does, and the IPv6 parser keeps link-local
-        addresses as they are.
-        """
-        found = []
-        for start, end, item in compact_addresses(line):
-            key = self._link_local_key(item.split('/')[0])
-            if key is not None:
-                found.append((start, end, key[0], True, key[1]))
-        if 'fe80:' not in line.lower():
-            return found
-        # netstat writes the port after the address, with a colon
-        columns = netstat_addresses(line)
-        spans = ((start, end, line[start:end])
-                 for start, end, _ in columns) if columns else \
-            ((match.start(1), match.end(1), match.group(1))
-             for match in LINK_LOCAL.finditer(line))
-        for start, end, address in spans:
-            key = self._link_local_key(address)
-            if key is not None:
-                found.append((start, end, key[0], False, key[1]))
-        return found
-
-    @staticmethod
-    def _named_items(line):
-        """The ``(start, end, address)`` of the MAC address in each name
-        systemd gives an interface after one, the address as the map
-        stores it."""
-        if 'enx' not in line and 'wlx' not in line and 'wwx' not in line:
-            return []
-        return [(match.start(1), match.end(1), _colons(match.group(1)))
-                for match in MAC_NAME.finditer(line)]
-
-    @staticmethod
-    def _client_id_items(line):
-        """The ``(start, end, address)`` of the MAC address in each DHCP
-        client identifier dhclient writes for one, the address as the map
-        stores it."""
-        if '1:' not in line:
-            return []
-        return [(match.start(1), match.end(1),
-                 ':'.join(f"{int(octet, 16):02x}"
-                          for octet in match.group(1).split(':')))
-                for match in CLIENT_ID_MAC.finditer(line)]
-
     def _key(self, text):
         """The key the map stores ``text``, a match of the pattern, as, and
         the separator its value is written back with if it is not stored as
@@ -486,16 +365,7 @@ class SoSMacParser(SoSCleanerParser):
         quad = QUAD.fullmatch(text)
         if quad is None or self.mapping.known(text) is not None:
             return text, None
-        return _colons(''.join(quad.group(1, 3, 4, 5))), quad.group(2)
-
-    @staticmethod
-    def _named_guids(line):
-        """The ``(start, end, guid)`` of each GUID ``line`` names as one,
-        written as 16 digits, the GUID as the map stores it."""
-        if 'GUID' not in line.upper():
-            return []
-        return [(match.start(1), match.end(1), _colons(match.group(1)))
-                for match in NAMED_GUID.finditer(line)]
+        return colons(''.join(quad.group(1, 3, 4, 5))), quad.group(2)
 
     def prepare_lookups(self):
         self.mapping.bare_values()
@@ -508,19 +378,19 @@ class SoSMacParser(SoSCleanerParser):
             bare = self.mapping.bare_values()
             for start, end, digits in written:
                 fake = bare.get(digits.lower())
-                if fake is None or self.mapping.taken_as_fake(_colons(digits)):
+                if fake is None or self.mapping.taken_as_fake(colons(digits)):
                     continue
                 if end - start == 14:
                     fake = f"{fake[:4]}.{fake[4:8]}.{fake[8:]}"
-                found.append((start, end, _as_written(fake, digits)))
+                found.append((start, end, as_written(fake, digits)))
         guids = self.mapping.guid_values()
         for match in GUID_DIGITS.finditer(line) if guids else ():
             digits = match.group(1)
             fake = guids.get(digits.lower())
-            if fake is None or self.mapping.taken_as_fake(_colons(digits)):
+            if fake is None or self.mapping.taken_as_fake(colons(digits)):
                 continue
             found.append((match.start(1), match.end(1),
-                          _as_written(fake, digits)))
+                          as_written(fake, digits)))
         for start, end, forms in socket_addresses(line):
             for address, swapped in forms:
                 mac = eui64_mac(address.compressed)
@@ -545,7 +415,7 @@ class SoSMacParser(SoSCleanerParser):
             digits = match.group(1).zfill(12)
             fake = self.mapping.bare_values().get(digits)
             if fake is not None and \
-                    not self.mapping.taken_as_fake(_colons(digits)):
+                    not self.mapping.taken_as_fake(colons(digits)):
                 found.append((match.start(1), match.end(1),
                               fake.lstrip('0') or '0'))
         return found
@@ -562,13 +432,13 @@ class SoSMacParser(SoSCleanerParser):
             digits = ''.join(written[at:at + 2]
                              for at in range(0, len(written), 3))
             fake = self.mapping.bare_values().get(digits.lower())
-            if fake is None or self.mapping.taken_as_fake(_colons(digits)):
+            if fake is None or self.mapping.taken_as_fake(colons(digits)):
                 continue
             value = ''.join(fake[2 * octet:2 * octet + 2] +
                             written[3 * octet + 2:3 * octet + 3]
                             for octet in range(6))
             found.append((match.start(1), match.end(1),
-                          _as_written(value, written)))
+                          as_written(value, written)))
         return found
 
     def _parse_known_name(self, name):
@@ -584,14 +454,6 @@ class SoSMacParser(SoSCleanerParser):
                 found.append((match.start(), match.end(), fake))
         name, more = self._put_values(name, found)
         return name, count + more
-
-    def finders(self):
-        return (Finder(self._link_local_items, _link_local_value, True),
-                Finder(self._named_items, _named_value, False),
-                Finder(self._client_id_items, _client_id_value, False),
-                # a GUID a line names is replaced, as every GUID the map
-                # knows, by _parse_known_forms()
-                Finder(self._named_guids, None, False))
 
     def _may_match(self, line):
         return self._quick_check.search(line) is not None
@@ -638,5 +500,5 @@ class SoSMacParser(SoSCleanerParser):
         """Whether the MAC ``text`` is taken for a value: in an archive
         sos clean has cleaned before, every address that starts as the
         values do, see ``SoSMap.taken_as_fake()``."""
-        return not self.mapping.values_real and \
+        return self.mapping.values_real is False and \
             text.startswith(self.obfuscated_patterns)

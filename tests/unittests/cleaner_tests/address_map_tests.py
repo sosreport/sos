@@ -258,6 +258,8 @@ class IPv6MapTests(unittest.TestCase):
 
     def test_ipv6_fake_recognized_in_every_spelling(self):
         ipv6_map = SoSIPv6Map()
+        # as in an archive sos clean cleaned before
+        ipv6_map.values_real = False
         fake = ipv6_map.get('2a02:6b8:1337::c0de/64')
         bare = fake.split('/')[0]
         forms = (fake, bare, bare.upper(), ip_address(bare).exploded,

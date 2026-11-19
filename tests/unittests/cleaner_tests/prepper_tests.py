@@ -17,6 +17,7 @@ from unittest import mock
 from sos.cleaner.engine.context import RunOptions
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
 from sos.cleaner.parsers.username_parser import SoSUsernameParser
+from sos.cleaner.finders.cut_user_names import CutUserNames
 from sos.cleaner.preppers import SoSPrepper
 from sos.cleaner.preppers.hostname import HostnamePrepper
 from sos.cleaner.preppers.ip import IPPrepper
@@ -1211,7 +1212,7 @@ class PrepSourceReadingTests(unittest.TestCase):
                          'etc/crashove/x')
 
     def test_names_are_cut_short_in_the_tables_of_processes_and_logins(self):
-        match = SoSUsernameParser.cut_short_files.match
+        match = CutUserNames.files.match
         for path in ('sos_commands/process/ps_auxwwwm',
                      'sos_commands/process/ps_axo_pid_ppid_user',
                      'sos_commands/process/iotop_-b_-o',

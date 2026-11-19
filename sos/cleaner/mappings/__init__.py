@@ -15,6 +15,7 @@ import logging
 import math
 import re
 
+from sos.cleaner.exceptions import CleanerFatalError
 from sos.cleaner.mapfile import without_identities
 
 
@@ -238,8 +239,9 @@ class SoSMap():
         # real items about to be given values, see reserve()
         self._reserved = set()
         # whether a text that is one of the map's values is a real item,
-        # as in an archive sos clean has not cleaned, see taken_as_fake()
-        self.values_real = False
+        # as in an archive sos clean has not cleaned, see taken_as_fake().
+        # Each pass says, from its archive; until one does, None, it is
+        self.values_real = None
         # set by freeze(): add() records what it would allocate in misses,
         # under miss_context, the path being cleaned, instead
         self._frozen = False
@@ -488,7 +490,14 @@ class SoSMap():
         which only substitute what the allocation round gave out. ``add()``
         then records an item it would allocate as a miss, with
         ``miss_context``, and returns the item unchanged.
+
+        :raises CleanerFatalError: if the map is frozen already: the
+                                   inner ``thaw()`` would end the outer
+                                   freeze, and drop its misses
         """
+        if self._frozen:
+            raise CleanerFatalError(
+                f"{type(self).__name__} is frozen already")
         self._frozen = True
 
     def thaw(self):
@@ -630,9 +639,10 @@ class SoSMap():
         archive wrote it, as a real address can equal the value an
         earlier archive's address was given, and it is a real item. A
         parser never takes the values it writes itself for items, as it
-        does not look again where it wrote one.
+        does not look again where it wrote one. A map no pass has told
+        which, see ``values_as_real()``, takes nothing for a value.
         """
-        return not self.values_real and self.value_known(item)
+        return self.values_real is False and self.value_known(item)
 
     @contextlib.contextmanager
     def values_as_real(self, real=True):

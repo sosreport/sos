@@ -99,6 +99,13 @@ class NoteCleanedTests(unittest.TestCase):
                     self.assertEqual(self._read(path), manifest)
 
 
+def _uncleaned_target():
+    """A stand-in for the target execute() sets, for a cleaner that names
+    what it writes after it: a report sos clean has not cleaned before.
+    """
+    return mock.Mock(spec=['cleaned_before'], cleaned_before=False)
+
+
 def _stubborn_worker(ready):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     ready.set()
@@ -321,6 +328,7 @@ class CleanerLifetimeTests(unittest.TestCase):
     def test_items_found_after_execute_reach_the_mapping_file(self):
         with tempfile.TemporaryDirectory() as workdir:
             cleaner, parsers = self._cleaner(workdir)
+            cleaner.main_archive = _uncleaned_target()
             parsers['hostname_map'].mapping.add('gibson.example.com')
             private = cleaner.write_map_for_archive(
                 cleaner.rounds.mapping_dict())
@@ -342,6 +350,7 @@ class CleanerLifetimeTests(unittest.TestCase):
     def test_a_private_map_that_cannot_be_rewritten_fails_nothing(self):
         with tempfile.TemporaryDirectory() as workdir:
             cleaner, parsers = self._cleaner(workdir)
+            cleaner.main_archive = _uncleaned_target()
             parsers['hostname_map'].mapping.add('gibson.example.com')
             private = cleaner.write_map_for_archive(
                 cleaner.rounds.mapping_dict())

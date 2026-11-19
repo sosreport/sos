@@ -14,6 +14,7 @@ from ipaddress import ip_address, ip_interface, ip_network
 from unittest import mock
 
 from sos.cleaner.mapfile import FORMAT, merge_section
+from sos.cleaner.exceptions import CleanerFatalError
 from sos.cleaner.engine.context import RunContext
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser
@@ -62,6 +63,8 @@ class CleanerMapTests(unittest.TestCase):
         self.assertEqual(_test, 'ff:ff:ff:ff:ff:ff')
 
     def test_mac_map_avoid_duplicate_obfuscation(self):
+        # as in an archive sos clean cleaned before
+        self.mac_map.values_real = False
         _test = self.mac_map.get('ab:cd:ef:fe:dc:ba')
         _dup = self.mac_map.get(_test)
         self.assertEqual(_test, _dup)
@@ -75,6 +78,8 @@ class CleanerMapTests(unittest.TestCase):
         kw_map = SoSKeywordMap()
         ipv6_map = SoSIPv6Map()
         for _map in (mac_map, ip_map, host_map, kw_map, ipv6_map):
+            # as in an archive sos clean cleaned before
+            _map.values_real = False
             _map.insert_to_dataset('plague', 'razor')
             self.assertTrue(_map.value_known('razor'))
         for _map in (mac_map, host_map, kw_map):
@@ -1094,6 +1099,11 @@ class ValueEqualItemTests(unittest.TestCase):
     def test_in_a_cleaned_report_a_value_is_given_nothing(self):
         ip_map = SoSIPMap()
         fake = ip_map.get('10.0.0.1')
+        # a map no pass has told takes nothing for a value
+        self.assertIsNone(ip_map.values_real)
+        self.assertEqual(ip_map.candidate(fake), fake)
+        self.assertFalse(ip_map.ignore_item(fake))
+        ip_map.values_real = False
         self.assertIsNone(ip_map.candidate(fake))
         self.assertEqual(ip_map.get(fake), fake)
         self.assertNotIn(fake, ip_map.dataset)
@@ -1130,6 +1140,27 @@ class ValueEqualItemTests(unittest.TestCase):
                 self.assertEqual(_moved_spans(written, applied), moved)
 
 
+class FrozenMapTests(unittest.TestCase):
+    """A frozen map gives out no value, and is frozen by one caller at a
+    time."""
+
+    def test_a_frozen_map_is_not_frozen_again(self):
+        ip_map = SoSIPMap()
+        ip_map.values_real = True
+        ip_map.freeze()
+        self.assertEqual(ip_map.get('10.20.30.40'), '10.20.30.40')
+        with self.assertRaises(CleanerFatalError):
+            ip_map.freeze()
+        # the inner caller's thaw() would have ended the outer freeze and
+        # dropped its misses
+        self.assertEqual(ip_map.get('10.20.30.41'), '10.20.30.41')
+        self.assertEqual(sorted(ip_map.thaw()),
+                         ['10.20.30.40', '10.20.30.41'])
+        self.assertNotIn('10.20.30.40', ip_map.dataset)
+        ip_map.freeze()
+        ip_map.thaw()
+
+
 class MapAllocationTests(unittest.TestCase):
     """A map gives a new item its value itself, after telling the cleaner,
     and takes in what another run committed without losing what it holds"""
@@ -1141,6 +1172,8 @@ class MapAllocationTests(unittest.TestCase):
 
     def test_only_a_new_valid_item_is_announced(self):
         ip_map, mac_map = SoSIPMap(), SoSMacMap()
+        # as in an archive sos clean cleaned before
+        ip_map.values_real = False
         ip_map.before_allocate = mock.Mock()
         mac_map.before_allocate = mock.Mock()
         for item in ('127.0.0.1', '999.1.1.1', '2.16.840.1'):

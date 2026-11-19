@@ -81,7 +81,7 @@ class SoSHostnameParser(SoSCleanerParser):
         too, see ``SoSHostnameMap.held_with_full_name()``.
         """
         held = self.mapping.held_with_full_name(line)
-        line, count = self._parse_known_forms(line)
+        line, count = self._look_up(line)
         line, _count = self._parse_line(line)
         count += _count
         if self.compile_regexes:
@@ -144,42 +144,13 @@ class SoSHostnameParser(SoSCleanerParser):
         return name, count + more
 
     def prepare_lookups(self):
-        for sep in self.mapping.joined_separators:
-            self.mapping.joined_values(sep)
-        self.mapping.reversed_domains()
-        self.mapping.underscore_names()
+        self.mapping.make_lookup_tables()
 
     def _parse_known_forms(self, line):
         """Replace the names and domains the map knows where they are
-        written in another form, by lookup alone: with '_' or '-' in place
-        of each '.', as in 'gibson_acme_com', or escaped, as in
-        'gibson\\.acme\\.com', the longest one that a run of labels joined
-        so ends in; and a domain written from its top-level domain, as
-        'com.acme' in a Java package's name.
+        written in another form, see ``SoSHostnameMap.known_forms()``.
         """
-        found = []
-        for sep in self.mapping.joined_separators:
-            if sep not in line:
-                continue
-            pattern, table, gate = self.mapping.joined_values(sep)
-            if pattern is None or not gate.search(line):
-                continue
-            for match in pattern.finditer(line):
-                labels = match.group().split(sep)
-                start = match.start()
-                for first in range(len(labels) - 1):
-                    value = table.get(sep.join(labels[first:]).lower())
-                    if value is not None:
-                        found.append((start, match.end(), value))
-                        break
-                    start += len(labels[first]) + len(sep)
-        if '.' in line:
-            pattern, table = self.mapping.reversed_domains()
-            if pattern is not None:
-                found.extend((match.start(), match.end(),
-                              table[match.group().lower()])
-                             for match in pattern.finditer(line))
-        return self._put_values(line, found)
+        return self._put_values(line, self.mapping.known_forms(line))
 
     def scan_name(self, name):
         return self._scan_matches(name, self.mapping.candidate_in_name)

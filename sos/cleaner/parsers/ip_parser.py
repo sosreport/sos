@@ -9,7 +9,7 @@
 # See the LICENSE file in the source distribution for further information.
 
 import re
-from sos.cleaner.parsers import Finder, SoSCleanerParser
+from sos.cleaner.parsers import SoSCleanerParser
 from sos.cleaner.mappings.ip_map import SoSIPMap
 
 # /proc/net/route: the interface, then the destination and the gateway,
@@ -40,13 +40,6 @@ _IPVS_CONN = re.compile(
 _SADDR = re.compile(
     r'\bsaddr=(?:0200[0-9A-F]{4}|0A00[0-9A-F]{12}00000000000000000000FFFF)'
     r'([0-9A-F]{8})')
-# chronyc ntpdata: an address, then the same in hex
-_CHRONY_ADDRESS = re.compile(
-    r'^(?:Remote|Local) address\s*: \S+ \(([0-9A-F]{8})\)')
-# chronyc tracking and ntpdata: the reference ID, which for a source that
-# keeps time from another over IPv4 is the address of that one. A reference
-# clock's ID is its name in ASCII, as the parentheses then give it
-_REFERENCE_ID = re.compile(r'^Reference ID\s*: ([0-9A-F]{8}) \(([^)]*)\)')
 # an Open vSwitch flow's register, matched or loaded, as 'reg1=0xac1e000a'
 # and 'load:0xa80020f->NXM_NX_XXREG0[96..127]': a number in hex without its
 # leading zeros, which from 1.0.0.0 up is seven or eight digits
@@ -103,20 +96,12 @@ def _run_kind(line, start):
     return SKIP
 
 
-def _dotted(digits):
+def dotted(digits):
     """The address of 8 hex ``digits`` in network byte order."""
     return '.'.join(str(int(digits[at:at + 2], 16)) for at in (0, 2, 4, 6))
 
 
-def _hex(address, _written=None):
-    """``address``, or the address of a network, as 8 hex digits in
-    network byte order: what pass two writes in place of an address
-    chronyc writes in hex, see SoSIPParser._chrony_items()."""
-    return bytes(int(part) for part in
-                 address.split('/')[0].split('.')).hex().upper()
-
-
-def _reverse_items(line):
+def reverse_items(line):
     """The ``(start, end, item)`` of the address or network each name for
     reverse DNS in ``line`` holds, see _REVERSE, with the span of its
     octets."""
@@ -134,17 +119,7 @@ def _reverse_items(line):
     return found
 
 
-def _reverse_hosts(line):
-    """The addresses, and the /24 networks of zones, that names for
-    reverse DNS in ``line`` hold, see _reverse_items(). A zone of a /16 or
-    a /8 is only looked up, by SoSIPParser._known_zones(): DNS servers
-    name the zones of every private and reserved one, which would each
-    take as much of the fake range."""
-    return [found for found in _reverse_items(line)
-            if not found[2].endswith(('/8', '/16'))]
-
-
-def _reverse_value(value, written):
+def reverse_value(value, written):
     """What pass two writes in place of the octets of a name for reverse
     DNS: as many of the value's, in reverse order."""
     count = written.count('.') + 1
@@ -259,7 +234,7 @@ class SoSIPParser(SoSCleanerParser):
         matches = (match for match in
                    self._matches_with_range_ends(line, self._range_end)
                    if self._is_address(line, match))
-        if self.mapping.counting_misses:
+        if not self.in_skipped_file:
             return matches
         # the files skipped list packages: there, what a hyphen and a digit
         # follow is a version, followed by its release, even where a file
@@ -346,7 +321,7 @@ class SoSIPParser(SoSCleanerParser):
             for table in ((little,) if order == 'little' else
                           (big,) if order == 'big' else (little, big)):
                 if digits in table:
-                    address = _dotted(digits)
+                    address = dotted(digits)
                     if table is little:
                         address = '.'.join(reversed(address.split('.')))
                     if not self.mapping.taken_as_fake(address):
@@ -367,42 +342,20 @@ class SoSIPParser(SoSCleanerParser):
             digits = match.group(1).upper().zfill(8)
             fake = self.mapping.hex_values()[0].get(digits)
             if fake is not None and \
-                    not self.mapping.taken_as_fake(_dotted(digits)):
+                    not self.mapping.taken_as_fake(dotted(digits)):
                 found.append((match.start(1), match.end(1),
                               f"{int(fake, 16):x}"))
         return found
 
     def _known_zones(self, line):
         """The ``(start, end, value)`` of the octets of each name for
-        reverse DNS of a /16 or /8 zone, see _reverse_hosts(), if the map
+        reverse DNS of a /16 or /8 zone, see IPv4ReverseDNS, if the map
         knows its network."""
         found = []
-        for start, end, item in _reverse_items(line):
+        for start, end, item in reverse_items(line):
             if item.endswith(('/8', '/16')):
                 value = self.mapping.known(item)
                 if value is not None:
                     found.append((start, end,
-                                  _reverse_value(value, line[start:end])))
+                                  reverse_value(value, line[start:end])))
         return found
-
-    def _chrony_items(self, line):
-        """The ``(start, end, address)`` of each address chronyc writes in
-        hex, in network byte order, in ``line``: the address of a source,
-        given beside it, and a reference ID other than a reference clock's
-        name.
-        """
-        if not line.startswith(('Re', 'Lo')):
-            return []
-        entry = _CHRONY_ADDRESS.match(line)
-        if entry is None:
-            entry = _REFERENCE_ID.match(line)
-            if entry is None:
-                return []
-            name = bytes.fromhex(entry.group(1)).rstrip(b'\0')
-            if name and name.decode('latin-1') == entry.group(2).strip():
-                return []
-        return [(entry.start(1), entry.end(1), _dotted(entry.group(1)))]
-
-    def finders(self):
-        return (Finder(self._chrony_items, _hex, False),
-                Finder(_reverse_hosts, _reverse_value, False))

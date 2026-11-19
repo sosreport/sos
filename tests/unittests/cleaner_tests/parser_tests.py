@@ -64,6 +64,8 @@ class CleanerParserTests(unittest.TestCase):
         self.assertEqual(line, _test)
 
     def test_parser_skips_known_values(self):
+        # as in an archive sos clean cleaned before
+        self.ip_parser.mapping.values_real = False
         fake = self.ip_parser.mapping.add('10.73.3.1')
         line = f'addr {fake} up'
         _test, _count = self.ip_parser.parse_line(line)
@@ -1246,6 +1248,12 @@ class SkippedFileTests(unittest.TestCase):
                      f"baseurl=http://{fake}/repo")):
                 with self.subTest(line=line):
                     self.assertEqual(parser.parse_line(line)[0], cleaned)
+        # out of the file skipped, what a hyphen and a digit follow is an
+        # address again
+        self.assertEqual(
+            parser.parse_line('fw.noarch  1:39.31.5.1-119.fc34  @anaconda')[0],
+            f"fw.noarch  1:{parser.mapping.get('39.31.5.1')}-119.fc34  "
+            "@anaconda")
 
     def test_an_unknown_mac_keeps_its_case(self):
         parser = SoSMacParser(config={})

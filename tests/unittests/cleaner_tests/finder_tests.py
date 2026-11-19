@@ -6,43 +6,81 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import ast
 import ipaddress
+import os
 import re
 import struct
 import time
 import unittest
 from os.path import join
+from unittest import mock
 
+from sos.cleaner.engine import FileEngine
 from sos.cleaner.engine.audit import hex_fields, rewrite_hex_fields
+from sos.cleaner.codecs.ipv6 import compact_form
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser, with_eui64
-from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser, compact_form
-from sos.cleaner.parsers import Finder
+from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
+from sos.cleaner.parsers.keyword_parser import SoSKeywordParser
+from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser
+from sos.cleaner.parsers.username_parser import SoSUsernameParser
+from sos.cleaner.finders import Finder, finder_classes, finders_for
+from sos.cleaner.engine.scan import ScanResult
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _run_cleaner)
 
 
-class FinderTests(unittest.TestCase):
-    """The ways a parser finds items other than its pattern are listed
-    once, and both passes run that list."""
+class DashedIPv4(Finder):
+    """A finder for the tests: an address after 'v4=' with dashes for its
+    dots, in the files under sos_commands/tags alone, and looked up in
+    every other file and name."""
 
-    class DashedIPv6Parser(SoSIPv6Parser):
+    map_file_key = 'ip_map'
+    priority = 90
+    files = re.compile(r'sos_commands/tags/')
+    looked_up_elsewhere = True
+
+    def find(self, line):
+        return [(match.start(1), match.end(1),
+                 match.group(1).replace('-', '.'))
+                for match in re.finditer(r'v4=([0-9-]+)', line)]
+
+    def write(self, value, written, how=None):
+        return value.replace('.', '-')
+
+
+class FinderTests(unittest.TestCase):
+    """The ways a parser finds items other than its pattern are each a
+    finder of sos.cleaner.finders, and both passes run the same ones in a
+    file."""
+
+    class DashedIPv6(Finder):
         """One more form: an address after 'v6addr=' with dashes for its
         colons"""
 
-        def finders(self):
-            return super().finders() + (
-                Finder(self._dashed, self._as_dashed, False),)
+        map_file_key = 'ipv6_map'
 
-        @staticmethod
-        def _dashed(line):
+        def find(self, line):
             return [(match.start(1), match.end(1),
                      match.group(1).replace('-', ':'))
                     for match in re.finditer(r'v6addr=([0-9a-f-]+)', line)]
 
-        @staticmethod
-        def _as_dashed(value, _written):
+        def write(self, value, written, how=None):
             return value.replace(':', '-')
+
+    class DashedIPv6Parser(SoSIPv6Parser):
+
+        def finders(self):
+            return super().finders() + (
+                FinderTests.DashedIPv6(self.mapping),)
+
+    class DashedIPv4Parser(SoSIPParser):
+
+        def finders(self):
+            with mock.patch('sos.cleaner.finders.finder_classes',
+                            return_value=(DashedIPv4,)):
+                return finders_for(self.map_file_key, self.mapping)
 
     def test_a_finder_listed_is_run_by_both_passes(self):
         parser = self.DashedIPv6Parser(config={})
@@ -96,6 +134,64 @@ class FinderTests(unittest.TestCase):
                         self.assertNotEqual(parser.parse_line(line)[0], line)
                 finally:
                     self.assertEqual(parser.mapping.thaw(), {})
+
+    def test_every_finder_is_run_by_its_parser_and_none_tie(self):
+        # every finder is a parser's, which runs it, and no two of a map tie
+        run = {cls: set() for cls in finder_classes()}
+        for parser in (SoSIPParser, SoSIPv6Parser, SoSMacParser,
+                       SoSHostnameParser, SoSUsernameParser,
+                       SoSKeywordParser):
+            for finder in parser(config={}).finders():
+                run[type(finder)].add(parser.map_file_key)
+        for cls, maps in run.items():
+            self.assertEqual(maps, {cls.map_file_key}, cls)
+        ranks = [(cls.map_file_key, cls.priority) for cls in finder_classes()]
+        self.assertEqual(len(ranks), len(set(ranks)))
+
+    def test_a_twin_looks_up_elsewhere_what_the_files_give_values(self):
+        parser = self.DashedIPv4Parser(config={})
+        cyberdelia = parser.finders()
+        self.assertEqual([finder.twin for finder in cyberdelia],
+                         [False, True])
+        tags, log = 'sos_commands/tags/list', 'var/log/messages'
+        found = {}
+        for rel_name, line in ((tags, 'v4=10-20-30-5 up'),
+                               (log, 'v4=10-20-30-5 v4=10-99-0-7')):
+            with parser.cleaning_file(rel_name):
+                found[rel_name] = parser.scan_line(line)
+        # only its own files give values, in pass one
+        self.assertEqual(found, {tags: [('10.20.30.5', 3)], log: []})
+        value = parser.mapping.get('10.20.30.5')
+        parser.mapping.freeze()
+        try:
+            with parser.cleaning_file(tags):
+                self.assertEqual(
+                    parser.parse_line('v4=10-20-30-5 up'),
+                    (f"v4={value.replace('.', '-')} up", 1))
+            # elsewhere the twin replaces what the map holds, and leaves
+            # the rest as written, with no miss
+            with parser.cleaning_file(log):
+                self.assertEqual(
+                    parser.parse_line('v4=10-20-30-5 v4=10-99-0-7'),
+                    (f"v4={value.replace('.', '-')} v4=10-99-0-7", 1))
+            self.assertEqual(
+                parser.parse_string_for_keys('host-v4=10-20-30-5'),
+                f"host-v4={value.replace('.', '-')}")
+        finally:
+            self.assertEqual(parser.mapping.thaw(), {})
+
+    def test_pass_one_runs_the_finders_of_the_file_pass_two_cleans(self):
+        parser = self.DashedIPv4Parser(config={})
+        for cleaned_as, items in (
+                (None, {}),
+                ('sos_commands/tags/x.crt.text',
+                 {'ip_map': {'10.20.30.5': ('etc/pki/x.crt', 1, 3)}})):
+            result = ScanResult()
+            FileEngine._scan_lines(['v4=10-20-30-5'], [parser],
+                                   'etc/pki/x.crt', result, cleaned_as)
+            self.assertEqual(result.items, items)
+        # and runs those of a name again after the file
+        self.assertEqual(parser._running.scanning, ())
 
 
 class KnownFormTests(unittest.TestCase):
@@ -602,3 +698,39 @@ class AuditHexTests(_ArchiveFixture, unittest.TestCase):
         self.assertNotEqual(host, 'nfs01.example.com')
         self.assertEqual(cleaned, text.replace('nfs01.example.com', host)
                          .replace('10.44.13.204', address))
+
+
+class CodecLayerTests(unittest.TestCase):
+    """``sos.cleaner.codecs`` is a leaf package."""
+
+    @staticmethod
+    def _package_imports(package):
+        pkg_dir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), '..', '..', '..',
+                         'sos', 'cleaner', package))
+        for name in sorted(os.listdir(pkg_dir)):
+            if not name.endswith('.py'):
+                continue
+            path = os.path.join(pkg_dir, name)
+            with open(path, encoding='utf-8') as src:
+                tree = ast.parse(src.read(), filename=path)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        yield name, alias.name
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    yield name, node.module
+
+    def test_codecs_is_a_leaf_package(self):
+        acid_burn = (
+            'sos.cleaner.archives',
+            'sos.cleaner.engine',
+            'sos.cleaner.finders',
+            'sos.cleaner.mappings',
+            'sos.cleaner.parsers',
+            'sos.cleaner.preppers',
+        )
+        for name, target in self._package_imports('codecs'):
+            self.assertFalse(
+                target.startswith(acid_burn),
+                f"codecs/{name} must not import {target}")

@@ -16,16 +16,13 @@ import contextlib
 import math
 import re
 
+from sos.cleaner.finders import finders_for
 from sos.cleaner.mappings import SoSMap
 
-# a way a parser finds items other than its pattern, see finders():
-# find(line) gives (start, end, item, ...) for each item in the line;
-# write(value, written, ...) gives the text pass two writes in place of
-# what was written there, given what find() gave after the item, or is
-# None where pass two leaves the item to _parse_known_forms(); counts_all
-# is whether pass two counts every item it finds, or only those it
-# replaces
-Finder = collections.namedtuple('Finder', 'find write counts_all')
+# the finders a parser runs where it is: those pass one asks the map for
+# the candidates of what they find, those pass two writes the values of
+# what they find with, and those that only look up what the map holds
+Running = collections.namedtuple('Running', 'scanning replacing looking_up')
 
 
 def _moved_spans(written, applied):
@@ -108,14 +105,16 @@ class SoSCleanerParser():
 
     1. Set ``name``, ``map_file_key``, ``map_class`` and ``regex_pattern``,
        whose group 1 is the item, and ``parser_skip_files``.
-    2. List the ways items are found besides the pattern in ``finders()``,
-       never in ``scan_line()`` or ``_parse_line()``, so that pass one finds
-       every item pass two replaces.
+    2. Write each way items are found besides the pattern as a finder, a
+       module of ``sos.cleaner.finders`` (see ``Finder``), never in
+       ``scan_line()`` or ``_parse_line()``, so that pass one finds every
+       item pass two replaces.
     3. For a costly pattern, give ``_may_match()`` a cheaper test every
        match passes.
-    4. Replace forms that are only looked up, never given a value, in
-       ``_parse_known_forms()``, with its tables made in
-       ``prepare_lookups()``.
+    4. Replace forms that are only looked up, never given a value, with
+       finders that give no values, or, where finding them takes the
+       map's own tables, in ``_parse_known_forms()``, with those tables
+       made in ``prepare_lookups()``.
     5. Give the map ``sanitize_item()`` and the hooks of ``SoSMap`` its
        policy needs, and add it to the test that holds every map's
        ``candidate()`` to its ``get()``.
@@ -149,11 +148,16 @@ class SoSCleanerParser():
                                       config=config.get(self.map_file_key))
         self.skip_cleaning_files = skip_cleaning_files
         self._answers = None
+        # whether the file being cleaned is one of parser_skip_files, see
+        # looking_up_only()
+        self.in_skipped_file = False
         # where the parser wrote values in the line it is parsing, as
         # sorted (start, end) spans; None outside parse_line() and
         # parse_string_for_keys()
         self._written = None
         self._finders = tuple(self.finders())
+        # the finders run in a name, and in a file outside cleaning_file()
+        self._running = self._in_names = self._finders_in(None)
         self._generate_skip_regexes()
 
     def remember(self):
@@ -211,12 +215,43 @@ class SoSCleanerParser():
         """
 
     @contextlib.contextmanager
-    def cleaning_file(self, rel_name):  # pylint: disable=unused-argument
-        """Clean, within this, the content of the file at ``rel_name``, a
-        path in the archive: a parser that reads some files otherwise sets
-        itself for them. The base parser cleans every file alike.
+    def cleaning_file(self, rel_name):
+        """Scan or clean, within this, the content of the file at
+        ``rel_name``, a path in the archive: the parser runs the finders
+        that run in that file, see ``Finder.runs_in()``. Pass one, pass
+        two and the preppers' files all enter this, so that each runs the
+        same finders in a file. Outside it, and in a name, the parser runs
+        those that run everywhere.
         """
-        yield
+        was = self._running
+        self._running = self._finders_in(rel_name)
+        try:
+            yield
+        finally:
+            self._running = was
+
+    @contextlib.contextmanager
+    def _naming(self):
+        """Scan or clean, within this, a name: the parser runs the finders
+        that run in a name, whatever file it is in.
+        """
+        was, self._running = self._running, self._in_names
+        try:
+            yield
+        finally:
+            self._running = was
+
+    def _finders_in(self, rel_name):
+        """The finders that run in the file at ``rel_name``, or for None in
+        a name, as ``Running``.
+        """
+        here = [finder for finder in self._finders
+                if finder.runs_in(rel_name)]
+        return Running(
+            tuple(finder for finder in here if finder.gives_values),
+            tuple(finder for finder in here
+                  if finder.gives_values and finder.replaces),
+            tuple(finder for finder in here if not finder.gives_values))
 
     @contextlib.contextmanager
     def looking_up_only(self):
@@ -230,10 +265,12 @@ class SoSCleanerParser():
         """
         answers, self._answers = self._answers, None
         self.mapping.counting_misses = False
+        self.in_skipped_file = True
         try:
             yield
         finally:
             self.mapping.counting_misses = True
+            self.in_skipped_file = False
             self._answers = answers
 
     def generate_item_regexes(self):
@@ -278,9 +315,43 @@ class SoSCleanerParser():
             line, _rcount = self._parse_line_with_compiled_regexes(line,
                                                                    tokens)
             count += _rcount
-        line, _kcount = self._parse_known_forms(line)
+        line, _kcount = self._look_up(line)
         line, _count = self._parse_line(line)
         count += _kcount + _count
+        return line, count
+
+    def _look_up(self, line):
+        """The stage that gives no values: the finders that give none,
+        then ``_parse_known_forms()``.
+
+        :returns: The line, and the number of items replaced
+        :rtype: ``tuple``, ``(str, int)``
+        """
+        line, count = self._run_lookups(line)
+        line, more = self._parse_known_forms(line)
+        return line, count + more
+
+    def _run_lookups(self, line):
+        """Each finder that gives no values replaces what it finds that
+        the map holds, see ``Finder.known()``, on the line as the one
+        before left it.
+
+        :returns: The line, and the number of items replaced
+        :rtype: ``tuple``, ``(str, int)``
+        """
+        count = 0
+        for finder in self._running.looking_up:
+            found = []
+            for start, end, item, *how in finder.find(line):
+                if self._is_written(start, end) or \
+                        self.mapping.taken_as_fake(item):
+                    continue
+                value = finder.known(item)
+                if value is not None:
+                    found.append((start, end, finder.write(
+                        value, line[start:end], *how)))
+            line, applied = self._put_values(line, found)
+            count += applied
         return line, count
 
     def prepare_lookups(self):
@@ -438,8 +509,9 @@ class SoSCleanerParser():
 
     def _parse_line(self, line):
         """Check the provided line against the parser regex patterns to try
-        and discover _new_ items to obfuscate: each of ``finders()`` in
-        turn, then the pattern, on the line as the one before left it.
+        and discover _new_ items to obfuscate: each finder that gives
+        values in turn, then the pattern, on the line as the one before
+        left it.
 
         :param line: The line to parse for possible matches for obfuscation
         :type line: ``str``
@@ -454,28 +526,26 @@ class SoSCleanerParser():
         return line, count
 
     def finders(self):
-        """The ways the parser finds items other than its pattern, as
-        ``Finder``s, in the order pass two runs them, all before the
-        pattern. Pass one runs the same ones, and asks the map for the
+        """The finders of the parser's map, see ``sos.cleaner.finders``, in
+        the order they run, all before the pattern. Pass one runs the same
+        ones that give values as pass two, and asks the map for the
         candidate of each item they find, so that the two passes cannot
-        find different items. Parsers whose items also stand where, or in
-        forms, the pattern does not take override this.
+        find different items.
 
         :rtype: ``tuple``
         """
-        return ()
+        return finders_for(self.map_file_key, self.mapping)
 
     def _run_finders(self, line):
-        """Pass two's run of ``finders()``: each writes the value of what it
-        finds in its place, on the line as the one before left it.
+        """Pass two's run of the finders that give values: each writes the
+        value of what it finds in its place, on the line as the one before
+        left it.
 
         :returns: The line, and the number of items counted
         :rtype: ``tuple``, ``(str, int)``
         """
         count = 0
-        for finder in self._finders:
-            if finder.write is None:
-                continue
+        for finder in self._running.replacing:
             found = []
             seen = 0
             for start, end, item, *how in finder.find(line):
@@ -604,12 +674,13 @@ class SoSCleanerParser():
         :rtype:     ``list``
         """
         found = self._scan_pattern(line)
-        for finder in self._finders:
+        scanning = self._running.scanning
+        for finder in scanning:
             for start, _, item, *_ in finder.find(line):
                 item = self._ask(self.mapping.candidate, item, None)
                 if item is not None:
                     found.append((item, start))
-        if self._finders:
+        if scanning:
             found.sort(key=lambda item: item[1])
         return found
 
@@ -642,7 +713,8 @@ class SoSCleanerParser():
         :returns:   ``(item, column)`` for each
         :rtype:     ``list``
         """
-        return self.scan_line(name)
+        with self._naming():
+            return self.scan_line(name)
 
     def _scan_matches(self, line, candidate):
         """The ``(item, column)`` of each match ``candidate`` accepts.
@@ -668,9 +740,10 @@ class SoSCleanerParser():
         The parser's pattern runs on the name first, as on file content, so
         an item written there in another form than its key, an address
         without the prefix it is known with or a MAC in upper case or with
-        dashes, is found. Then each known key present in it is substituted
-        as a whole token, so that a key is never replaced inside a longer
-        key that contains it, or, for parsers without compiled regexes,
+        dashes, is found, and the finders that give no values look up what
+        they find. Then each known key present in it is substituted as a
+        whole token, so that a key is never replaced inside a longer key
+        that contains it, or, for parsers without compiled regexes,
         known items are looked up where they stand, see
         ``_parse_known_name()``
 
@@ -680,20 +753,23 @@ class SoSCleanerParser():
         :returns: The obfuscated line
         :rtype: ``str``
         """
-        self._written = []
-        # items the static pattern matches in content, such as FQDNs,
-        # never get a compiled regex, so give the static pattern its
-        # chance first exactly as _parse_line() does for file content
-        string_data = self._parse_name(string_data)[0]
-        if not self.compile_regexes:
-            string_data = self._parse_known_name(string_data)[0]
-        elif self.mapping.use_token_lookup:
-            string_data = self._replace_known(
-                string_data, self.mapping.get_matched_items(string_data))[0]
-        else:
-            for item, reg in self.mapping.get_matched_items(string_data):
-                string_data = self._put_known(string_data, item, reg)[0]
-        self._written = None
+        with self._naming():
+            self._written = []
+            # items the static pattern matches in content, such as FQDNs,
+            # never get a compiled regex, so give the static pattern its
+            # chance first exactly as _parse_line() does for file content
+            string_data = self._parse_name(string_data)[0]
+            string_data = self._run_lookups(string_data)[0]
+            if not self.compile_regexes:
+                string_data = self._parse_known_name(string_data)[0]
+            elif self.mapping.use_token_lookup:
+                string_data = self._replace_known(
+                    string_data,
+                    self.mapping.get_matched_items(string_data))[0]
+            else:
+                for item, reg in self.mapping.get_matched_items(string_data):
+                    string_data = self._put_known(string_data, item, reg)[0]
+            self._written = None
         return string_data
 
     def get_map_contents(self):

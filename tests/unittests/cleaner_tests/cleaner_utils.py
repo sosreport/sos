@@ -167,6 +167,7 @@ class _ArchiveFixture():
         archive = DataDirArchive(root, cleaner.tmpdir, keep_binary,
                                  'obfuscate')
         archive.engine.parsers = cleaner.parsers
+        cleaner.main_archive = archive
         cleaner.results.completed_reports = []
         with mock.patch.object(FileEngine, 'certificate_text',
                                return_value=_ArchiveFixture.CERT_TEXT), \

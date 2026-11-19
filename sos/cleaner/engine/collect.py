@@ -36,8 +36,9 @@ import tarfile
 import tempfile
 import time
 
-from sos.cleaner.archives import (_damage, _make_safer_extract_filter,
-                                  extract_archive, unpack_dir)
+from sos.cleaner.archives import (extract_archive,
+                                  make_safer_extract_filter,
+                                  tarball_damage, unpack_dir)
 from sos.cleaner.engine import FilePart, split_limit
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
 from sos.cleaner.archives.members import member_parts
@@ -73,7 +74,7 @@ def stream_node(scan, index):
     top = archive.top_read
     # what it skips is said by the extraction for pass two, but in a dry
     # run, which extracts no node
-    filt = _make_safer_extract_filter(base, warn=scan.dry)
+    filt = make_safer_extract_filter(base, warn=scan.dry)
     seen = set()
     twice = set()
     # the '--pack-dir' tarballs, unpacked once the stream is done
@@ -131,7 +132,7 @@ def stream_node(scan, index):
             else:
                 _write(tar, member, path)
             scan.hand(index, root, path)
-        damage = _damage(tar, last[0])
+        damage = tarball_damage(tar, last[0])
         if damage:
             raise tarfile.ReadError(f"the tarball is damaged: {damage}")
     if top is None:
@@ -152,7 +153,7 @@ def stream_node(scan, index):
 def _keep_last_read(tar):
     """Have the stream of ``tar`` keep what its last read gave, in the
     list returned: once the members are read, the block where tarfile
-    stopped, see ``_damage()``.
+    stopped, see ``tarball_damage()``.
     """
     last = [b'']
     read = tar.fileobj.read

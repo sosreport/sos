@@ -283,6 +283,11 @@ class ReadAheadTests(unittest.TestCase):
         self.assertIn(f"ping {crash} ok\n{phreak} is up\n",
                       messages.values())
         self.assertFalse(cleaner.incomplete)
+        # and an address it names is no value
+        addresses, = (parser.mapping.dataset for parser in cleaner.parsers
+                      if parser.map_file_key == 'mac_map')
+        self.assertIn('53:4f:53:00:00:01', addresses)
+        self.assertFalse(set(addresses) & set(addresses.values()), addresses)
 
     def test_names_in_a_later_nodes_directories_and_links_are_read(self):
         self.NODES = {node: dict(files)

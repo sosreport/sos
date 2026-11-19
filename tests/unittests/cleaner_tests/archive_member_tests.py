@@ -374,7 +374,7 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
     def test_a_streamed_tarball_ends_where_its_compression_does(self):
         import bz2
         import gzip
-        from sos.cleaner.archives import _damage
+        from sos.cleaner.archives import tarball_damage
         from sos.cleaner.engine.collect import _keep_last_read
         tar_path, _ = self._damaged('none')
         with lzma.open(tar_path) as f:
@@ -396,7 +396,7 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
                         self.assertEqual(len(list(tar)), 31)
                         if at_end == 'raises':
                             tar.fileobj.read = self._as_315(tar.fileobj)
-                        damage = _damage(tar, last[0])
+                        damage = tarball_damage(tar, last[0])
                         if said is None:
                             self.assertIsNone(damage)
                         else:

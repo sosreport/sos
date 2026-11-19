@@ -751,6 +751,8 @@ class MacLongRunTests(unittest.TestCase):
 
     def test_hardware_type_before_an_address_is_kept(self):
         parser = self._parser()
+        # as in an archive sos clean cleaned before
+        parser.mapping.values_real = False
         dashed = self.MAC.replace(':', '-')
         for line, cleaned in (
                 (f'pxelinux.cfg/01-{dashed}', f'pxelinux.cfg/01-{self.FAKE}'),
@@ -799,6 +801,8 @@ class LinkLocalMacTests(_ArchiveFixture, unittest.TestCase):
 
     def test_interface_id_follows_the_fake_mac(self):
         parser = SoSMacParser(config={})
+        # as in an archive sos clean cleaned before
+        parser.mapping.values_real = False
         line, _ = parser.parse_line(
             f'inet6 {self.LINK_LOCAL}/64 scope link\n')
         fake = parser.mapping.dataset[self.MAC]
@@ -871,6 +875,8 @@ class LinkLocalMacTests(_ArchiveFixture, unittest.TestCase):
 
     def test_pass_one_finds_the_mac_of_a_link_local_address(self):
         parser = SoSMacParser(config={})
+        # as in an archive sos clean cleaned before
+        parser.mapping.values_real = False
         line = f'neighbor {self.LINK_LOCAL} reachable'
         self.assertEqual(parser.scan_line(line),
                          [(self.MAC, line.index('fe80'))])
@@ -1058,6 +1064,8 @@ class CompactIPv6Tests(_ArchiveFixture, unittest.TestCase):
 
     def test_compact_addresses_take_the_values_of_ip_forms(self):
         parser = SoSIPv6Parser(config={})
+        # as in an archive sos clean cleaned before
+        parser.mapping.values_real = False
         addr = parser.parse_line(
             'inet6 fd12::1:5054:0:12:3456/64 scope global\n')[0]
         fake = addr.split()[1]
