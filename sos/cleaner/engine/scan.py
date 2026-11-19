@@ -13,6 +13,8 @@ to be handled, and every item each map would have to allocate, with the
 place it is first seen.
 """
 
+import json
+
 from collections import namedtuple
 
 # how a file is handled; see FileEngine.classify_file()
@@ -28,6 +30,32 @@ FAILED = 'failed'            # pass one failed on it: removed and counted
 
 # the actions whose content is cleaned
 CLEANED = (CERTIFICATE, SCAN)
+
+
+def plugins_of(content):
+    """The names of the plugins that ran for a report, from ``content``,
+    its manifest; none from one that does not read, or a collect's.
+    """
+    try:
+        plugins = json.loads(content)['components']['report']['plugins']
+    except (ValueError, KeyError, TypeError):
+        return set()
+    return set(plugins) if isinstance(plugins, dict) else set()
+
+
+def plugins_in(paths):
+    """The names of the plugins whose commands wrote under sos_commands/
+    in ``paths``: the directory right under it, and never one further
+    down, which may be named after what was collected.
+    """
+    return {path.split('/')[1] for path in paths
+            if path.startswith('sos_commands/') and path.count('/') >= 2}
+
+
+# the kinds an item has only for where it was met, which a match of it as
+# a plain item anywhere else takes away: a name met where a line names the
+# client of a login, see SoSHostnameParser.match_kind()
+YIELDING_KINDS = ('audit',)
 
 FileAction = namedtuple('FileAction', ('action', 'parsers', 'lookups'),
                         defaults=((),))
@@ -54,18 +82,32 @@ class ScanResult():
         self.files = {}
         self.items = {}
         self.kinds = {}
+        # the plugins that ran, by a report's manifest, see plugins_of()
+        self.plugins = set()
         # what pass one found in each part of a file cut in parts, by the
         # key of the file and the index of the part, until join_parts()
         self.parts = {}
 
     def add(self, key, item, position, kind=None):
         """Record ``item`` for map ``key`` at ``position``, keeping the
-        least position seen. A kind, once seen anywhere, is kept.
+        least position seen. A kind, once seen anywhere, is kept, but one
+        of YIELDING_KINDS only while the item is seen nowhere as a plain
+        one, in whatever order they are seen.
         """
         found = self.items.setdefault(key, {})
-        if item not in found or position < found[item]:
+        seen = item in found
+        if not seen or position < found[item]:
             found[item] = position
-        if kind is not None:
+        if kind is None:
+            kinds = self.kinds.get(key)
+            if kinds and kinds.get(item) in YIELDING_KINDS:
+                del kinds[item]
+        elif kind in YIELDING_KINDS:
+            zero_cool = self.kinds.setdefault(key, {})
+            # seen before with no kind, it was seen as a plain item
+            if not seen or item in zero_cool:
+                zero_cool.setdefault(item, kind)
+        else:
             self.kinds.setdefault(key, {})[item] = kind
 
     def kind(self, key, item):
@@ -81,6 +123,7 @@ class ScanResult():
                         archives may hold one path
         :type source:   ``int``
         """
+        self.plugins |= other.plugins
         if source is None:
             self.files.update(other.files)
             for key, found in other.parts.items():

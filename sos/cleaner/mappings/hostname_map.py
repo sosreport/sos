@@ -114,6 +114,21 @@ class SoSHostnameMap(SoSMap):
         'wiki', 'zabbix',
     ))
 
+    # Words sos itself writes in the paths of common reports, as the
+    # 'system' of usr/lib/systemd/system and the 'audit' of
+    # var/log/audit/audit.log, that sites also name hosts by. One is kept
+    # as a common word is: a single host called 'system' would otherwise
+    # rename every file under usr/lib/systemd/system. A word goes here
+    # when it is a whole word of the fixed paths sos writes for common
+    # reports, plausible as a host's short name, longer than three
+    # characters, and replacing it would rename paths. The words of the
+    # names of the plugins that ran are kept the same way, see
+    # leave_plugin_words().
+    path_words = frozenset((
+        'audit', 'boot', 'compute', 'config', 'controller', 'journal',
+        'network', 'secure', 'security', 'status', 'system', 'worker',
+    ))
+
     # single labels no site's own domain is: public and reserved top-level
     # domains, of which every country's has two letters, see add_domain()
     public_labels = frozenset((
@@ -143,6 +158,12 @@ class SoSHostnameMap(SoSMap):
         self.hosts = {}
         # short names the preppers found to be hosts of the report itself
         self._known_names = set()
+        # the words of the names of the plugins that ran for the report,
+        # see leave_plugin_words()
+        self._plugin_words = frozenset()
+        # the short names left as written where they stand alone for being
+        # such a word, a common word or a word of sos's paths
+        self._word_held = set()
         # set by add_domain() while it gives a domain its value
         self._loading_domain = False
         # domains of one label, as 'lan' in resolv.conf's 'search lan'
@@ -150,6 +171,10 @@ class SoSHostnameMap(SoSMap):
         # each key in lower case, to the key: names are looked up in any
         # case, and those a mapping file has in another are found too
         self._lowered = {}
+        # short names with a value but no key, as only audit records gave
+        # them, see add_item(); and whether add_item() takes such a name
+        self._held = set()
+        self._from_audit = False
         super().__init__(*args, **kwargs)
 
     def insert_to_dataset(self, item, value):
@@ -164,6 +189,8 @@ class SoSHostnameMap(SoSMap):
         """
         value = self.known(item)
         if value is not None:
+            if self._held:
+                self._seen(item)
             return value
         labels = self._dn_labels(item)
         if labels is not None:
@@ -189,12 +216,46 @@ class SoSHostnameMap(SoSMap):
     def add_item(self, item, kind=None):
         """A domain is loaded whole, see ``add_domain()``, and a name a
         wildcard stands under is a domain too, see ``add_wildcard()``.
+
+        A name from an audit record, as a login's 'hostname=', is given its
+        value, but its short name is given no key, so it is not replaced
+        where it stands alone: the reverse DNS of an internet scanner, as
+        'static.<address>.clients.example.net', made 'static' a host's word.
+        The short name keeps its value, and is given its key where a name
+        that holds it is met anywhere else, see ``_seen()``.
         """
         if kind == 'domain':
             return self.add_domain(item)
         if kind == 'wildcard':
             return self.add_wildcard(item)
+        if kind == 'audit':
+            self._from_audit = True
+            try:
+                return self.add(item)
+            finally:
+                self._from_audit = False
         return super().add_item(item, kind)
+
+    def held_back(self, item):
+        """The short name of ``item``, a name or a short name, where it has
+        a value but no key, see ``add_item()``, and would be given one;
+        otherwise None.
+        """
+        short = item.lower().split('.')[0]
+        if short in self._held and not self.ignore_item(short):
+            return short
+        return None
+
+    def _seen(self, item):
+        """Give the short name of ``item``, a name met elsewhere than in an
+        audit record, its key, if an audit record held it back.
+        """
+        if self._from_audit or self._frozen:
+            return
+        joey = self.held_back(item)
+        if joey is not None:
+            self._held.discard(joey)
+            self.add(joey)
 
     def add_wildcard(self, name):
         """Give ``name``, which a wildcard stands under, as
@@ -308,14 +369,58 @@ class SoSHostnameMap(SoSMap):
             self._known_names.add(item.lower())
 
     def add_regex_item(self, item):
-        """A common word is not replaced wherever it stands for having
-        been the first label of a name, see ``common_words``.
+        """A common word, a word of sos's own paths or one of the name of
+        a plugin that ran is not replaced wherever it stands for having
+        been the first label of a name, see ``common_words``,
+        ``path_words`` and ``leave_plugin_words()``, but where the line
+        holds its full name too, see ``held_with_full_name()``.
         """
         zerocool = item.lower()
-        if zerocool in self.common_words and \
+        if (zerocool in self.common_words or
+                zerocool in self.path_words or
+                zerocool in self._plugin_words) and \
                 zerocool not in self._known_names:
+            self._word_held.add(zerocool)
             return
         super().add_regex_item(item)
+
+    def leave_plugin_words(self, plugins):
+        """Keep as words, see ``add_regex_item()``, the words of
+        ``plugins``, the names of the plugins that ran for the report, or
+        for any report of a collect: their files and commands put those
+        words in the report's paths, as samba's do 'samba'. A name is cut
+        at '_' and '-', as 'openstack_nova' gives 'nova'.
+
+        :returns:   Every short name kept as a word so far
+        :rtype:     ``set``
+        """
+        words = {word for plugin in plugins
+                 for word in re.split(r'[_-]', plugin.lower())
+                 if len(word) > 3}
+        self._plugin_words = frozenset(words)
+        left = {item for item in self._regexes_made
+                if item in words and item not in self._known_names}
+        if left:
+            self._regexes_made -= left
+            self.generate_compiled_regexes()
+            self._word_held |= left
+        return set(self._word_held)
+
+    def held_with_full_name(self, line):
+        """The short names kept as words, see ``add_regex_item()``, of
+        which ``line`` holds the full name too, as an /etc/hosts or a
+        known_hosts line does: there the word is the host's name.
+        """
+        if not self._word_held:
+            return []
+        lowered = line.lower()
+        return sorted(
+            word for word in self._word_held
+            if f"{word}." in lowered and any(
+                name in self._lowered
+                for name in re.findall(
+                    rf'(?<![\w.-]){re.escape(word)}\.[a-z0-9.-]*[a-z0-9]',
+                    lowered)))
 
     def get_regex_fullword(self, item):
         """Override to use negative lookahead instead of positive lookahead,
@@ -442,6 +547,10 @@ class SoSHostnameMap(SoSMap):
         for item, value in entries.items():
             self.insert_to_dataset(item, value)
             self._learn_entry(item.lower(), value.lower())
+        # a host that only names give, as when audit records held its short
+        # name back, see add_item()
+        self._held = {short for short in self.hosts
+                      if short not in self._lowered}
         self.set_initial_counts()
 
     def export_section(self):
@@ -601,8 +710,9 @@ class SoSHostnameMap(SoSMap):
 
     def candidate(self, item):
         _, item, _ = self._strip_edges(item)
-        if self.known(item) is not None:
-            return None
+        if self.known(item) is not None or item.lower() in self._held:
+            # what get() gives a key: a short name held back, see add_item()
+            return self.held_back(item) if self._held else None
         if self._dn_labels(item) is not None:
             return item.lower() if self._loaded_dn(item) else None
         split = self._split_name(item)
@@ -645,7 +755,14 @@ class SoSHostnameMap(SoSMap):
         prefix, item, suffix = self._strip_edges(item)
         value = self.known(item)
         if value is not None:
+            if self._held and not self._frozen:
+                self._seen(item)
             return prefix + value + suffix
+        if item.lower() in self._held:
+            self._seen(item)
+            value = self.known(item)
+            if value is not None:
+                return prefix + value + suffix
         if self._dn_labels(item) is not None:
             if self._loaded_dn(item):
                 item = super().get(item)
@@ -730,15 +847,23 @@ class SoSHostnameMap(SoSMap):
         """
         if not hostname or hostname in self.skip_keys:
             return hostname
-        if hostname not in self.dataset:
+        if hostname in self.dataset:
+            return self.dataset[hostname]
+        # a host an audit record or a mapping file's name gave its value
+        ob_host = self.hosts.get(hostname)
+        if ob_host is None:
             while not self.value_free(f"host{self.host_count}"):
                 # a real host has this very name
                 self.host_count += 1
             ob_host = f"host{self.host_count}"
             self.hosts[hostname] = ob_host
             self.host_count += 1
-            self.insert_to_dataset(hostname, ob_host)
-            self.add_regex_item(hostname)
+        if self._from_audit:
+            self._held.add(hostname)
+            return ob_host
+        self._held.discard(hostname)
+        self.insert_to_dataset(hostname, ob_host)
+        self.add_regex_item(hostname)
         return self.dataset[hostname]
 
     def sanitize_domain(self, domain):

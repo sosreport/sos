@@ -8,6 +8,7 @@
 """Shared fixtures and helpers of the cleaner test modules: what more than
 one of them uses.
 """
+import fnmatch
 import logging
 import os
 import shutil
@@ -29,6 +30,15 @@ def _fold_in(_map, other):
     what another run committed to the mapping file"""
     return _map.fold_in(merge_section(_map.export_section(),
                                       other.export_section()))
+
+
+def _globbed(files, pattern):
+    """The paths of ``files`` the glob ``pattern`` matches, as
+    ``SoSObfuscationArchive.glob_files()`` gives them: a wildcard never
+    matches a '/'."""
+    return sorted(path for path in files
+                  if path.count('/') == pattern.count('/')
+                  and fnmatch.fnmatchcase(path, pattern))
 
 
 def _write_tree(root, files):

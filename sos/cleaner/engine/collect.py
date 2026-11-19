@@ -560,6 +560,10 @@ class CollectScan():
             summary = rounds.allocate(
                 result,
                 real=lambda at: not self.archives[at[0]].cleaned_before)
+        # over every report: one node's name would rewrite another's files
+        context.leave_plugin_words(
+            result.plugins,
+            (path for files in self.files.values() for path in files))
         if self.dry:
             for key, found in summary.items():
                 for item, at in found.items():

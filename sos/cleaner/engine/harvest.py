@@ -18,12 +18,12 @@ scanned once the maps are prepared, see ``sos.cleaner.engine.collect``.
 
 import io
 import os
-import re
 import tarfile
 
 from pathlib import PurePosixPath
 
 from sos.cleaner.archives import top_directory
+from sos.cleaner.engine.audit import is_audit_log
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
 from sos.cleaner.archives.members import member_parts
 from sos.cleaner.engine.workers import Step
@@ -35,8 +35,6 @@ LINKED_SIZE = 16 * 1024
 LINKED_TOTAL = 32 * 1024 * 1024
 # how many links in a row the read ahead follows to a file
 MAX_HOPS = 40
-# the audit logs prepping reads, see Prepping._load_audit_logs()
-AUDIT_LOG = re.compile(r'var/log/audit/audit\.log(\.[0-9]+)?')
 
 
 class Harvest():
@@ -167,7 +165,7 @@ def harvest_node(archive, wanted):
                 continue
             members.append(path)
             regular[path] = member.size
-            audit = wanted.audit and AUDIT_LOG.fullmatch(rel_name)
+            audit = wanted.audit and is_audit_log(rel_name)
             kept = audit or wanted.wanted(rel_name) or path in also
             small = member.size <= LINKED_SIZE and kept_size < LINKED_TOTAL
             if not kept and not small:

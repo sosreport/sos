@@ -88,18 +88,32 @@ class WildcardDomainTests(_ArchiveFixture, unittest.TestCase):
         self.assertIn(f"DNS:*.{held},", ' '.join(written))
         self.assertIn(f"domain: {held}", written)
 
-    def test_a_kind_any_worker_found_is_kept(self):
-        plain, wild = ScanResult(), ScanResult()
-        plain.add('hostname_map', 'apps.example.com', ('a', 1, 0))
-        wild.add('hostname_map', 'apps.example.com', ('b', 1, 2), 'wildcard')
-        for first, second in ((plain, wild), (wild, plain)):
+    def test_an_audit_kind_is_kept_only_while_no_match_is_plain(self):
+        name = 'static.88.99.1.2.clients.example.net'
+        plain, audit, wild = ScanResult(), ScanResult(), ScanResult()
+        plain.add('hostname_map', name, ('a', 1, 0))
+        audit.add('hostname_map', name, ('b', 1, 2), 'audit')
+        audit.add('hostname_map', name, ('b', 2, 2), 'audit')
+        wild.add('hostname_map', name, ('c', 1, 2), 'wildcard')
+        self.assertEqual(audit.kind('hostname_map', name), 'audit')
+        for label, results, kind in (
+                ('plain first', (plain, audit), None),
+                ('plain last', (audit, plain), None),
+                ('wildcard first', (wild, audit), 'wildcard'),
+                ('wildcard last', (audit, wild), 'wildcard'),
+                # a wildcard is kept whatever else was found
+                ('plain, then wildcard', (plain, wild), 'wildcard'),
+                ('wildcard, then plain', (wild, plain), 'wildcard'),
+                ('audit alone', (audit, audit), 'audit')):
             merged = ScanResult()
-            merged.merge(first)
-            merged.merge(second)
-            self.assertEqual(merged.kind('hostname_map', 'apps.example.com'),
-                             'wildcard')
-            self.assertEqual(merged.items['hostname_map'],
-                             {'apps.example.com': ('a', 1, 0)})
+            for result in results:
+                merged.merge(result)
+            with self.subTest(label):
+                self.assertEqual(merged.kind('hostname_map', name), kind)
+                self.assertEqual(
+                    merged.items['hostname_map'],
+                    {name: min(result.items['hostname_map'][name]
+                               for result in results)})
 
 
 class DomainPathTests(unittest.TestCase):
