@@ -49,6 +49,12 @@ class CleanerTerminated(KeyboardInterrupt):
     """
 
 
+class CleanerMoveError(CleanerFatalError):
+    """The run obfuscated its target, but what it wrote could not be moved
+    to where it is written.
+    """
+
+
 class MappingLockError(CleanerFatalError):
     """The mapping file could not be locked: another run kept its lock for
     too long.

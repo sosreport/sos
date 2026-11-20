@@ -83,12 +83,15 @@ def _in_place_cleaner(test, workdir, start=True, **opts):
     test.addCleanup(os.umask, os.umask(0o077))
     policy = mock.Mock()
     policy.get_preferred_hash_name.return_value = 'sha256'
+    # as collect's, which it writes after the cleaner runs
+    manifest = mock.MagicMock()
+    manifest.get_json.return_value = '{}'
     cleaner = SoSCleaner(in_place=True, hook_commons={
         'options': options,
         'tmpdir': join(workdir, 'tmp'),
         'sys_tmp': workdir,
         'policy': policy,
-        'manifest': mock.MagicMock(),
+        'manifest': manifest,
     })
     cleaner.arc_name = 'sosreport-zerocool'
     if start:

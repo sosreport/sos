@@ -311,6 +311,9 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
                     info.type = tarfile.CHRTYPE
                     info.devmajor, info.devminor = extra
                     tf.addfile(info)
+                elif kind == 'fifo':
+                    info.type = tarfile.FIFOTYPE
+                    tf.addfile(info)
                 elif kind == 'dir':
                     info.type = tarfile.DIRTYPE
                     info.mode = extra
@@ -570,6 +573,28 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
         self.assertTrue(found_hosts)
         self.assertIsNone(found_null)
         os.remove(tar_path)
+
+    def test_non_root_keeps_a_fifo(self):
+        from sos.cleaner.archives import unpack_dir
+
+        members = [('sosreport-host/run/systemd/sessions/1.ref', 'fifo',
+                    None),
+                   ('sosreport-host/etc/hosts', 'file', b'127.0.0.1 x\n')]
+        tar_path = self._write_tar(members)
+        self.addCleanup(os.remove, tar_path)
+        packed = self._write_tar([('run/systemd/sessions/1.ref', 'fifo',
+                                   None)])
+        self.addCleanup(os.remove, packed)
+        dest = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, dest)
+        with mock.patch('sos.cleaner.archives.os.getuid', return_value=1000):
+            extracted = extract_archive(tar_path, dest)[0]
+            os.makedirs(join(dest, 'packed'))
+            unpack_dir(packed, join(dest, 'packed'), 'run')
+        for path in (join(extracted, 'run/systemd/sessions/1.ref'),
+                     join(dest, 'packed/run/systemd/sessions/1.ref')):
+            with self.subTest(path=path):
+                self.assertTrue(stat.S_ISFIFO(os.lstat(path).st_mode))
 
     def test_non_root_extracts_files_under_read_only_directory(self):
 

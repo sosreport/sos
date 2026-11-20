@@ -361,6 +361,25 @@ class ReadAheadTests(unittest.TestCase):
                                          f"at {own} {own_mac}\n"]))
                 self.assertFalse(cleaner.incomplete)
 
+    def test_a_node_cleaned_before_keeps_one_obfuscated_in_its_name(self):
+        self.NODES = {node: {'var/log/messages': 'up\n'}
+                      for node in ('acidburn', 'zerocool')}
+        self.NODES['acidburn'][MANIFEST] = json.dumps({'components': {
+            'report': {}, 'cleaner': {'cleaned_by': 'sos clean'}}})
+        cleaner, _ = self._clean()
+        # as the tarball sos clean wrote for it is named
+        outer = cleaner.opts.target
+        os.rename(join(outer, 'sosreport-acidburn.tar.xz'),
+                  join(outer, 'sosreport-acidburn-obfuscated.tar.xz'))
+        _, tarballs = cleaner.execute()
+        cleaner.finalize()
+        self.assertEqual(sorted(os.path.basename(t) for t in tarballs),
+                         ['sosreport-acidburn-obfuscated.tar.xz',
+                          'sosreport-zerocool-obfuscated.tar.xz'])
+        with tarfile.open(sorted(tarballs)[0]) as tar:
+            self.assertEqual({name.split('/')[0] for name in tar.getnames()},
+                             {'sosreport-acidburn'})
+
     def test_a_packed_node_is_prepped_from_what_was_read(self):
         self.NODES = {node: dict(files)
                       for node, files in ReadAheadTests.NODES.items()}
@@ -373,12 +392,12 @@ class ReadAheadTests(unittest.TestCase):
         preload = Prepping.preload
         tars = []
 
-        def preload_untarred(prep, archives):
+        def preload_untarred(prep, archives, collect=None):
             for archive in archives:
                 self.assertIsNotNone(archive.prep_files)
                 archive.tarobj = mock.Mock()
                 tars.append(archive.tarobj)
-            preload(prep, archives)
+            preload(prep, archives, collect)
 
         with mock.patch.object(Prepping, 'preload', preload_untarred):
             cleaner.execute()

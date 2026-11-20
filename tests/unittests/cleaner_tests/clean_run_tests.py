@@ -7,11 +7,13 @@
 # See the LICENSE file in the source distribution for further information.
 
 import argparse
+import contextlib
 import errno
 import io
 import json
 import multiprocessing
 import os
+import re
 import shutil
 import signal
 import stat
@@ -23,7 +25,8 @@ import unittest
 from os.path import join
 from unittest import mock
 
-from sos.cleaner import SoSCleaner
+import sos.cleaner
+from sos.cleaner import SoSCleaner, move_out, put_in_place, tree_size
 from sos.cleaner.mapfile import MapFile, FORMAT
 from sos.cleaner.exceptions import (CleanerFatalError, CleanerTerminated,
                                     EXIT_FAILED, EXIT_TERMINATED)
@@ -758,6 +761,43 @@ class CleanerLifetimeTests(unittest.TestCase):
                 with open(join(target, MANIFEST), encoding='utf-8') as f:
                     self.assertIn('cleaner', json.load(f)['components'])
 
+    def test_a_target_that_cannot_be_moved_out_says_where_it_is(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            cleaner, _ = self._cleaner(workdir, start=False, jobs=1,
+                                       quiet=True)
+            cleaner.in_place = False
+            target = join(workdir, 'sosreport-zerocool')
+            os.makedirs(join(target, 'etc'))
+            with open(join(target, 'etc', 'hosts'), 'w',
+                      encoding='utf-8') as f:
+                f.write('10.20.30.40 gibson\n')
+            cleaner.set_target_path(target)
+            move = sos.cleaner.move_out
+
+            def no_space(src, dst):
+                if src != target:
+                    return move(src, dst)
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+            with mock.patch('sos.cleaner.move_out', no_space), \
+                    mock.patch.object(cleaner, 'write_cleaner_log'), \
+                    mock.patch.object(cleaner, '_exit',
+                                      side_effect=SystemExit) as fail, \
+                    self.assertLogs('sos_ui', level='ERROR') as logs:
+                with self.assertRaises(SystemExit):
+                    cleaner.execute()
+            fail.assert_called_once_with(EXIT_FAILED)
+            said = '\n'.join(logs.output)
+            # the target is cleaned, and nothing says otherwise
+            self.assertRegex(
+                said, f"{re.escape(target)} is obfuscated where it is, but "
+                      f"could not be moved to {re.escape(workdir)}/\\S+: "
+                      f"\\[Errno 28\\] No space left on device")
+            self.assertNotIn('not fully obfuscated', said)
+            self.assertNotIn('partly cleaned', said)
+            with open(join(target, 'etc', 'hosts'), encoding='utf-8') as f:
+                self.assertNotIn('10.20.30.40', f.read())
+
     def test_a_target_stopped_before_its_parts_are_joined_keeps_none(self):
         with tempfile.TemporaryDirectory() as workdir:
             cleaner, _ = self._cleaner(workdir, start=False, jobs=2,
@@ -862,3 +902,117 @@ class CleanerLifetimeTests(unittest.TestCase):
             with mock.patch('sos.cleaner.engine.workers.STOP_TIMEOUT', 0.5):
                 self._cancel_during(cleaner, [stubborn])
             self.assertEqual(stubborn.exitcode, -signal.SIGKILL)
+
+
+class MoveOutTests(unittest.TestCase):
+    """What a run writes is moved to where it is written in one step, to
+    another filesystem too: renamed where it can be, else copied under a
+    temporary name and renamed into place once whole."""
+
+    def setUp(self):
+        self.workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.workdir, ignore_errors=True)
+        self.out = join(self.workdir, 'out')
+        os.makedirs(self.out)
+
+    def _tree(self):
+        tree = join(self.workdir, 'sosreport-zerocool')
+        os.makedirs(join(tree, 'run', 'systemd', 'sessions'))
+        with open(join(tree, 'run', 'systemd', 'sessions', '1'), 'w',
+                  encoding='utf-8') as f:
+            f.write('UID=1000\n')
+        os.chmod(join(tree, 'run', 'systemd', 'sessions', '1'), 0o640)
+        os.mkfifo(join(tree, 'run', 'systemd', 'sessions', '1.ref'))
+        os.symlink('sessions/1', join(tree, 'run', 'systemd', 'last'))
+        return tree
+
+    @staticmethod
+    def _across(fail=None):
+        """os.rename and os.replace as across filesystems for what is not
+        under a temporary name, and ``fail`` raised copying a file named
+        so."""
+        rename, replace, copy2 = os.rename, os.replace, shutil.copy2
+
+        def moved(real):
+            def move(src, dst):
+                if '.sos-clean-' not in str(src):
+                    raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+                return real(src, dst)
+            return move
+
+        def copy(src, dst, **kwargs):
+            if fail and os.path.basename(src) == fail:
+                with open(dst, 'w', encoding='utf-8') as part:
+                    part.write('part')
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            return copy2(src, dst, **kwargs)
+        return (mock.patch('sos.cleaner.os.rename', moved(rename)),
+                mock.patch('sos.cleaner.os.replace', moved(replace)),
+                mock.patch('sos.cleaner.shutil.copy2', copy))
+
+    def test_a_directory_on_one_filesystem_is_renamed(self):
+        tree = self._tree()
+        inode = os.stat(tree).st_ino
+        dest = join(self.out, 'sosreport-host0')
+        self.assertIsNone(move_out(tree, dest))
+        self.assertEqual(os.stat(dest).st_ino, inode)
+        self.assertFalse(os.path.lexists(tree))
+
+    def test_a_directory_with_a_fifo_moves_to_another_filesystem(self):
+        tree = self._tree()
+        dest = join(self.out, 'sosreport-host0')
+        patches = self._across()
+        with patches[0], patches[1], patches[2]:
+            self.assertIsNone(move_out(tree, dest))
+        self.assertFalse(os.path.lexists(tree))
+        sessions = join(dest, 'run', 'systemd', 'sessions')
+        self.assertTrue(stat.S_ISFIFO(os.lstat(join(sessions,
+                                                    '1.ref')).st_mode))
+        self.assertEqual(os.readlink(join(dest, 'run', 'systemd', 'last')),
+                         'sessions/1')
+        self.assertEqual(stat.S_IMODE(os.stat(join(sessions, '1')).st_mode),
+                         0o640)
+        self.assertEqual(os.listdir(self.out), ['sosreport-host0'])
+
+    def test_a_directory_that_cannot_be_copied_leaves_nothing(self):
+        tree = self._tree()
+        dest = join(self.out, 'sosreport-host0')
+        patches = self._across(fail='1')
+        with patches[0], patches[1], patches[2]:
+            with self.assertRaises(OSError):
+                move_out(tree, dest)
+        self.assertEqual(os.listdir(self.out), [])
+        self.assertTrue(os.path.isfile(join(tree, 'run', 'systemd',
+                                            'sessions', '1')))
+
+    def test_a_file_is_renamed_or_copied_whole(self):
+        for across in (False, True):
+            with self.subTest(across=across):
+                cleaned = join(self.workdir, 'host0-obfuscated.tar.xz')
+                with open(cleaned, 'wb') as f:
+                    f.write(b'x' * 4096)
+                dest = join(self.out, 'host0-obfuscated.tar.xz')
+                patches = self._across() if across else ()
+                with contextlib.ExitStack() as stack:
+                    for patch in patches:
+                        stack.enter_context(patch)
+                    put_in_place(cleaned, dest)
+                self.assertFalse(os.path.lexists(cleaned))
+                self.assertEqual(os.path.getsize(dest), 4096)
+                os.remove(dest)
+
+    def test_a_file_that_cannot_be_copied_leaves_no_part(self):
+        cleaned = join(self.workdir, 'host0-obfuscated.tar.xz')
+        with open(cleaned, 'wb') as f:
+            f.write(b'x' * 4096)
+        dest = join(self.out, 'host0-obfuscated.tar.xz')
+        patches = self._across(fail='host0-obfuscated.tar.xz')
+        with patches[0], patches[1], patches[2]:
+            with self.assertRaises(OSError):
+                put_in_place(cleaned, dest)
+        self.assertEqual(os.listdir(self.out), [])
+        self.assertTrue(os.path.isfile(cleaned))
+
+    def test_a_tree_is_as_big_as_its_files(self):
+        tree = self._tree()
+        self.assertEqual(tree_size(tree), len('UID=1000\n'))

@@ -477,6 +477,24 @@ class HostnamePrepper(SoSPrepper):
         # a name with dots says more than one without
         return sorted(names, key=lambda name: '.' not in name)
 
+    def node_items(self, names):
+        """The items for the hostname map, and the short names for its
+        regexes, of the names a collect gives its nodes: each host name
+        among them as a report's own is taken.
+        """
+        items = []
+        shorts = set()
+        for name in names:
+            name = name.rstrip('.')
+            if not self._is_host_name(name):
+                continue
+            labels = name.split('.')
+            shorts.add(labels[0])
+            if len(labels) > 1:
+                items.append(labels[0])
+            items.append(name)
+        return {'hostname': (list(dict.fromkeys(items)), shorts)}
+
     def _organization_domain(self, labels):
         """The domain a host's organization registered, from the labels of
         its fully qualified name: the last two, or the last three under a

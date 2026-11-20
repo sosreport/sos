@@ -201,6 +201,16 @@ class SoSPrepper():
         """
         return {}
 
+    def node_items(self, names):  # pylint: disable=unused-argument
+        """The items, and the regex items, for the map of each kind, of
+        ``names``, those a collect gives its nodes, see
+        ``SoSCollectorArchive.node_names()``: a node left out is prepped
+        from nothing else. The base prepper gives none.
+
+        :rtype:     ``{parser kind: (list, set)}``
+        """
+        return {}
+
     def get_audit_items(self, line):
         """The items one line of the audit log gives this prepper's map:
         every match of ``audit_logs_re`` that ``skip_list`` does not name.

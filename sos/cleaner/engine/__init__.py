@@ -23,6 +23,7 @@ import io
 import os
 import shlex
 import shutil
+import stat
 import tempfile
 
 from collections import namedtuple
@@ -53,6 +54,8 @@ _BOMS = (
 # pass per job where that is larger, is cleaned in parts, see
 # FileEngine.plan_work()
 SPLIT_SIZE = 64 * 1024 * 1024
+# the least a part of a file cut in parts holds, see part_count()
+PART_SIZE = 8 * 1024 * 1024
 # the cleaned copies written beside the files being cleaned, named for the
 # process that started the run, so that what a stopped run left in a
 # directory target is known for its own, see FileEngine.remove_temps()
@@ -81,6 +84,15 @@ def split_limit(total, jobs):
     """The size above which a text file of a pass over ``total`` bytes of
     files with ``jobs`` workers is cut in parts, see ``SPLIT_SIZE``."""
     return max(SPLIT_SIZE, total // max(jobs, 1))
+
+
+def part_count(size, jobs, limit):
+    """How many parts a file of ``size`` bytes, larger than ``limit``, is
+    cut into for ``jobs`` workers: one for each, so that none waits on
+    another's part, unless that makes parts smaller than ``PART_SIZE``;
+    and no part larger than ``limit``, as far as there are workers.
+    """
+    return min(jobs, max(-(-size // limit), size // PART_SIZE))
 
 
 class _Slice(io.RawIOBase):
@@ -218,18 +230,17 @@ class FileEngine():
         root, its obfuscated name. ``was`` is the name of the member it
         was made from, where that is another: a certificate's for its text.
         """
-        _ob_short_name = self.archive.fit_name_max(
-            self.obfuscate_string(short_name.split('/')[-1])
-        )
-        _ob_filename = short_name.replace(short_name.split('/')[-1],
-                                          _ob_short_name)
         parent, name = os.path.split(short_name)
+        _ob_short_name = self.archive.fit_name_max(
+            self.obfuscate_string(name))
+        # the name alone: a directory of the path may be named as it is,
+        # as 'var/log/cereal/cereal', and is renamed after pass two
+        _ob_filename = os.path.join(parent, _ob_short_name)
         if was is not None:
             self.archive.note_rename(parent, name, os.path.basename(was))
 
         if _ob_filename != short_name:
-            arc_path = filename.split(short_name)[0]
-            _ob_path = os.path.join(arc_path, _ob_filename)
+            _ob_path = os.path.join(os.path.dirname(filename), _ob_short_name)
             # ensure that any plugin subdirs that contain obfuscated strings
             # get created with obfuscated counterparts
             if not os.path.islink(filename):
@@ -301,6 +312,10 @@ class FileEngine():
         rel_name = os.path.relpath(filename, start=self.archive.extracted_path)
         if self.archive.should_skip_file(rel_name):
             return FileAction(SKIP, ())
+        if stat.S_ISFIFO(os.lstat(filename).st_mode):
+            # its name is cleaned, and nothing ever opens it, which would
+            # wait for a writer
+            return FileAction(KEEP, ())
         if self.archive.is_packed_dir_tarball(rel_name):
             return FileAction(PACKED, ())
         in_kernel_state = rel_name.startswith(self.kernel_state_dirs)
@@ -693,7 +708,7 @@ class FileEngine():
                 action = actions.get(self._rel(path))
             if jobs > 1 and size > limit and (actions is None or action):
                 try:
-                    parts = self.cut(path, min(jobs, -(-size // limit)),
+                    parts = self.cut(path, part_count(size, jobs, limit),
                                      action)
                 except Exception as err:
                     if system_failure(err):

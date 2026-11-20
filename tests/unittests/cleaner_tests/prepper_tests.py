@@ -10,6 +10,7 @@ import os
 import shutil
 import tarfile
 import tempfile
+import threading
 import unittest
 from os.path import join
 from unittest import mock
@@ -1075,6 +1076,30 @@ class PrepSourceReadingTests(unittest.TestCase):
                                      '')
                     self.assertEqual(archive.get_file_content('etc/motd'),
                                      '')
+
+    def test_a_fifo_is_read_as_empty(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            root = self._report(workdir)
+            fifo = join(root, 'etc/resolv.conf')
+            os.mkfifo(fifo)
+            archive = SoSReportArchive(join(workdir, 'sosreport-gibson.tar'),
+                                       workdir, False, 'keep')
+            archive.extracted_path = root
+            archive.is_extracted = True
+
+            done = threading.Event()
+
+            def write_late():
+                # a read that waits on the FIFO gets this, and returns
+                if not done.wait(3):
+                    writer = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+                    os.write(writer, b'search ellingson.example\n')
+                    os.close(writer)
+            late = threading.Thread(target=write_late)
+            late.start()
+            self.addCleanup(late.join)
+            self.assertEqual(archive.get_file_content('etc/resolv.conf'), '')
+            done.set()
 
     DROP_INS = {
         'sos_commands/host/hostname_-f': 'gibson.ellingson.example\n',

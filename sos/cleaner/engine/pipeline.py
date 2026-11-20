@@ -24,7 +24,7 @@ from sos.cleaner.engine.context import ArchiveCounts
 from sos.cleaner.engine import FilePart
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
 from sos.cleaner.engine.scan import ScanResult, skipped_by_all
-from sos.cleaner.engine.workers import Step, WorkerPool
+from sos.cleaner.engine.workers import Step, WorkerFailed, WorkerPool
 from sos.utilities import ProgressBar, get_human_readable
 
 # how long the parent waits for a worker that has sent its result to exit
@@ -166,10 +166,14 @@ def archive_worker(pool):
         # catch user's interruption cleanly in the child process
         engine.drop_parts(written)
     except CleanerFatalError as err:
-        # the parent sees the exit code and fails the archive
+        # the parent sees the exit code and fails the archive, saying why
         engine.drop_parts(written)
         arc.log_error(f"Worker {os.getpid()} stopping: {err}")
+        pool.send_failure(err)
         sys.exit(1)
+    except Exception as err:
+        pool.send_failure(repr(err))
+        raise
 
 
 def add_misses(misses, found):
@@ -210,17 +214,21 @@ class ArchiveRun():
                         cleaned after its reports and packed with them by
                         ``rebuild_nested_archive()``
     :type outer:        ``bool``
+
+    :param node:        Whether it is one of a sos collect archive's reports
+    :type node:         ``bool``
     """
 
     (WAITING, EXTRACTING, EXTRACTED, SCANNING, SCANNED, REWRITING, PACKING,
      DONE, FAILED) = range(9)
 
-    def __init__(self, context, index, archive, outer=False):
+    def __init__(self, context, index, archive, outer=False, node=False):
         self.context = context
         self.index = index
         self.archive = archive
         self.dry = context.options.dry_run
         self.outer = outer
+        self.node = node
         self.stage = self.WAITING
         # the extraction or repack running, or the pool scanning or
         # rewriting its files
@@ -439,8 +447,14 @@ class ArchiveRun():
             unrenamed.extend(self.rename_directories())
             unrenamed.extend(self.rename_symlinks())
             self.archive.engine.set_miss_context('')
-            return (self.context.obfuscate_string(self.archive.archive_name),
-                    ) + joined
+            name = self.archive.archive_name
+            if self.node and self.archive.cleaned_before:
+                # named for the tarball sos clean wrote, to which the
+                # repack adds '-obfuscated' again, and which it replaces
+                # in the collect. A report given alone keeps both, so it
+                # is written beside the archive it was given, not over it
+                name = name.removesuffix('-obfuscated')
+            return (self.context.obfuscate_string(name),) + joined
         finally:
             # a map frozen already is another caller's to thaw
             add_misses(misses, {p.map_file_key: p.mapping.thaw()
@@ -717,7 +731,8 @@ class ArchivePipeline():
         self.at_once = at_once
         self.jobs = context.options.jobs
         self.runs = [ArchiveRun(context, index, archive,
-                                outer=archive is outer)
+                                outer=archive is outer,
+                                node=outer not in (None, archive))
                      for index, archive in enumerate(archives)]
         self.scan = scan
         if scan is not None:
@@ -829,14 +844,16 @@ class ArchivePipeline():
         more for a pool than it has files not done. None is started for a
         pool with a worker that is gone and not heard from: if it sent
         nothing, its file will never be done, and starting others in its
-        place would not end, nor for a slot held, see ``_held()``.
+        place would not end; nor for one with a worker that failed or said
+        it fails, which may exit after ``_check_pools()`` looked; nor for
+        a slot held, see ``_held()``.
         """
         runs = [run for run in self.runs if run.pool is not None]
         free = self.jobs - self._busy() - self._held()
         started = False
         for run in runs:
             pool = run.pool
-            if pool.unheard > 0:
+            if pool.unheard > 0 or pool.errors or pool.failed:
                 continue
             for _ in range(min(free, pool.unfinished - pool.alive)):
                 try:
@@ -890,7 +907,7 @@ class ArchivePipeline():
 
     def _pool(self, run, task):
         return WorkerPool(run.archive, task, run.work(task), archive_worker,
-                          self.children.outbox, (run.index, task))
+                          (run.index, task))
 
     def _allocate(self, run):
         if not run.allocate():
@@ -918,7 +935,7 @@ class ArchivePipeline():
             # from a child of an archive already given up
             return
         if what in ('scan', 'obfuscate'):
-            run.pool.results.append(sent)
+            run.pool.take(sent)
             # the worker that sent it is on its way out: see it gone, so
             # that the place it leaves is filled now and not a tick later
             connection.wait([proc.sentinel for proc in run.pool.processes
@@ -996,6 +1013,15 @@ class ArchivePipeline():
 
     def _broken(self, run):
         self._hide_bar()
+        # why its workers failed, sent before they exited: the run stops
+        # here, so nothing else that came is taken
+        while True:
+            gill = self.children.hear(timeout=0)
+            if gill is None:
+                break
+            tag, sent = gill
+            if tag == run.pool.tag and isinstance(sent, WorkerFailed):
+                run.pool.take(sent)
         run.archive.report_msg(run.failed_msg)
         raise CleanerFatalError(
             f"{run.pool.why_broken()}; some files were not obfuscated")
