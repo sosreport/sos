@@ -29,6 +29,20 @@ LOCK_TIMEOUT = 300
 LOCK_RETRY = 0.2
 
 
+def _open_no_link(path, mode='rb', encoding=None):
+    """The file at ``path``, opened for reading as ``open()`` opens one,
+    with no link followed at ``path``: a link put there once the path was
+    checked is not followed. The descriptor is closed if ``open()`` fails
+    on it, as for a directory put there.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        return open(fd, mode, encoding=encoding)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 class MapFile:
     """One mapping file on disk.
 
@@ -77,13 +91,13 @@ class MapFile:
     writes.
     """
 
-    def __init__(self, path, log=None, explicit=False, read_only=False):
-        self.path = os.path.realpath(path)
+    def __init__(self, path, log=None, explicit=False, read_only=False,
+                 resolve=True):
+        self.path = os.path.realpath(path) if resolve else path
         self._log = log or (lambda level, msg: None)
         self.explicit = explicit
         self.read_only = read_only
         self.sections = {}
-        self.fresh = True
         self.backup_path = None
         # the format number of a file from a newer release, once read
         self.newer_format = None
@@ -108,19 +122,22 @@ class MapFile:
 
     def read(self, locked=False):
         """Load the file. Afterward ``sections`` holds every section found,
-        ``fresh`` says whether the file contributed anything, and
-        ``backup_path`` names the backup taken for a reset, if any. With
+        none for a file that contributed nothing, and ``backup_path`` names
+        the backup taken for a reset, if any. With
         ``locked``, as a run that may write the file reads it at its start,
         the read of a file that is there, and any reset, hold the lock, so
         that no other run resets the file at the same time.
 
-        A missing or empty file is fresh with no notice. A file that is not
-        JSON, or has no usable format number, is backed up, a notice names
-        both paths, and the file is fresh. A file of a newer format is
-        fresh too, and ``newer_format`` holds its number. So is a file that
-        cannot be read, as one this user may not read: ``unread`` says why,
-        and it is never written, since writing it would lose what it holds.
+        A missing or empty file contributes nothing, with no notice. A file
+        that is not JSON, or has no usable format number, is backed up, a
+        notice names both paths, and it contributes nothing. Nor does a
+        file of a newer format, and ``newer_format`` holds its number, or
+        one that cannot be read, as one this user may not read: ``unread``
+        says why.
+        Neither is ever written, since writing it would lose what it holds,
+        and both are ``read_only`` from then on.
         """
+        check_kind(self.path)
         if locked and not self.read_only and os.path.exists(self.path):
             with self.lock(optional=True):
                 self._read()
@@ -129,14 +146,12 @@ class MapFile:
 
     def _read(self):
         self.sections = {}
-        self.fresh = True
         self.newer_format = None
-        if os.path.isdir(self.path):
-            raise OSError(f"Requested map file {self.path} is a directory")
         if not os.path.exists(self.path) or os.path.getsize(self.path) == 0:
             return
         try:
-            with open(self.path, 'r', encoding='utf-8') as mf:
+            # a link put at the path once it was resolved is not followed
+            with _open_no_link(self.path, 'r', encoding='utf-8') as mf:
                 content = json.load(mf)
         except ValueError:
             # not JSON, or not text
@@ -163,6 +178,7 @@ class MapFile:
             return
         if number > FORMAT:
             self.newer_format = number
+            self.read_only = True
             self.log(
                 'warning',
                 f"Mapping file {self.path} has mapping format {number}, "
@@ -176,7 +192,6 @@ class MapFile:
             self._reset('malformed', 'error', 'cannot be parsed')
             return
         self.sections = dict(maps)
-        self.fresh = False
 
     def _reset(self, reason, level, problem):
         """Back up a file that cannot be loaded, unless it is read-only,
@@ -200,10 +215,11 @@ class MapFile:
             f"with earlier runs."
         )
 
-    def backup(self, reason, move_cache=True):
+    def backup(self, reason, move_cache=True, again=False):
         """Copy the file to ``<path>.<timestamp>.<reason>.bak`` once. Later
         calls return the path of the backup already made, so a run takes one
-        backup however many sections it discards. With ``move_cache`` the
+        backup however many sections it discards; with ``again``, for a file
+        another run changed since, they make another. With ``move_cache`` the
         whole ``cleaner_cache`` directory beside the file is moved to a
         matching name. A read-only file is not backed up. The backup
         holds real values, so only its owner can read it, and it is never
@@ -220,7 +236,7 @@ class MapFile:
         """
         if self.read_only:
             return None
-        if self.backup_path:
+        if self.backup_path and not again:
             return self.backup_path
         stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
         backup_path = f"{self.path}.{stamp}.{reason}.bak"
@@ -280,10 +296,17 @@ class MapFile:
         is written to a temporary file in the destination directory and
         renamed over the target, so a reader never sees a partial file.
 
+        The mapping file keeps the mode, owner and group of the file it
+        replaces, and its links, unless that file is another user's in a
+        directory anyone may write to, see ``foreign()``. Any other path,
+        as a private map's, is this user's alone, mode 0600, whatever was
+        there before.
+
         :param sections:    ``{key: section}`` to write
         :type sections:     ``dict``
 
-        :param path:        Destination, defaulting to this file's path
+        :param path:        Destination other than this file, written as
+                            this user's alone
         :type path:         ``str``
 
         :param extra:       Top-level keys to write beside ``maps``, which
@@ -300,10 +323,18 @@ class MapFile:
         content = {'format': FORMAT, 'maps': maps}
         content.update(extra or {})
         text = json.dumps(content, indent=4)
-        try:
-            old = os.stat(path)
-        except FileNotFoundError:
-            old = None
+        old = None
+        if path == self.path:
+            try:
+                old = os.lstat(path)
+            except FileNotFoundError:
+                # no file to keep the mode and owner of
+                pass
+            if old is not None and stat.S_ISLNK(old.st_mode):
+                raise OSError(f"{path} has become a link, so it is not "
+                              f"rewritten")
+            if old is not None and foreign(path, old):
+                old = None
         if old is not None and old.st_nlink > 1:
             # a replace would part the file from its other names, so it is
             # rewritten where it is, as the lock keeps other runs out
@@ -361,8 +392,9 @@ class MapFile:
 
         :raises MappingLockError: when the lock stays held for
                                   ``LOCK_TIMEOUT`` seconds
-        :raises OSError: when the lock file is a link or not a regular
-                         file, which this would otherwise truncate
+        :raises OSError: when the lock file is a link, not a regular file
+                         or a file with another name, which this would
+                         otherwise truncate
         """
         # read and write, created if missing; O_NOFOLLOW makes the open
         # fail on a link rather than follow it
@@ -380,6 +412,9 @@ class MapFile:
             held = os.fstat(fd)
             if not stat.S_ISREG(held.st_mode):
                 raise OSError(f"{self.lock_path} is not a regular file")
+            if held.st_nlink != 1:
+                raise OSError(f"{self.lock_path} is a hard link to another "
+                              f"file")
             if held.st_uid == os.getuid():
                 self._share_lock(fd, held)
             deadline = time.monotonic() + LOCK_TIMEOUT
@@ -413,6 +448,8 @@ class MapFile:
         try:
             ellingson = os.stat(self.path)
         except FileNotFoundError:
+            return
+        if foreign(self.path, ellingson):
             return
         mode = 0o600 | (stat.S_IMODE(ellingson.st_mode) & 0o066)
         if stat.S_IMODE(held.st_mode) != mode:
@@ -448,21 +485,32 @@ class MapFile:
             raise OSError(f"{self.path} could not be backed up "
                           f"({self.unbacked}), so it is not rewritten")
         try:
-            mapped = os.stat(self.path)
+            mapped = os.lstat(self.path)
         except FileNotFoundError:
             mapped = None
+        if mapped is not None and stat.S_ISLNK(mapped.st_mode):
+            # the path was resolved as the run started
+            raise OSError(f"{self.path} has become a link, so it is not "
+                          f"rewritten")
         if mapped is not None and (
                 not os.access(self.path, os.W_OK) or
                 not stat.S_IMODE(mapped.st_mode) & 0o222):
             raise OSError(f"{self.path} is read-only, so it is not "
                           f"rewritten")
+        if mapped is not None and foreign(self.path, mapped):
+            self.log('warning',
+                     f"Mapping file {self.path} belongs to another user and "
+                     f"is in a directory anyone may write to, so it is "
+                     f"written as this user's alone, mode 0600, rather than "
+                     f"with its mode and owner")
         os.makedirs(os.path.dirname(self.path) or '.', exist_ok=True)
         with self.lock():
             # a file this run already backed up and reported is neither
             # backed up nor reported again
             known = self.backup_path is not None
             disk = MapFile(self.path, log=None if known else self._log,
-                           explicit=self.explicit, read_only=known)
+                           explicit=self.explicit, read_only=known,
+                           resolve=False)
             disk.read()
             if disk.unread is not None:
                 raise OSError(f"{self.path} could not be read "
@@ -484,22 +532,57 @@ class MapFile:
                     theirs, section, (merge_entry or {}).get(key))
             disk.write(merged)
 
-    def commit(self, sections, merge_entry=None):
-        """Merge ``sections`` into the file in a round that allocates
-        nothing.
 
-        :param sections:    ``{key: section}`` this run holds
-        :type sections:     ``dict``
+def check_kind(path):
+    """Raise an ``OSError`` if ``path``, a mapping file, is there and is no
+    regular file: a directory, or a device, FIFO or socket, which a write
+    would replace with a file holding the map, and a read could wait on.
+    Or if it is a link that another user than root and this one made, or
+    one in a directory anyone may write to: the map would be written to
+    a file of that user's choosing, which the kernel's protection of links
+    in such directories does not stop, as the path is resolved first.
 
-        :param merge_entry: As ``round()`` takes it
-        :type merge_entry:  ``dict``
+    :param path:    The path as given, links followed
+    :type path:     ``str``
+    """
+    try:
+        paul_cook = os.lstat(path)
+    except OSError:
+        paul_cook = None
+    if paul_cook is not None and stat.S_ISLNK(paul_cook.st_mode):
+        if paul_cook.st_uid not in (0, os.geteuid()):
+            raise OSError(f"Requested map file {path} is a link another "
+                          f"user made; give the path of the file itself")
+        try:
+            parent = os.stat(os.path.dirname(path) or '.')
+        except OSError:
+            parent = None
+        if parent is None or parent.st_mode & stat.S_IWOTH:
+            raise OSError(f"Requested map file {path} is a link in a "
+                          f"directory anyone may write to; give the path "
+                          f"of the file itself")
+    if os.path.isdir(path):
+        raise OSError(f"Requested map file {path} is a directory")
+    if os.path.exists(path) and not os.path.isfile(path):
+        raise OSError(f"Requested map file {path} is not a regular file; "
+                      f"give the path of a regular file, or of none yet")
 
-        :returns: The path written
-        :rtype: ``str``
-        """
-        with self.round(lambda: sections, merge_entry):
-            pass
-        return self.path
+
+def foreign(path, held):
+    """Whether the file at ``path``, ``held`` its ``os.stat()``, belongs to
+    another user and sits in a directory anyone may write to: its mode and
+    owner may then be another user's choice, not that of whoever shares the
+    map, and are not given to a file this user writes.
+
+    :rtype: ``bool``
+    """
+    if held.st_uid == os.geteuid():
+        return False
+    try:
+        parent = os.stat(os.path.dirname(path) or '.')
+    except OSError:
+        return True
+    return bool(parent.st_mode & stat.S_IWOTH)
 
 
 def _give(fd, model, owner=True):

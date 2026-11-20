@@ -6,8 +6,10 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import contextlib
 import fcntl
 import json
+import logging
 import multiprocessing
 import os
 import shutil
@@ -35,6 +37,7 @@ from sos.cleaner.preppers.ip import IPPrepper
 from sos.cleaner.archives.sos import SoSReportArchive
 from sos.cleaner.engine.rounds import AllocationRounds
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
+                                                         _deny_creating,
                                                          _in_place_cleaner,
                                                          _write_tree)
 
@@ -356,25 +359,96 @@ class LockedRoundTests(unittest.TestCase):
         with open(path, encoding='utf-8') as mf:
             self.assertEqual(mf.read(), written)
 
-    def test_a_file_that_could_not_be_backed_up_is_never_rewritten(self):
+    def test_a_section_another_release_rewrote_meanwhile_is_backed_up(self):
         workdir = self._workdir()
-        shared = join(workdir, 'shared_mapping')
-        legacy = json.dumps({'hostname_map': {'plague.ellingson.net': 'h0'}})
-        with open(shared, 'w', encoding='utf-8') as mf:
-            mf.write(legacy)
-        denied = PermissionError(13, 'Permission denied')
-        with mock.patch('sos.cleaner.mapfile.os.open', side_effect=denied):
-            cleaner, parsers = _in_place_cleaner(self, workdir,
-                                                 map_file=shared)
-        with self.assertLogs('sos', level='ERROR') as logs:
+        path = join(workdir, 'shared', 'mapping')
+        os.makedirs(os.path.dirname(path))
+        # backed up once at start-up already, for a section of its own
+        with open(path, 'w', encoding='utf-8') as mf:
+            json.dump({'format': 2, 'maps': {'mac_map': {
+                'version': 9, 'entries': {}}}}, mf)
+        cleaner, parsers = _in_place_cleaner(self, workdir, map_file=path)
+        eugene = cleaner.map_file.backup_path
+        self.assertIsNotNone(eugene)
+        addresses = parsers['ip_map'].mapping
+        with cleaner.rounds.locked():
+            addresses.get('10.1.1.1')
+        with open(path, encoding='utf-8') as mf:
+            content = json.load(mf)
+        # a later release writes the section in a version of its own
+        theirs = {'version': 2, 'entries': {'10.9.9.9': {'v': '98.0.0.2'}}}
+        content['maps']['ip_map'] = theirs
+        with open(path, 'w', encoding='utf-8') as mf:
+            json.dump(content, mf)
+        with self.assertLogs('sos', level='INFO') as logs:
             with cleaner.rounds.locked():
-                value = parsers['ip_map'].mapping.get('10.0.0.8')
-        # the run goes on, and writing the file would lose what it holds
-        self.assertNotEqual(value, '10.0.0.8')
-        self.assertIn('could not be backed up', logs.output[0])
-        with open(shared, encoding='utf-8') as mf:
-            self.assertEqual(mf.read(), legacy)
-        self.assertFalse(os.path.exists(f"{shared}.lock"))
+                addresses.get('10.2.2.2')
+        said = '\n'.join(logs.output)
+        self.assertIn('ip_map: section version 2 does not match map '
+                      'version 1', said)
+        backup = cleaner.map_file.backup_path
+        self.assertNotEqual(backup, eugene)
+        self.assertIn(backup, said)
+        with open(backup, encoding='utf-8') as mf:
+            self.assertEqual(json.load(mf)['maps']['ip_map'], theirs)
+        # this run's section takes its place, and is told of once
+        with open(path, encoding='utf-8') as mf:
+            content = json.load(mf)
+        self.assertEqual(content['maps']['ip_map']['version'], 1)
+        content['maps']['ip_map'] = theirs
+        with open(path, 'w', encoding='utf-8') as mf:
+            json.dump(content, mf)
+        with mock.patch.object(cleaner.map_file, 'backup') as again:
+            with cleaner.rounds.locked():
+                addresses.get('10.3.3.3')
+        again.assert_not_called()
+
+    def test_a_file_this_run_must_leave_alone_is_reported_once(self):
+        legacy = json.dumps({'hostname_map': {'plague.ellingson.net': 'h0'}})
+        newer = json.dumps({'format': FORMAT + 1, 'maps': {}})
+        goldstein = PermissionError(13, 'Permission denied')
+        # what reading the file at start-up meets, and what it says
+        cases = (
+            ('not backed up', legacy,
+             ('sos.cleaner.mapfile.os.open', _deny_creating(goldstein)),
+             'could not be backed up'),
+            ('newer', newer, None, 'written by a newer release'),
+            ('not read', legacy,
+             ('sos.cleaner.mapfile.open', mock.Mock(side_effect=goldstein)),
+             'could not be read'),
+        )
+        for case, content, failing, said in cases:
+            with self.subTest(case=case):
+                workdir = self._workdir()
+                shared = join(workdir, 'shared_mapping')
+                with open(shared, 'w', encoding='utf-8') as mf:
+                    mf.write(content)
+                heard = logging.Handler(level=logging.WARNING)
+                records = []
+                heard.emit = records.append
+                for name in ('sos', 'sos_ui'):
+                    logging.getLogger(name).addHandler(heard)
+                    self.addCleanup(logging.getLogger(name).removeHandler,
+                                    heard)
+                with contextlib.ExitStack() as stack:
+                    if failing:
+                        stack.enter_context(mock.patch(*failing,
+                                                       create=True))
+                    cleaner, parsers = _in_place_cleaner(
+                        self, workdir, map_file=shared)
+                with cleaner.rounds.locked():
+                    value = parsers['ip_map'].mapping.get('10.0.0.8')
+                cleaner.finalize()
+                # the run goes on, and writing the file would lose what
+                # it holds
+                self.assertNotEqual(value, '10.0.0.8')
+                messages = [r.getMessage() for r in records]
+                self.assertEqual(len(messages), 1, messages)
+                self.assertIn(said, messages[0])
+                with open(shared, encoding='utf-8') as mf:
+                    self.assertEqual(mf.read(), content)
+                if os.path.exists(f"{shared}.lock"):
+                    self.assertTrue(self._lock_free(shared))
 
     def test_fold_in_of_an_unreadable_section_stops_rounds(self):
         workdir = self._workdir()

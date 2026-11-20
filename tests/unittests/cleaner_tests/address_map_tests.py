@@ -6,6 +6,7 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import ipaddress
 import json
 import logging
 import random
@@ -167,8 +168,8 @@ class IPv6MapTests(unittest.TestCase):
     mapping file that continues every cursor"""
 
     def _fake_nets(self, ipv6_map):
-        return [n.fake_network for n in ipv6_map.networks.values()
-                if not n.fallen]
+        return [ipaddress.IPv6Network((net.fake_int, net.prefixlen))
+                for net in ipv6_map.networks.values() if not net.fallen]
 
     def _assert_disjoint(self, nets):
         ordered = sorted(nets, key=lambda n: int(n.network_address))

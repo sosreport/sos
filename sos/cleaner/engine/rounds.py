@@ -210,17 +210,20 @@ class AllocationRounds():
         """
         gained = {}
         garbage = {}
+        changed = {}
         for parser in self.parsers:
             key = parser.map_file_key
             held = parser.get_map_contents()
             committed = disk.get(key)
             if not isinstance(committed, dict) or \
-                    not isinstance(committed.get('entries'), dict) or \
-                    committed.get('version') != held.get('version'):
+                    not isinstance(committed.get('entries'), dict):
                 continue
             # one this run could not load either, which it replaces
             if key in self.map_file.replaced and \
                     committed == self.map_file.replaced[key]:
+                continue
+            if committed.get('version') != held.get('version'):
+                changed[key] = (committed, held.get('version'))
                 continue
             # the first section's entries win
             merged = merge_section(held, committed,
@@ -234,9 +237,43 @@ class AllocationRounds():
         if gained:
             self.log_info(f"Took in entries other runs committed to "
                           f"{self.map_file.path}: {gained}")
+        if changed:
+            self._replace_changed(changed)
         if garbage:
             raise ValueError(f"sections changed by another run cannot be "
                              f"loaded: {garbage}")
+
+    def _replace_changed(self, changed):
+        """Back the file up and say so, for sections another run wrote in
+        another version since this run read it, which this run cannot fold
+        in: its own take their place in the file, as they do at start-up,
+        see ``SoSCleaner.report_discarded_sections()``.
+
+        :param changed: ``{key: (section, version)}``, the section on disk
+                        and this run's version of it
+        :type changed:  ``dict``
+
+        :raises ValueError: if the file could not be backed up, so that it
+                            is not written
+        """
+        backup = self.map_file.backup('mismatch', move_cache=False,
+                                      again=True)
+        if backup is None:
+            raise ValueError("sections another run wrote in another "
+                             "version could not be backed up")
+        detail = []
+        for key, (section, version) in changed.items():
+            self.map_file.replaced[key] = section
+            detail.append(f"{key}: section version "
+                          f"{section.get('version')!r} does not match map "
+                          f"version {version}")
+        self.map_file.log(
+            self.map_file.notice_level,
+            f"Mapping file {self.map_file.path} was backed up to {backup} "
+            f"because another run wrote these sections in a version this "
+            f"release cannot take in, and this run's take their place in "
+            f"it, so their obfuscation will not correlate with that run's: "
+            f"{'; '.join(detail)}")
 
     def allocate(self, result, real=None):
         """Give every candidate pass one found its value, in the parent and

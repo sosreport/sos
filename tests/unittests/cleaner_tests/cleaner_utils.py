@@ -41,6 +41,26 @@ def _globbed(files, pattern):
                   and fnmatch.fnmatchcase(path, pattern))
 
 
+def _deny_creating(error):
+    """A stand-in for ``os.open`` that raises ``error`` for an open that
+    may create a file, as a backup's does where this user may not write,
+    and makes any other open as ``os.open`` does."""
+    real = os.open
+
+    def deny(path, flags, *args, **kwargs):
+        if flags & os.O_CREAT:
+            raise error
+        return real(path, flags, *args, **kwargs)
+    return deny
+
+
+def _commit(map_file, sections, merge_entry=None):
+    """Merge ``sections`` into ``map_file`` in a round that allocates
+    nothing, as a run's last round does."""
+    with map_file.round(lambda: sections, merge_entry):
+        pass
+
+
 def _write_tree(root, files):
     """Write ``files``, text by name, under ``root``"""
     for name, content in files.items():

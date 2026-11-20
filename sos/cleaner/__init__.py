@@ -26,7 +26,7 @@ from pwd import getpwuid
 from sos import __version__
 from sos.archive import P_LINK
 from sos.component import SoSComponent
-from sos.cleaner.mapfile import MapFile
+from sos.cleaner.mapfile import MapFile, check_kind
 from sos.cleaner.archives.members import MemberLedger
 from sos.cleaner.engine.rounds import AllocationRounds
 from sos.cleaner.exceptions import (CleanerFatalError, CleanerTerminated,
@@ -374,12 +374,12 @@ class SoSCleaner(SoSComponent):
         A missing or empty file starts a fresh mapping. A file written by a
         release before mapping format 2, or one that cannot be parsed, is
         backed up beside itself and not loaded, and the notice names both
-        paths; a run that never writes the file leaves it as it is.
+        paths; a run that never writes the file leaves it as it is. A path
+        that is there and is no regular file, as /dev/null, stops the run,
+        ``--no-update`` or not, see ``check_kind()``.
         """
         explicit = self.opts.map_file != '/etc/sos/cleaner/default_mapping'
-        if os.path.isdir(self.opts.map_file):
-            raise Exception(f"Requested map file {self.opts.map_file} is a "
-                            "directory")
+        check_kind(self.opts.map_file)
         if not os.path.exists(self.opts.map_file):
             if explicit:
                 self.log_info(
@@ -1020,10 +1020,12 @@ third party.
         """From here on this run gives out values, in the parent process
         only, and until ``finalize()``. Where the run is to update the
         mapping file, each is given inside a round on that file, see
-        ``AllocationRounds.locked()``.
+        ``AllocationRounds.locked()``; not where reading it found the file
+        is one this run must leave as it is, which it said already.
         """
         self.rounds.start(bool(self.opts.map_file and not self.opts.no_update
-                               and not self.dry_run))
+                               and not self.dry_run
+                               and not self.map_file.read_only))
 
     def stop_workers(self):
         """Stop every child process still running, see
