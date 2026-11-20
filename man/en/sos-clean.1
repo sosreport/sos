@@ -205,7 +205,15 @@ not load, and does not update FILE.
 A mapping file written by a later release of sos is not loaded and is never rewritten: the run goes
 on with fresh values and does not update FILE.
 
-If FILE is a symbolic link, the file it points to is the one read, locked and replaced.
+If FILE is a symbolic link, the file it points to is the one read, locked and replaced, so
+long as the link is root's or that of the user running sos, and is not in a directory anyone
+may write to; any other link stops the run before anything is read. A link put at the path
+while sos runs is never followed, and FILE is then not updated. The
+new FILE keeps the mode, owner, group and hard links of the one it replaces, unless that one
+belongs to another user and is in a directory anyone may write to, such as /tmp: it is then
+written with mode 0600, owned by the user running sos, and a warning says so. A FILE that is
+there and is not a regular file, such as a FIFO or /dev/null, stops the run before anything
+is read, with or without \fB\-\-no-update\fR.
 
 Default: /etc/sos/cleaner/default_mapping
 .TP
@@ -251,7 +259,8 @@ format of a mapping file, so it can be given to \fB\-\-map-file\fR, and it also 
 section that lists, for each map, the items the run would add and where each was first seen:
 a file in TARGET, or the archive and the prepper that read the item itself, for instance the
 hostname prepper for the system's hostname. Like the private map, it holds every item found
-beside its obfuscated value and should be kept private.
+beside its obfuscated value and should be kept private. Both are written with mode 0600, owned
+by the user running sos, in place of any file already at their path.
 
 This option applies to \fBsos clean\fR only. The \fB\-\-dry-run\fR option of \fBsos report\fR
 does not make the cleaning done for \fB\-\-clean\fR a dry run.

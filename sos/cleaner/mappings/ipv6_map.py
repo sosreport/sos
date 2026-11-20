@@ -640,8 +640,3 @@ class ObfuscatedIPv6Network():
     def obfuscated_address(self):
         return f"{ipaddress.IPv6Address(self.fake_int).compressed}/" \
             f"{self.prefixlen}"
-
-    @property
-    def fake_network(self):
-        """The fake network, for a network that was placed"""
-        return ipaddress.IPv6Network((self.fake_int, self.prefixlen))

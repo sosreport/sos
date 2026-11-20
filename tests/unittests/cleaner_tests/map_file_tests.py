@@ -17,9 +17,10 @@ import unittest
 from os.path import join
 from unittest import mock
 
-from sos.cleaner.mapfile import MapFile, FORMAT, merge_section
+from sos.cleaner.mapfile import MapFile, FORMAT, check_kind, merge_section
 from sos.cleaner.exceptions import MappingLockError
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
+from tests.unittests.cleaner_tests.cleaner_utils import _commit, _deny_creating
 
 
 class MapFileTests(unittest.TestCase):
@@ -50,7 +51,6 @@ class MapFileTests(unittest.TestCase):
                 for name in there:
                     self._write(workdir, '', name)
                 mf = self._read(join(workdir, 'mapping'))
-                self.assertTrue(mf.fresh)
                 self.assertEqual(mf.sections, {})
                 self.assertIsNone(mf.backup_path)
                 self.assertEqual(self.notices, [])
@@ -69,7 +69,6 @@ class MapFileTests(unittest.TestCase):
                 with open(path, 'wb') as mf:
                     mf.write(garbage)
                 mf = self._read(path)
-                self.assertTrue(mf.fresh)
                 self.assertEqual(mf.sections, {})
                 self.assertTrue(mf.backup_path.endswith('.malformed.bak'))
                 with open(mf.backup_path, 'rb') as bf:
@@ -153,9 +152,8 @@ class MapFileTests(unittest.TestCase):
             path = self._write(workdir, legacy)
             # as in a directory this run may not write
             with mock.patch('sos.cleaner.mapfile.os.open',
-                            side_effect=denied):
+                            _deny_creating(denied)):
                 mf = self._read(path)
-            self.assertTrue(mf.fresh)
             self.assertEqual(mf.sections, {})
             self.assertIsNone(mf.backup_path)
             self.assertEqual(mf.unbacked, 'Permission denied')
@@ -180,7 +178,6 @@ class MapFileTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as workdir:
                 mf = self._read(self._write(workdir, json.dumps(
                     {'format': number, 'keyword_map': section})))
-                self.assertTrue(mf.fresh, number)
                 self.assertEqual(mf.sections, {})
                 self.assertTrue(mf.backup_path.endswith('.format1.bak'))
                 self.assertIsNone(mf.newer_format)
@@ -191,7 +188,6 @@ class MapFileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as workdir:
             path = self._write(workdir, content)
             mf = self._read(path)
-            self.assertTrue(mf.fresh)
             self.assertEqual(mf.sections, {})
             self.assertEqual(mf.newer_format, FORMAT + 1)
             self.assertIsNone(mf.backup_path)
@@ -242,17 +238,20 @@ class MapFileTests(unittest.TestCase):
                              ['mapping', 'mapping.lock'])
 
     def test_mapfile_lock_is_not_taken_through_a_link(self):
-        with tempfile.TemporaryDirectory() as workdir:
-            path = join(workdir, 'mapping')
-            target = self._write(workdir, 'gibson', name='elsewhere')
-            os.symlink(target, f'{path}.lock')
-            mf = self._read(path)
-            with self.assertRaises(OSError):
-                with mf.round(lambda: {}):
-                    self.fail('the lock was taken through a link')
-            with open(target, encoding='utf-8') as f:
-                self.assertEqual(f.read(), 'gibson')
-            self.assertFalse(os.path.exists(path))
+        for link, said in ((os.symlink, ''), (os.link, 'hard link')):
+            with self.subTest(link=link.__name__), \
+                    tempfile.TemporaryDirectory() as workdir:
+                path = join(workdir, 'mapping')
+                target = self._write(workdir, 'gibson', name='elsewhere')
+                link(target, f'{path}.lock')
+                mf = self._read(path)
+                with self.assertRaises(OSError) as err:
+                    with mf.round(lambda: {}):
+                        self.fail('the lock was taken through a link')
+                self.assertIn(said, str(err.exception))
+                with open(target, encoding='utf-8') as f:
+                    self.assertEqual(f.read(), 'gibson')
+                self.assertFalse(os.path.exists(path))
 
     def test_mapfile_format1_is_backed_up_and_fresh(self):
         legacy = json.dumps({
@@ -269,7 +268,6 @@ class MapFileTests(unittest.TestCase):
                 cache = join(workdir, 'cleaner_cache', 'soshostnamemap')
                 os.makedirs(cache)
                 mf = self._read(path, explicit=explicit)
-                self.assertTrue(mf.fresh)
                 self.assertEqual(mf.sections, {})
                 self.assertTrue(mf.backup_path.startswith(path + '.'))
                 self.assertTrue(mf.backup_path.endswith('.format1.bak'))
@@ -294,7 +292,6 @@ class MapFileTests(unittest.TestCase):
             os.makedirs(cache)
             mf = MapFile(path, log=self._log, read_only=True)
             mf.read()
-            self.assertTrue(mf.fresh)
             self.assertEqual(mf.sections, {})
             self.assertIsNone(mf.backup('mismatch'))
             self.assertEqual(sorted(os.listdir(workdir)),
@@ -341,7 +338,7 @@ class MapFileTests(unittest.TestCase):
             path = self._write(workdir, content)
             with mock.patch('sos.cleaner.mapfile.json.load', side_effect=eio):
                 mf = self._read(path)
-            self.assertTrue(mf.fresh)
+            self.assertEqual(mf.sections, {})
             self.assertTrue(mf.read_only)
             self.assertEqual([lvl for lvl, _ in self.notices], ['error'])
             self.assertIn('left as it is', self.notices[0][1])
@@ -371,7 +368,7 @@ class MapFileTests(unittest.TestCase):
         content = {'format': FORMAT, 'maps': maps}
         with tempfile.TemporaryDirectory() as workdir:
             mf = self._read(self._write(workdir, json.dumps(content)))
-            self.assertFalse(mf.fresh)
+            self.assertEqual(mf.sections, maps)
             self.assertIsNone(mf.backup_path)
             self.assertEqual(self.notices, [])
             self.assertEqual(mf.section('mac_map'), maps['mac_map'])
@@ -472,10 +469,26 @@ class MapFileTests(unittest.TestCase):
                 mf.write({'mac_map': {'version': 1, 'entries': {1j: 'x'}}})
             self.assertEqual(os.listdir(workdir), [])
 
-    def test_mapfile_directory_raises(self):
+    def test_a_map_path_that_is_no_regular_file_is_refused(self):
         with tempfile.TemporaryDirectory() as workdir:
-            with self.assertRaises(OSError):
-                self._read(workdir)
+            fifo = join(workdir, 'mapping')
+            os.mkfifo(fifo)
+            os.symlink(fifo, join(workdir, 'default_mapping'))
+            for path, said in ((fifo, 'not a regular file'),
+                               (join(workdir, 'default_mapping'),
+                                'not a regular file'),
+                               (workdir, 'is a directory')):
+                for read_only in (False, True):
+                    mf = MapFile(path, log=self._log, read_only=read_only)
+                    with self.assertRaises(OSError) as crash:
+                        mf.read(locked=True)
+                    self.assertIn(said, str(crash.exception))
+            # neither read, locked nor replaced
+            self.assertTrue(stat.S_ISFIFO(os.lstat(fifo).st_mode))
+            self.assertEqual(sorted(os.listdir(workdir)),
+                             ['default_mapping', 'mapping'])
+        with self.assertRaises(OSError):
+            check_kind(os.devnull)
 
 
 class MapFileCommitTests(unittest.TestCase):
@@ -497,9 +510,9 @@ class MapFileCommitTests(unittest.TestCase):
             loaded = MapFile(path)
             loaded.read()
             # another run commits while this one works
-            MapFile(path).commit({'ip_map': self._section(
+            _commit(MapFile(path), {'ip_map': self._section(
                 {'10.0.0.1': '98.0.0.1'})})
-            loaded.commit({'ip_map': self._section(
+            _commit(loaded, {'ip_map': self._section(
                 {'10.0.0.1': '98.0.0.9', '10.0.0.2': '98.0.0.10'})})
             self.assertEqual(self._entries(path), {
                 '10.0.0.1': '98.0.0.1', '10.0.0.2': '98.0.0.10'})
@@ -510,7 +523,8 @@ class MapFileCommitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as workdir:
             path = join(workdir, 'mapping')
             threads = [
-                threading.Thread(target=MapFile(path).commit, args=(
+                threading.Thread(target=_commit, args=(
+                    MapFile(path),
                     {'ip_map': self._section({f'10.0.1.{n}': f'98.0.1.{n}'})},
                 ))
                 for n in range(1, 9)
@@ -526,8 +540,8 @@ class MapFileCommitTests(unittest.TestCase):
             path = join(workdir, 'mapping')
             holder = MapFile(path)
             waiter = MapFile(path)
-            thread = threading.Thread(target=waiter.commit, args=(
-                {'ip_map': self._section({'10.0.2.2': '98.0.2.2'})},))
+            thread = threading.Thread(target=_commit, args=(
+                waiter, {'ip_map': self._section({'10.0.2.2': '98.0.2.2'})}))
             with holder.lock():
                 thread.start()
                 time.sleep(0.5)
@@ -542,7 +556,7 @@ class MapFileCommitTests(unittest.TestCase):
     def test_commit_keeps_the_files_modes_group_and_links(self):
         with tempfile.TemporaryDirectory() as workdir:
             path = join(workdir, 'mapping')
-            MapFile(path).commit({'ip_map': self._section(
+            _commit(MapFile(path), {'ip_map': self._section(
                 {'10.0.0.1': '98.0.0.1'})})
             # a new file is its owner's alone
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
@@ -550,7 +564,7 @@ class MapFileCommitTests(unittest.TestCase):
             if groups:
                 os.chown(path, -1, groups[0])
             os.chmod(path, 0o660)
-            MapFile(path).commit({'ip_map': self._section(
+            _commit(MapFile(path), {'ip_map': self._section(
                 {'10.0.0.2': '98.0.0.2'})})
             mapped = os.stat(path)
             self.assertEqual(stat.S_IMODE(mapped.st_mode), 0o660)
@@ -562,15 +576,138 @@ class MapFileCommitTests(unittest.TestCase):
             self.assertEqual(locked.st_gid, mapped.st_gid)
             # a link to it still names the map, written where it is
             os.link(path, join(workdir, 'alias'))
-            MapFile(path).commit({'ip_map': self._section(
+            _commit(MapFile(path), {'ip_map': self._section(
                 {'10.0.0.3': '98.0.0.3'})})
             self.assertEqual(os.stat(path).st_ino, mapped.st_ino)
             self.assertEqual(len(self._entries(join(workdir, 'alias'))), 3)
 
+    def test_a_private_map_is_this_users_alone(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = join(workdir, 'mapping')
+            _commit(MapFile(path), {'ip_map': self._section(
+                {'10.0.0.1': '98.0.0.1'})})
+            os.chmod(path, 0o664)
+            loaded = MapFile(path)
+            loaded.read()
+            planted = join(workdir, 'sosreport-host0-private_map')
+            elsewhere = join(workdir, 'elsewhere')
+            for kind in ('file', 'hard link', 'symlink'):
+                for name in (planted, elsewhere):
+                    if os.path.lexists(name):
+                        os.unlink(name)
+                with open(elsewhere, 'w', encoding='utf-8') as other:
+                    other.write('theirs')
+                os.chmod(elsewhere, 0o666)
+                if kind == 'file':
+                    os.rename(elsewhere, planted)
+                elif kind == 'hard link':
+                    os.link(elsewhere, planted)
+                else:
+                    os.symlink(elsewhere, planted)
+                loaded.write(loaded.sections, planted)
+                written = os.lstat(planted)
+                self.assertTrue(stat.S_ISREG(written.st_mode), kind)
+                self.assertEqual(stat.S_IMODE(written.st_mode), 0o600, kind)
+                self.assertEqual(written.st_nlink, 1, kind)
+                self.assertEqual(self._entries(planted),
+                                 {'10.0.0.1': '98.0.0.1'})
+                if kind != 'file':
+                    with open(elsewhere, encoding='utf-8') as other:
+                        self.assertEqual(other.read(), 'theirs', kind)
+            # the mapping file itself keeps its mode
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o664)
+
+    def test_another_users_map_where_anyone_may_write_is_not_copied(self):
+        notices = []
+        with tempfile.TemporaryDirectory() as workdir:
+            for shared in (False, True):
+                where = join(workdir, f'shared{shared}')
+                os.mkdir(where)
+                path = join(where, 'mapping')
+                _commit(MapFile(path), {'ip_map': self._section(
+                    {'10.0.0.1': '98.0.0.1'})})
+                os.chmod(path, 0o666)
+                if shared:
+                    os.chmod(where, 0o1777)
+                the_plague = os.geteuid() + 1
+                with mock.patch('sos.cleaner.mapfile.os.geteuid',
+                                return_value=the_plague):
+                    _commit(MapFile(path,
+                                    log=lambda *note: notices.append(note)),
+                            {'ip_map': self._section(
+                                {'10.0.0.2': '98.0.0.2'})})
+                self.assertEqual(len(self._entries(path)), 2)
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode),
+                                 0o600 if shared else 0o666)
+                self.assertEqual(stat.S_IMODE(os.stat(f'{path}.lock').st_mode),
+                                 0o600 if shared else 0o666)
+                os.chmod(where, 0o700)
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0][0], 'warning')
+        self.assertIn('belongs to another user', notices[0][1])
+
+    def test_a_link_another_user_made_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            for shared in (False, True):
+                own, where = (join(workdir, f'{name}{shared}')
+                              for name in ('own', 'shared'))
+                for directory in (own, where):
+                    os.mkdir(directory)
+                their_map = join(own, 'mapping')
+                with open(their_map, 'w', encoding='utf-8') as theirs:
+                    theirs.write('gibson')
+                path = join(where, 'map.json')
+                os.symlink(their_map, path)
+                if shared:
+                    os.chmod(where, 0o1777)
+                # this user's own link, where only they may write
+                if not shared:
+                    check_kind(path)
+                with mock.patch('sos.cleaner.mapfile.os.geteuid',
+                                return_value=os.geteuid() + 1):
+                    with self.assertRaises(OSError) as err:
+                        check_kind(path)
+                self.assertIn('another user', str(err.exception))
+                if shared:
+                    with self.assertRaises(OSError) as err:
+                        check_kind(path)
+                    self.assertIn('anyone may write', str(err.exception))
+                os.chmod(where, 0o700)
+                with open(their_map, encoding='utf-8') as theirs:
+                    self.assertEqual(theirs.read(), 'gibson')
+
+    def test_a_link_put_at_the_path_during_a_run_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            target = join(workdir, 'elsewhere')
+            with open(target, 'w', encoding='utf-8') as theirs:
+                theirs.write('gibson')
+            for planted in ('before', 'in'):
+                path = join(workdir, f'mapping-{planted}')
+                loaded = MapFile(path)
+                loaded.read()
+                if planted == 'before':
+                    os.symlink(target, path)
+                    commit = _commit
+                else:
+                    # in the round, once its checks are made
+                    def commit(map_file, sections, path=path):
+                        with map_file.round(lambda: sections):
+                            os.symlink(target, path)
+                with self.assertRaises(OSError):
+                    commit(loaded, {'ip_map': self._section(
+                        {'10.0.0.1': '98.0.0.1'})})
+                self.assertTrue(os.path.islink(path))
+                with open(target, encoding='utf-8') as theirs:
+                    self.assertEqual(theirs.read(), 'gibson')
+            # one found before the round is refused before the lock
+            self.assertEqual(sorted(os.listdir(workdir)),
+                             ['elsewhere', 'mapping-before', 'mapping-in',
+                              'mapping-in.lock'])
+
     def test_a_read_only_map_is_not_rewritten(self):
         with tempfile.TemporaryDirectory() as workdir:
             path = join(workdir, 'mapping')
-            MapFile(path).commit({'ip_map': self._section(
+            _commit(MapFile(path), {'ip_map': self._section(
                 {'10.0.0.1': '98.0.0.1'})})
             os.chmod(path, 0o444)
             with open(path, 'rb') as mf:
@@ -579,7 +716,7 @@ class MapFileCommitTests(unittest.TestCase):
             loaded.read()
             self.assertEqual(self._entries(path), {'10.0.0.1': '98.0.0.1'})
             with self.assertRaises(OSError) as err:
-                loaded.commit({'ip_map': self._section(
+                _commit(loaded, {'ip_map': self._section(
                     {'10.0.0.2': '98.0.0.2'})})
             self.assertIn('read-only', str(err.exception))
             with open(path, 'rb') as mf:
@@ -592,7 +729,7 @@ class MapFileCommitTests(unittest.TestCase):
             with mock.patch('sos.cleaner.mapfile.LOCK_TIMEOUT', 0.3), \
                     MapFile(path).lock():
                 with self.assertRaises(MappingLockError) as crash:
-                    MapFile(path).commit({'ip_map': self._section({})})
+                    _commit(MapFile(path), {'ip_map': self._section({})})
             self.assertIn(f'{path}.lock', str(crash.exception))
             self.assertIn(f'PID {os.getpid()}', str(crash.exception))
             self.assertFalse(os.path.exists(path))
