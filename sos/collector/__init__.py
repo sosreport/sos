@@ -1488,9 +1488,8 @@ this utility or remote systems that it connects to.
         try:
             self.log_info('Creating archive of sos reports...')
             for fname in arc_paths:
+                # a cleaned report is packed under its obfuscated name
                 dest = fname.split('/')[-1]
-                if do_clean:
-                    dest = cleaner.obfuscate_string(dest)
                 name = os.path.join(self.tmpdir, fname)
                 self.archive.add_file(name, dest=dest)
                 if map_file:

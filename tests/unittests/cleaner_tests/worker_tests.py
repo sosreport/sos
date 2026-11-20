@@ -24,7 +24,7 @@ from sos.cleaner.exceptions import CleanerFatalError, CleanerTerminated
 from sos.cleaner.archives import extract_archive
 from sos.cleaner.archives.sos import SoSReportArchive, SoSReportDirectory
 from sos.cleaner.engine.workers import (Children, Step, StepFailed, WorkerPool,
-                                        start_child)
+                                        send_up, start_child)
 from tests.unittests.cleaner_tests.cleaner_utils import _warn_then_return
 
 
@@ -46,6 +46,7 @@ def _names_worker(pool):
             break
         name, size = item
         if name == 'davinci':
+            pool.send_failure('the Da Vinci virus')
             sys.exit(3)
         if name == 'gibson':
             pool.archive.gate.wait(30)
@@ -109,6 +110,9 @@ class WorkerPoolTests(unittest.TestCase):
 
     FILES = [('gibson', 5), ('garbage', 2), ('file', 1), ('cookie', 1)]
 
+    def setUp(self):
+        self.children = Children()
+
     def _pool(self, files=None, **kwargs):
         archive = mock.Mock(archive_name='sosreport-zerocool',
                             gate=multiprocessing.Event())
@@ -137,13 +141,13 @@ class WorkerPoolTests(unittest.TestCase):
         pool = self._pool()
         self.assertEqual((pool.pending, pool.alive, pool.silent), (4, 0, 0))
         self.assertEqual(pool.total_bytes, 9)
-        first = pool.start_worker()
+        first = self.children.start_worker(pool)
         # the largest file first, and it is held
         self._wait(lambda: pool.pending == 3, 'the first file to be taken')
         self.assertEqual((pool.alive, pool.silent), (1, 1))
         self.assertEqual(pool.unfinished, 4)
-        second = pool.start_worker()
-        tag, took = pool.outbox.get(timeout=30)
+        second = self.children.start_worker(pool)
+        tag, took = self.children.hear(30)
         self.assertIsNone(tag)
         self.assertEqual(took, ['garbage', 'file', 'cookie'])
         second.join(30)
@@ -152,43 +156,48 @@ class WorkerPoolTests(unittest.TestCase):
         # the file still held is the one not done
         self.assertEqual(pool.unfinished, 1)
         # one started with nothing left sends an empty result
-        third = pool.start_worker()
-        self.assertEqual(pool.outbox.get(timeout=30), (None, []))
+        third = self.children.start_worker(pool)
+        self.assertEqual(self.children.hear(30), (None, []))
         third.join(30)
         pool.archive.gate.set()
-        self.assertEqual(pool.outbox.get(timeout=30), (None, ['gibson']))
+        self.assertEqual(self.children.hear(30), (None, ['gibson']))
         first.join(30)
         self.assertEqual(pool.bytes_done.value, 9)
         self.assertEqual((pool.alive, pool.failed), (0, []))
         self.assertEqual(pool.unfinished, 0)
 
-    def test_pools_on_one_outbox_are_told_apart_by_tag(self):
-        outbox = multiprocessing.Queue()
-        scan = self._pool(files=[('file', 1)], outbox=outbox, tag='scan')
-        clean = self._pool(files=[('cookie', 1)], outbox=outbox, tag='clean')
-        scan.start_worker()
-        clean.start_worker()
-        got = dict(outbox.get(timeout=30) for _ in range(2))
+    def test_pools_heard_together_are_told_apart_by_tag(self):
+        scan = self._pool(files=[('file', 1)], tag='scan')
+        clean = self._pool(files=[('cookie', 1)], tag='clean')
+        self.children.start_worker(scan)
+        self.children.start_worker(clean)
+        got = dict(self.children.hear(30) for _ in range(2))
         self.assertEqual(got, {'scan': ['file'], 'clean': ['cookie']})
 
     def test_broken_pool_says_what_happened(self):
         pool = self._pool(files=[('davinci', 1), ('file', 1)])
-        failed = pool.start_worker()
+        failed = self.children.start_worker(pool)
         failed.join(30)
-        pool.start_worker()
-        pool.results.append(pool.outbox.get(timeout=30)[1])
+        self.children.start_worker(pool)
+        for _ in range(2):
+            pool.take(self.children.hear(30)[1])
         self.assertEqual(pool.results, [['file']])
         self.assertEqual((pool.failed, pool.silent), ([3], 1))
+        # with why, as the worker said
         self.assertEqual(pool.why_broken(),
                          '1 of 2 workers failed on sosreport-zerocool '
-                         '(exit codes [3])')
-        # a worker that exits cleanly without a result
-        quiet = self._pool(files=[])
+                         '(exit codes [3]): the Da Vinci virus')
+        # a worker that exits cleanly without a result, while another
+        # still works
+        quiet = self._pool(files=[('gibson', 1)])
+        busy = self.children.start_worker(quiet)
+        self._wait(lambda: quiet.pending == 0, 'the file to be taken')
         with mock.patch.object(WorkerPool, 'send'):
-            quiet.start_worker().join(30)
-        self.assertEqual((quiet.failed, quiet.silent), ([], 1))
+            self.children.start_worker(quiet).join(30)
+        self.assertIsNone(busy.exitcode)
+        self.assertEqual((quiet.failed, quiet.silent), ([], 2))
         self.assertEqual(quiet.why_broken(),
-                         '1 of 1 workers stopped before finishing '
+                         '1 of 2 workers stopped before finishing '
                          'sosreport-zerocool')
 
     def test_a_signal_before_the_worker_runs_ends_it_there(self):
@@ -205,6 +214,15 @@ def _crash_override(kind):
     if kind == 'full':
         raise OSError(28, 'No space left on device')
     raise PermissionError(13, 'Permission denied')
+
+
+def _die_sending():
+    """A child's work: send the parent more than a pipe holds, which it
+    does not read, and be killed part way through, as the OOM killer
+    kills a child"""
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.alarm(1)
+    send_up(b'\0' * (1 << 22))
 
 
 def _sleep_then(seconds, value):
@@ -241,6 +259,30 @@ class ChildrenTests(unittest.TestCase):
             children.run(_sleep_then, (60, None))
         self.assertLess(time.monotonic() - start, 10)
         self.assertEqual(children.processes, [])
+
+    def test_a_child_that_dies_part_way_through_a_send_stops_no_other(self):
+        def stuck(*_):
+            raise AssertionError('the next child was never heard')
+
+        children = Children()
+        self.addCleanup(children.stop)
+        self.addCleanup(signal.signal, signal.SIGALRM,
+                        signal.signal(signal.SIGALRM, stuck))
+        self.addCleanup(signal.alarm, 0)
+        dying = children.start(_die_sending, (), 'dying')
+        dying.join(30)
+        self.assertEqual(dying.exitcode, -signal.SIGALRM)
+        signal.alarm(60)
+        # a queue that every child sent to would be left with its lock
+        # taken, and the next could never end; and what the dead one began
+        # to send would be read as the start of the next message
+        step = children.step(divmod, (7, 2), 'next')
+        self.assertEqual(children.hear(30), ('next', (Step.DONE, (3, 1))))
+        step.process.join(30)
+        self.assertEqual(step.process.exitcode, 0)
+        self.assertIsNone(children.hear(timeout=0))
+        # both pipes are let go
+        self.assertEqual(children._pipes, {})
 
     def test_a_child_gone_quiet_is_settled_on_the_second_tick(self):
         children = Children()
@@ -291,34 +333,34 @@ class StepTests(unittest.TestCase):
     a tarball extracted by one is taken up by its archive."""
 
     def _step(self, work, *args, tag='step'):
-        outbox = multiprocessing.Queue()
-        step = Step(work, args, outbox, tag)
+        children = Children()
+        step = children.step(work, args, tag)
         self.addCleanup(step.process.join)
         self.addCleanup(_kill, step.process.pid)
-        return step, outbox
+        return step, children
 
     def test_step_sends_what_the_work_returned(self):
-        step, outbox = self._step(divmod, 7, 2, tag=('pack', 3))
-        self.assertEqual(outbox.get(timeout=30),
+        step, children = self._step(divmod, 7, 2, tag=('pack', 3))
+        self.assertEqual(children.hear(30),
                          (('pack', 3), (Step.DONE, (3, 1))))
         step.process.join(30)
         self.assertEqual(step.process.exitcode, 0)
         # the work ran in another process
-        _, outbox = self._step(os.getpid)
-        self.assertNotEqual(outbox.get(timeout=30)[1][1], os.getpid())
+        _, children = self._step(os.getpid)
+        self.assertNotEqual(children.hear(30)[1][1], os.getpid())
 
     def test_step_sends_how_the_work_failed(self):
-        _, outbox = self._step(_crash_override, 'denied')
+        _, children = self._step(_crash_override, 'denied')
         self.assertEqual(
-            outbox.get(timeout=30),
+            children.hear(30),
             ('step', (Step.FAILED,
                       'PermissionError: [Errno 13] Permission denied')))
         # a full disk is no fault of the work's
         for kind, text in (
                 ('full', 'OSError: [Errno 28] No space left on device'),
                 ('fatal', 'the gibson is down')):
-            _, outbox = self._step(_crash_override, kind)
-            self.assertEqual(outbox.get(timeout=30),
+            _, children = self._step(_crash_override, kind)
+            self.assertEqual(children.hear(30),
                              ('step', (Step.FATAL, text)))
 
     def test_step_sends_what_the_work_logs_and_does_not_log_it(self):
@@ -329,20 +371,14 @@ class StepTests(unittest.TestCase):
             console = logging.StreamHandler(out)
             soslog.addHandler(console)
             self.addCleanup(soslog.removeHandler, console)
-            step, outbox = self._step(_warn_then_return, 'hack')
+            step, children = self._step(_warn_then_return, 'hack')
             self.assertEqual(
-                [outbox.get(timeout=30), outbox.get(timeout=30)],
+                [children.hear(30), children.hear(30)],
                 [('step', (Step.SAID, (logging.WARNING, 'hack the planet'))),
                  ('step', (Step.DONE, 'hack'))])
             step.process.join(30)
             out.seek(0)
             self.assertEqual(out.read(), '')
-
-    def test_step_that_is_killed_sends_nothing(self):
-        step, outbox = self._step(_crash_override, 'killed')
-        step.process.join(30)
-        self.assertEqual(step.process.exitcode, -signal.SIGKILL)
-        self.assertTrue(outbox.empty())
 
     def test_archive_takes_up_a_tarball_a_step_extracted(self):
         workdir = tempfile.mkdtemp()
@@ -358,9 +394,9 @@ class StepTests(unittest.TestCase):
         tmpdir = join(workdir, 'tmp')
         os.makedirs(tmpdir)
         archive = SoSReportArchive(tarball, tmpdir, False, 'obfuscate')
-        _, outbox = self._step(extract_archive, archive.archive_path,
-                               archive.tmpdir)
-        outcome, extracted = outbox.get(timeout=30)[1]
+        _, children = self._step(extract_archive, archive.archive_path,
+                                 archive.tmpdir)
+        outcome, extracted = children.hear(30)[1]
         self.assertEqual(outcome, Step.DONE)
         self.assertFalse(archive.is_extracted)
         path, ledger = extracted

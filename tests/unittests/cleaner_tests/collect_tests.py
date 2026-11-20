@@ -6,6 +6,7 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import collections
 import contextlib
 import errno
 import fnmatch
@@ -15,6 +16,7 @@ import logging
 import lzma
 import multiprocessing
 import os
+import re
 import shutil
 import signal
 import tarfile
@@ -28,16 +30,17 @@ import sos.cleaner.engine.collect
 import sos.utilities
 from sos.cleaner import SoSCleaner
 from sos.cleaner.mapfile import MapFile
-from sos.cleaner.exceptions import CleanerFatalError
+from sos.cleaner.exceptions import CleanerFatalError, EXIT_FAILED
 from sos.cleaner.archives import extract_archive
-from sos.cleaner.engine.collect import CollectScan
-from sos.cleaner.engine import FileEngine
+from sos.cleaner.engine.collect import AHEAD, CollectScan
+from sos.cleaner.engine import FileEngine, part_count
+from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.archives.sos import (SoSReportArchive, SoSReportDirectory,
                                       SoSCollectorArchive,
                                       SoSCollectorDirectory)
 from sos.cleaner.engine.pipeline import ArchivePipeline, ArchiveRun
-from sos.cleaner.engine.workers import Step, WorkerPool
+from sos.cleaner.engine.workers import Children, Step
 from tests.unittests.cleaner_tests.cleaner_utils import (_commit,
                                                          _in_place_cleaner,
                                                          _warn_then_return,
@@ -160,6 +163,45 @@ class NestedArchiveTests(unittest.TestCase):
             log = f.read()
         self.assertNotIn('plague', log)
         self.assertNotIn('10.0.0.4', log)
+
+    def test_a_stop_after_the_nodes_are_moved_restores_no_node(self):
+        workdir = self._workdir()
+        outer = self._collect_dir(workdir)
+        run = ArchivePipeline.run
+        this_process = os.getpid()
+        # pylint: disable=protected-access
+        really_exit = os._exit
+
+        def leave(status):
+            # a worker forked with this patch in place exits for real
+            if os.getpid() != this_process:
+                really_exit(status)
+            raise SystemExit(status)
+
+        def stopped(pipeline, *args, **kwargs):
+            # the collect's own files, once its nodes are in place
+            if pipeline.runs[0].archive is cleaner.nested_archive:
+                raise KeyboardInterrupt
+            return run(pipeline, *args, **kwargs)
+
+        cleaner = self._clean(workdir, outer)
+        heard = logging.Handler(level=logging.WARNING)
+        records = []
+        heard.emit = records.append
+        logging.getLogger('sos_ui').addHandler(heard)
+        self.addCleanup(logging.getLogger('sos_ui').removeHandler, heard)
+        with mock.patch.object(ArchivePipeline, 'run', autospec=True,
+                               side_effect=stopped), \
+                mock.patch('sos.cleaner.os._exit',
+                           side_effect=leave) as _exit, \
+                self.assertRaises(SystemExit):
+            cleaner.execute()
+        _exit.assert_called_with(130)
+        self.assertEqual(len([name for name in os.listdir(outer)
+                              if name.endswith('.tar.xz')]),
+                         len(self.NODES))
+        self.assertFalse([record.getMessage() for record in records
+                          if 'could not be given back' in record.getMessage()])
 
     def test_a_plugin_word_of_one_node_is_kept_in_every_node(self):
         workdir = self._workdir()
@@ -331,6 +373,80 @@ class NestedArchiveTests(unittest.TestCase):
                 self.assertEqual(len(kept), 1, logs.output)
                 with open(kept[0], 'rb') as f:
                     self.assertEqual(f.read(), collected)
+
+    def test_the_name_of_a_node_left_out_is_cleaned_from_the_collect(self):
+        # the collect's own files name a node that cannot be read, or that
+        # is cut short, as its manifest, or else its report's name, gives
+        # it. sos collect --clean holds its manifest in memory
+        from sos.component import SoSMetadata
+        manifest = {'components': {'collect': {
+            'primary': 'acidburn', 'node_list': ['plague', 'zerocool'],
+            'nodes': {'acidburn': {'hostname': 'acidburn.example.com'},
+                      '10.0.0.3': {'hostname': 'zerocool'}}}}}
+        given = SoSMetadata()
+        collect = given.add_section('components').add_section('collect')
+        collect.add_field('primary', 'acidburn')
+        collect.add_list('node_list', ['plague', 'zerocool'])
+        collect.add_section('nodes').add_section('10.0.0.3').add_field(
+            'hostname', 'zerocool')
+        plain = 'sosreport-zerocool.tar.xz'
+        stamped = 'sosreport-zerocool-2026-11-18-abcdefg.tar.xz'
+        # one named in full is known by its short name, though that is a
+        # word: nothing else is kept of it
+        full = {'components': {'collect': {'nodes': {
+            '10.0.0.3': {'hostname': 'gateway.example.com'}}}}}
+        for named, node, opens in (('file', plain, False),
+                                   ('full', plain, False),
+                                   ('memory', plain, False),
+                                   (None, stamped, False),
+                                   (None, stamped, True)):
+            with self.subTest(manifest=named, opens=opens):
+                workdir = self._workdir()
+                outer = self._collect_dir(workdir, nodes=self.NODES[:2])
+                if opens:
+                    root = join(workdir, 'sosreport-zerocool')
+                    os.makedirs(join(root, 'var/log'))
+                    with open(join(root, 'var/log/blob'), 'wb') as f:
+                        f.write(os.urandom(300000))
+                    self._tar(root, join(outer, node))
+                    with open(join(outer, node), 'rb') as f:
+                        collected = f.read()[:150000]
+                else:
+                    collected = b'\xfd7zXZ\x00 cut short'
+                with open(join(outer, node), 'wb') as f:
+                    f.write(collected)
+                self.assertEqual(tarfile.is_tarfile(join(outer, node)), opens)
+                host = 'gateway' if named == 'full' else 'zerocool'
+                own = {'sos_logs/sos.log': f"connected to {host} at "
+                       f"10.0.0.3 in 10 s\n",
+                       'sos_logs/ui.log': f"{host}: wrote {node}\n"}
+                if named in ('file', 'full'):
+                    own['sos_reports/manifest.json'] = json.dumps(
+                        manifest if named == 'file' else full)
+                for name, content in own.items():
+                    os.makedirs(os.path.dirname(join(outer, name)),
+                                exist_ok=True)
+                    with open(join(outer, name), 'w', encoding='utf-8') as f:
+                        f.write(content)
+                cleaner = self._clean(workdir, outer)
+                if named == 'memory':
+                    cleaner.manifest = given
+                with self.assertLogs('sos_ui', level='WARNING'):
+                    cleaner.execute()
+                cleaner.finalize()
+                self.assertEqual(cleaner.left_out, [node])
+                self.assertIn('names and addresses of theirs may remain',
+                              cleaner.incomplete_msg())
+                self.assertNotIn('at least', cleaner.incomplete_msg())
+                packed = cleaner.nested_archive.extracted_path
+                for name in own:
+                    with open(join(packed, name), encoding='utf-8') as f:
+                        cleaned = f.read()
+                    self.assertNotIn(host, cleaned, name)
+                    # an address the manifest names is no host name
+                    if name == 'sos_logs/sos.log':
+                        self.assertRegex(
+                            cleaned, r' at \d+\.\d+\.\d+\.\d+ in 10 s$')
 
     def test_a_failure_on_the_collect_archive_itself_is_fatal(self):
         workdir = self._workdir()
@@ -580,8 +696,20 @@ class NodePipelineTests(unittest.TestCase):
                            ('one worker', {'jobs': 1})):
             cleaner = self._cleaner(self._workdir(), **opts)
             piped = mock.Mock(wraps=ArchivePipeline.run)
+            # how many nodes were read as each was started in pass one
+            reading = []
+            start = CollectScan._start
+
+            def jammed(scan, tag, work, args):
+                # pylint: disable=cell-var-from-loop
+                if tag[0] == 'stream':
+                    # pylint: disable=protected-access
+                    reading.append(scan._streaming)
+                return start(scan, tag, work, args)
+
             with mock.patch.object(ArchivePipeline, 'run', autospec=True,
-                                   side_effect=piped):
+                                   side_effect=piped), \
+                    mock.patch.object(CollectScan, '_start', jammed):
                 _, tarballs = cleaner.execute()
             cleaner.finalize()
             # the nodes, then the collect archive's own files
@@ -590,6 +718,9 @@ class NodePipelineTests(unittest.TestCase):
                  for call in piped.call_args_list],
                 [(len(self.NODES), 1 if opts.get('no_overlap') else 2),
                  (1, 1)])
+            self.assertEqual(len(reading), len(self.NODES))
+            self.assertEqual(max(reading), 0 if opts.get('no_overlap')
+                             else cleaner.opts.jobs)
             self.assertEqual(len(tarballs), len(self.NODES))
             runs[name] = self._written(cleaner, tarballs)
         mapping, nodes, log = runs['apart']
@@ -615,6 +746,10 @@ class NodePipelineTests(unittest.TestCase):
             cleaner = self._cleaner(workdir, self.FEW, big=True)
             noted = join(workdir, 'parts')
             with contextlib.ExitStack() as stack:
+                # a part for each worker
+                stack.enter_context(mock.patch(
+                    'sos.cleaner.engine.collect.part_count',
+                    _noting(part_count, noted, 'part_count')))
                 if limit is not None:
                     for module in ('engine', 'engine.collect'):
                         stack.enter_context(mock.patch(
@@ -632,8 +767,8 @@ class NodePipelineTests(unittest.TestCase):
             if os.path.exists(noted):
                 with open(noted, encoding='utf-8') as f:
                     took = set(f.read().split())
-            self.assertEqual(took, {'scan_part', 'obfuscate_part'}
-                             if limit else set())
+            self.assertEqual(took, {'scan_part', 'obfuscate_part',
+                                    'part_count'} if limit else set())
         self.assertEqual(runs[512], runs[None])
         for members in runs[512][3].values():
             # renamed, and written as the member it was made from
@@ -690,6 +825,64 @@ class NodePipelineTests(unittest.TestCase):
             sorted(names) for names in planted.values()))
         self._no_children_left()
 
+    def test_no_walk_of_a_collect_cleaned_in_place_enters_the_scratch(self):
+        # sos collect --clean cleans its own directory, which holds the
+        # cleaner's scratch, in place
+        workdir = self._workdir()
+        for name in ('etc/hosts', 'cleaner/scan-x/0/sosreport-a/messages',
+                     'cleaner/scan-x/parts/x'):
+            os.makedirs(os.path.dirname(join(workdir, name)), exist_ok=True)
+            with open(join(workdir, name), 'w', encoding='utf-8') as f:
+                f.write('quiet\n')
+        os.symlink('hosts', join(workdir, 'cleaner/scan-x/link'))
+        for top in (workdir, workdir + '/'):
+            archive = DataDirArchive(top, workdir, False, 'obfuscate')
+            archive.extract()
+            with self.subTest(top=top):
+                self.assertEqual(list(archive.get_files()),
+                                 [join(top, 'etc/hosts')])
+                self.assertEqual(list(archive.get_symlinks()), [])
+                walked = [os.path.normpath(dirpath) for dirpath, _, _ in
+                          archive.walk()]
+                self.assertEqual(sorted(walked),
+                                 [workdir, join(workdir, 'etc')])
+        # elsewhere a directory of that name is the archive's
+        tmpdir = self._workdir()
+        archive = DataDirArchive(workdir, tmpdir, False, 'obfuscate')
+        archive.extract()
+        self.assertEqual(len(list(archive.get_files())), 3)
+
+    def test_a_nodes_fifos_have_their_names_scanned(self):
+        workdir = self._workdir()
+        cleaner = self._cleaner(workdir, self.FEW)
+        outer = cleaner.opts.target
+        with tarfile.open(join(outer, 'sosreport-cereal.tar.xz'),
+                          'w:xz') as tar:
+            data = b'quiet\n'
+            info = tarfile.TarInfo('sosreport-cereal/run/motd')
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+            for name in ('peer_10.77.1.5.fifo', 'zeuss.example.com.ref'):
+                info = tarfile.TarInfo(f'sosreport-cereal/run/{name}')
+                info.type = tarfile.FIFOTYPE
+                tar.addfile(info)
+        _, tarballs = cleaner.execute()
+        cleaner.finalize()
+        with open(cleaner.opts.map_file, encoding='utf-8') as f:
+            maps = json.load(f)['maps']
+        hosts = maps['hostname_map']['entries']
+        peer = maps['ip_map']['entries']['10.77.1.5'].split('/')[0]
+        fifos = []
+        for tarball in tarballs:
+            with tarfile.open(tarball) as tar:
+                fifos.extend(member.name.split('/', 1)[1]
+                             for member in tar.getmembers()
+                             if member.isfifo())
+        self.assertEqual(sorted(fifos), sorted((
+            f"run/peer_{peer}.fifo",
+            f"run/{hosts['zeuss.example.com']}.ref")))
+        self._no_children_left()
+
     @staticmethod
     def _damage(cleaner, name):
         """Damage the last member of the node ``name``"""
@@ -713,6 +906,49 @@ class NodePipelineTests(unittest.TestCase):
         self.assertEqual(len(tarballs), len(self.FEW) - 1)
         self.assertIn('the tarball is damaged', '\n'.join(logs.output))
         self._no_children_left()
+
+    def test_a_node_given_up_mid_member_stops_no_other_node(self):
+        cleaner = self._cleaner(self._workdir(), self.FEW, no_overlap=True)
+        write = sos.cleaner.engine.collect._write
+
+        def cut_short(tar, member, path):
+            if 'sosreport-cereal/var/log/messages' in path:
+                raise tarfile.ReadError('unexpected end of data')
+            return write(tar, member, path)
+
+        def stuck(*_):
+            raise AssertionError('the next node was never read')
+
+        # a node whose reader stopped with a file in hand kept its slot,
+        # and --no-overlap then waited for it for good
+        previous = signal.signal(signal.SIGALRM, stuck)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        self.addCleanup(signal.alarm, 0)
+        signal.alarm(120)
+        with mock.patch.object(sos.cleaner.engine.collect, '_write',
+                               cut_short), \
+                self.assertLogs('sos_ui', level='INFO') as logs:
+            _, tarballs = cleaner.execute()
+        signal.alarm(0)
+        cleaner.finalize()
+        self.assertEqual(cleaner.left_out, ['sosreport-cereal.tar.xz'])
+        self.assertEqual(len(tarballs), len(self.FEW) - 1)
+        self.assertIn('unexpected end of data', '\n'.join(logs.output))
+        self._no_children_left()
+
+    def test_the_parent_deals_each_file_to_the_least_busy_scanner(self):
+        scan = mock.Mock(_handed=collections.deque('abcde'),
+                         _ahead={0: 0, 1: AHEAD - 1})
+        CollectScan._deal(scan)
+        # none is handed more than AHEAD it is not done with
+        self.assertEqual(scan._send.call_args_list,
+                         [mock.call(0, 'a'), mock.call(0, 'b'),
+                          mock.call(1, 'c')])
+        self.assertEqual(scan._ahead, {0: AHEAD, 1: AHEAD})
+        self.assertEqual(list(scan._handed), ['d', 'e'])
+        scan._ahead[1] -= 1
+        CollectScan._deal(scan)
+        self.assertEqual(scan._send.call_args_list[-1], mock.call(1, 'd'))
 
     def test_a_scanner_that_is_killed_fails_the_run(self):
         scan = FileEngine.scan_arc_file
@@ -739,6 +975,35 @@ class NodePipelineTests(unittest.TestCase):
                                         'files were not scanned')
                 self.assertEqual(cleaner.results.completed_reports, [])
             self._no_children_left()
+
+    def test_a_node_whose_reader_is_killed_stops_no_other_node(self):
+        cleaner = self._cleaner(self._workdir(), self.FEW, no_overlap=True)
+        write = sos.cleaner.engine.collect._write
+
+        def killed(tar, member, path):
+            # in the reader's process, as the OOM killer stops one with a
+            # file in hand: no except clause gives its slot back
+            if 'sosreport-cereal/var/log/messages' in path:
+                os._exit(9)
+            return write(tar, member, path)
+
+        def stuck(*_):
+            raise AssertionError('the next node was never read')
+
+        previous = signal.signal(signal.SIGALRM, stuck)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        self.addCleanup(signal.alarm, 0)
+        signal.alarm(300)
+        with mock.patch.object(sos.cleaner.engine.collect, '_write', killed), \
+                self.assertLogs('sos_ui', level='INFO'):
+            _, tarballs = cleaner.execute()
+        signal.alarm(0)
+        cleaner.finalize()
+        self.assertEqual(cleaner.left_out, ['sosreport-cereal.tar.xz'])
+        self.assertEqual(len(tarballs), len(self.FEW) - 1)
+        # which collect exits with EXIT_INCOMPLETE for
+        self.assertTrue(cleaner.incomplete)
+        self._no_children_left()
 
     def test_a_damaged_node_is_left_out_of_a_dry_run(self):
         # no node is extracted: the stream alone can tell
@@ -812,42 +1077,25 @@ class NodePipelineTests(unittest.TestCase):
         return sos.utilities.BlockXZFile._read_number(
             data[-12 - size:-12], 1)[0]
 
-    def _packed(self, **opts):
-        """Clean the nodes with three jobs and small blocks.
-
-        :returns:   What each pack was given, the cleaner and its tarballs
-        """
-        cleaner = self._cleaner(self._workdir(), jobs=3, **opts)
+    def test_nodes_are_packed_in_blocks_on_as_many_threads_as_jobs(self):
+        cleaner = self._cleaner(self._workdir(), self.FEW, no_overlap=True)
         packs = []
 
         class NotingStep(Step):
             """A step that notes what a pack step is given"""
-            def __init__(self, work, args, outbox, tag, note=None):
+            def __init__(self, work, args, tag, children):
                 if work.__name__ == '_pack_node':
                     packs.append(args[1:])
-                super().__init__(work, args, outbox, tag, note)
+                super().__init__(work, args, tag, children)
 
         with mock.patch('sos.cleaner.engine.workers.Step', NotingStep), \
                 mock.patch.object(sos.utilities.BlockXZFile, 'BLOCK', 512):
             _, tarballs = cleaner.execute()
         cleaner.finalize()
-        return packs, cleaner, tarballs
-
-    def test_nodes_are_packed_in_blocks_on_as_many_threads_as_jobs(self):
-        for opts in ({}, {'no_overlap': True}):
-            packs, cleaner, tarballs = self._packed(**opts)
-            self.assertEqual(len(packs), len(self.NODES), opts)
-            if opts:
-                self.assertEqual(packs, [('xz', 3)] * len(self.NODES))
-            else:
-                # beside the next node's workers, what --jobs leaves
-                self.assertTrue(all(method == 'xz' and 1 <= threads <= 3
-                                    for method, threads in packs), packs)
-            # each one stream of several blocks
-            for tarball in tarballs:
-                self.assertGreater(self._xz_blocks(tarball), 1, tarball)
-            self.assertEqual(len(self._written(cleaner, tarballs)[1]),
-                             len(self.NODES))
+        self.assertEqual(packs, [('xz', 3)] * len(self.FEW))
+        # each one stream of several blocks
+        for tarball in tarballs:
+            self.assertGreater(self._xz_blocks(tarball), 1, tarball)
         self._no_children_left()
 
     def test_a_file_that_cannot_be_copied_into_the_collect_is_fatal(self):
@@ -1065,22 +1313,25 @@ class NodePipelineTests(unittest.TestCase):
         signal.alarm(120)
         for effect, said, jobs in (
                 (CleanerFatalError('gone'), 'workers failed on sosreport-', 3),
+                (OSError(27, 'File too large'), 'File too large', 3),
                 (SystemExit(0), 'workers stopped before finishing', 3),
                 # the one there is, gone without a result
                 (SystemExit(0), '1 of 1 workers stopped before finishing',
                  1)):
             with self.subTest(said=said):
-                cleaner = self._cleaner(self._workdir(), jobs=jobs)
-                started = mock.Mock(wraps=WorkerPool.start_worker)
+                cleaner = self._cleaner(self._workdir(), self.FEW, jobs=jobs)
+                started = mock.Mock(wraps=Children.start_worker)
                 with mock.patch.object(FileEngine,
                                        'obfuscate_arc_file',
                                        side_effect=effect), \
-                        mock.patch.object(WorkerPool, 'start_worker',
+                        mock.patch.object(Children, 'start_worker',
                                           autospec=True,
                                           side_effect=started):
                     with self.assertRaises(CleanerFatalError) as err:
                         cleaner.execute()
                 self.assertIn(said, str(err.exception))
+                if isinstance(effect, CleanerFatalError):
+                    self.assertIn('): gone', str(err.exception))
                 # two scans and one pass two at the most: no worker is
                 # started in place of one that is gone
                 self.assertLessEqual(started.call_count, 3 * 3)
@@ -1088,6 +1339,78 @@ class NodePipelineTests(unittest.TestCase):
                               str(err.exception))
                 self.assertEqual(cleaner.results.completed_reports, [])
                 self._no_children_left()
+
+    def test_a_node_not_put_in_place_is_still_there_as_collected(self):
+        this_process = os.getpid()
+        # pylint: disable=protected-access
+        really_exit = os._exit
+        copy2 = shutil.copy2
+        replace = os.replace
+
+        def leave(status):
+            # a worker forked with this patch in place exits for real
+            if os.getpid() != this_process:
+                really_exit(status)
+            raise SystemExit(status)
+
+        for stop, status in (
+                (OSError(errno.ENOSPC, os.strerror(errno.ENOSPC)),
+                 EXIT_FAILED),
+                (KeyboardInterrupt(), 130)):
+            with self.subTest(stop=type(stop).__name__):
+                cleaner = self._cleaner(self._workdir(), self.FEW)
+                cleaner.in_place = False
+                collect = cleaner.opts.target
+                copied = []
+
+                def copy(src, dst, **kwargs):
+                    # pylint: disable=cell-var-from-loop
+                    if '.sos-clean-' in dst:
+                        copied.append(dst)
+                        if len(copied) == 2:
+                            with open(dst, 'w', encoding='utf-8') as part:
+                                part.write('part')
+                            raise stop
+                    return copy2(src, dst, **kwargs)
+
+                # the collect directory is on another filesystem
+                def across(src, dst, collect=collect):
+                    if str(dst).startswith(f"{collect}/") and \
+                            '.sos-clean-' not in str(src):
+                        raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+                    return replace(src, dst)
+
+                with mock.patch('sos.cleaner.shutil.copy2', copy), \
+                        mock.patch('sos.cleaner.os.replace', across), \
+                        mock.patch('sos.cleaner.os._exit',
+                                   side_effect=leave) as _exit, \
+                        mock.patch.object(cleaner, '_exit',
+                                          side_effect=SystemExit) as fail, \
+                        self.assertLogs('sos_ui', level='ERROR') as logs:
+                    with self.assertRaises(SystemExit):
+                        cleaner.execute()
+                (fail if status == EXIT_FAILED else _exit) \
+                    .assert_called_once_with(status)
+                # one node cleaned, the others as collected, and no part
+                collected = [f"sosreport-{node}.tar.xz" for node in self.FEW]
+                there = os.listdir(collect)
+                self.assertNotIn('part', ''.join(there))
+                kept = sorted(set(there) & set(collected))
+                self.assertEqual(len(kept), len(self.FEW) - 1)
+                cleaned = [name for name in there
+                           if name.endswith('-obfuscated.tar.xz')]
+                self.assertEqual(len(cleaned), 1)
+                said = '\n'.join(logs.output)
+                self.assertIn(f"{collect} was changed in place", said)
+                if status == EXIT_FAILED:
+                    self.assertIn('No space left on device; it holds these '
+                                  f"as collected: {', '.join(kept)}", said)
+                    continue
+                listed = re.findall(r'\n\t(sosreport-\w+\.tar\.xz): (\S+)',
+                                    said)
+                self.assertEqual(sorted(name for name, _ in listed), kept)
+                for _, copy_left in listed:
+                    self.assertTrue(os.path.isfile(copy_left), copy_left)
 
     def test_cancel_stops_every_child(self):
         cleaner = self._cleaner(self._workdir())

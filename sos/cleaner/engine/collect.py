@@ -13,19 +13,21 @@ allocation round that follows it, before any report is cleaned.
 
 Each node's tarball is streamed once by a reader, a child process of its
 own, up to ``--jobs`` at a time. A reader writes every file to a scratch
-directory of the node's and hands it to a pool of ``--jobs`` scanners that
-all the nodes share, which run pass one over it and remove it; it holds no
-more than ``WAITING`` files per job that are not yet removed. A large text
-file is handed in parts, which the scanners take side by side. The collect
-archive's own files are handed to the scanners where they are. One round
-then gives every item of every report its value, the reports taken in
-order and the items of each in the order its own round would take them,
-so the whole collect is allocated as one archive is. Each node is then
-extracted, cleaned with the maps as the round left them and packed, see
-``ArchivePipeline``: an item is never first found once a report has been
-written.
+directory of the node's and hands it, through the parent, to a pool of
+``--jobs`` scanners that all the nodes share, which run pass one over it
+and remove it; it holds no more than ``WAITING`` files per job that are
+not yet removed. A large text file is handed in parts, which the scanners
+take side by side. The collect archive's own files are handed to the
+scanners where they are. One round then gives every item of every report
+its value, the reports taken in order and the items of each in the order
+its own round would take them, so the whole collect is allocated as one
+archive is. Each node is then extracted, cleaned with the maps as the
+round left them and packed, see ``ArchivePipeline``: an item is never
+first found once a report has been written.
 """
 
+import collections
+import contextlib
 import itertools
 import logging
 import multiprocessing
@@ -39,12 +41,12 @@ import time
 from sos.cleaner.archives import (extract_archive,
                                   make_safer_extract_filter,
                                   tarball_damage, unpack_dir)
-from sos.cleaner.engine import FilePart, split_limit
+from sos.cleaner.engine import FilePart, part_count, split_limit
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
 from sos.cleaner.archives.members import member_parts
 from sos.cleaner.engine.pipeline import scan_names
 from sos.cleaner.engine.scan import ScanResult
-from sos.cleaner.engine.workers import Step, start_child
+from sos.cleaner.engine.workers import Step, send_up
 from sos.utilities import ProgressBar, get_human_readable
 
 # how many files per job a reader may have written that the scanners have
@@ -52,6 +54,16 @@ from sos.utilities import ProgressBar, get_human_readable
 WAITING = 4
 # how often a reader looks again for a file of the same name to be gone
 SETTLE = 0.01
+# how many files a scanner is handed that it is not yet done with: one to
+# scan, and the next at hand
+AHEAD = 2
+# what the parent is sent of each file a reader hands to the scanners, see
+# hand(), and of each a scanner is done with, its size
+HAND = 'hand'
+SCANNED = 'scanned'
+# the least time between two draws of the progress line, in seconds: the
+# parent hears of every file
+REDRAW = 0.1
 
 
 def stream_node(scan, index):
@@ -96,7 +108,9 @@ def stream_node(scan, index):
             if member.isdir():
                 os.makedirs(path, exist_ok=True)
                 continue
-            if not (member.isfile() or member.issym() or member.islnk()):
+            fifo = member.isfifo()
+            if not (fifo or member.isfile() or member.issym() or
+                    member.islnk()):
                 continue
             os.makedirs(os.path.dirname(path), exist_ok=True)
             if rel_name in seen:
@@ -121,17 +135,21 @@ def stream_node(scan, index):
                 _write(tar, member, path)
                 margo.append(rel_name)
                 continue
-            scan.slots[index].acquire()
-            if member.islnk():
-                try:
-                    os.link(os.path.join(base, member.linkname), path)
-                except FileNotFoundError:
-                    scan.slots[index].release()
-                    relink[path] = member.linkname
-                    continue
-            else:
-                _write(tar, member, path)
-            scan.hand(index, root, path)
+            with _slot(scan, index):
+                if member.islnk():
+                    try:
+                        os.link(os.path.join(base, member.linkname), path)
+                    except FileNotFoundError:
+                        scan.slots[index].release()
+                        relink[path] = member.linkname
+                        continue
+                elif fifo:
+                    # for its name, see FileEngine.classify_file(): pass
+                    # two renames it
+                    os.mkfifo(path)
+                else:
+                    _write(tar, member, path)
+                scan.hand(index, root, path)
         damage = tarball_damage(tar, last[0])
         if damage:
             raise tarfile.ReadError(f"the tarball is damaged: {damage}")
@@ -166,6 +184,22 @@ def _keep_last_read(tar):
     return last
 
 
+@contextlib.contextmanager
+def _slot(scan, index):
+    """Take a slot of the archive ``index`` for a file a reader is about
+    to write and hand to the scanners, see ``CollectScan.hand()``, and
+    give it back if the file is not handed: a node given up for a member
+    that cannot be read would hold it for good, and under --no-overlap no
+    other node would then be read.
+    """
+    scan.slots[index].acquire()
+    try:
+        yield
+    except BaseException:
+        scan.slots[index].release()
+        raise
+
+
 def _write(tar, member, path):
     with tar.extractfile(member) as source, open(path, 'wb') as dest:
         shutil.copyfileobj(source, dest)
@@ -187,9 +221,9 @@ def _read_again(scan, index, root, relink):
             for path in paths:
                 if not member.isfile():
                     continue
-                scan.slots[index].acquire()
-                _write(tar, member, path)
-                scan.hand(index, root, path)
+                with _slot(scan, index):
+                    _write(tar, member, path)
+                    scan.hand(index, root, path)
             if not wanted:
                 break
 
@@ -211,16 +245,16 @@ def _unpack(scan, index, root, rel_tar, seen):
         if system_failure(err):
             raise CleanerFatalError(
                 f"'{rel_tar}' could not be unpacked: {err}") from err
-        scan.slots[index].acquire()
-        scan.hand(index, root, path)
+        with _slot(scan, index):
+            scan.hand(index, root, path)
         return
     for dirpath, _, files in os.walk(os.path.join(root, rel_dir)):
         for name in sorted(files):
             unpacked = os.path.join(dirpath, name)
             if os.path.islink(unpacked):
                 continue
-            scan.slots[index].acquire()
-            scan.hand(index, root, unpacked)
+            with _slot(scan, index):
+                scan.hand(index, root, unpacked)
 
 
 def walk_own_files(scan, index, leave):
@@ -242,17 +276,17 @@ def walk_own_files(scan, index, leave):
     return names, set()
 
 
-def scan_worker(scan, number):
+def scan_worker(scan, pipe):
     """Body of one scanner of ``scan``, a ``CollectScan``: take each file,
-    or part of a file, handed to the scanners, run pass one over it and,
-    if a reader wrote it, remove it, until told there are no more; then
-    send what was found in each archive, ``{index: ScanResult}``.
+    or part of a file, the parent hands it on ``pipe``, run pass one over
+    it and, if a reader wrote it, remove it, until told there are no more;
+    then send what was found in each archive, ``{index: ScanResult}``.
     """
     results = {}
     real = None
     try:
         while True:
-            handed = scan.handoff.get()
+            handed = pipe.recv()
             if handed is None:
                 break
             index, root, path, size, owned = handed
@@ -277,9 +311,8 @@ def scan_worker(scan, number):
                     os.remove(path if part is None
                               else part.read or part.path)
                     scan.slots[index].release()
-            with scan.bytes_done.get_lock():
-                scan.bytes_done.value += size
-        scan.outbox.put((('scanner', number), results))
+            send_up((SCANNED, size))
+        send_up((Step.DONE, results))
     except KeyboardInterrupt:
         # the parent is told of the same interrupt
         pass
@@ -312,9 +345,21 @@ class CollectScan():
                         reports are that cannot be read, which are not
                         scanned with its own files
     :type unreadable:   ``list``
+
+    :param readers:     How many reports are read at a time, see ``run()``;
+                        by default one more than ``--jobs``
+    :type readers:      ``int``
+
+    :param one_node:    Read the next report only once every file read so
+                        far is scanned, as ``--no-overlap`` asks: a reader
+                        ends once it has handed out its files, and the
+                        scratch directory would otherwise hold those of
+                        every report read since
+    :type one_node:     ``bool``
     """
 
-    def __init__(self, context, nodes, outer, extract=0, unreadable=()):
+    def __init__(self, context, nodes, outer, extract=0, unreadable=(),
+                 readers=None, one_node=False):
         self.context = context
         self.archives = list(nodes) + [outer]
         self.parsers = context.parsers
@@ -322,16 +367,16 @@ class CollectScan():
         self.dry = context.options.dry_run
         self.extract = min(extract, len(nodes))
         self.unreadable = list(unreadable)
+        self.readers = readers or self.jobs + 1
+        self.one_node = one_node
         # a file larger than this is handed to the scanners in parts
         self.split_at = split_limit(
             sum(node.size_read or 0 for node in nodes), self.jobs)
         self._cut = itertools.count()
         self.children = context.children
-        self.outbox = self.children.outbox
-        self.handoff = multiprocessing.Queue()
         self.slots = [multiprocessing.Semaphore(self.jobs * WAITING)
                       for _ in self.archives]
-        self.bytes_done = multiprocessing.Value('Q', 0)
+        self.bytes_done = 0
         self.scratch = None
         # by archive: the classification of each file, for pass two, and
         # why one could not be scanned
@@ -344,17 +389,24 @@ class CollectScan():
         # extractions, by tag
         self._steps = {}
         self._scanners = []
+        # the parent's end of each scanner's pipe, how many files each is
+        # handed that it is not done with, and what is yet to be handed
+        self._down = []
+        self._ahead = {}
+        self._handed = collections.deque()
         self._results = {}
         self._bar = None
+        self._drawn = 0
 
     def hand(self, index, root, path, owned=True):
         """For a reader: hand the file at ``path`` of the archive
-        ``index``, whose root is ``root``, to the scanners: whole, or one
-        larger than ``split_at`` in parts, see ``FileEngine.cut()``. One
-        it ``owned``, which it wrote, is removed once it is scanned, and
-        was given a slot first; each part after the first takes one more,
-        and is read through a link of its own in the scratch directory,
-        so that the file is gone once every part is scanned.
+        ``index``, whose root is ``root``, to the scanners, through the
+        parent, see ``_deal()``: whole, or one larger than ``split_at`` in
+        parts, see ``FileEngine.cut()``. One it ``owned``, which it wrote,
+        is removed once it is scanned, and was given a slot first; each
+        part after the first takes one more, and is read through a link of
+        its own in the scratch directory, so that the file is gone once
+        every part is scanned.
 
         :raises CleanerFatalError: if the system fails the file's read
         """
@@ -365,35 +417,50 @@ class CollectScan():
             archive.extracted_path = root
             try:
                 parts = archive.engine.cut(
-                    path, min(self.jobs, -(-size // self.split_at)),
+                    path, part_count(size, self.jobs, self.split_at),
                     key=next(self._cut))
             except Exception as err:
                 if system_failure(err):
                     raise CleanerFatalError(
                         f"'{path}' could not be read: {err!r}") from err
         if not parts:
-            self.handoff.put((index, root, path, size, owned))
+            send_up((HAND, (index, root, path, size, owned)))
             return
         if owned:
             for number, part in enumerate(parts[1:], start=1):
-                self.slots[index].acquire()
-                rabbit = os.path.join(self.scratch, 'parts',
-                                      f"{index}-{part.key}-{part.index}")
-                os.link(path, rabbit)
+                with _slot(self, index):
+                    rabbit = os.path.join(self.scratch, 'parts',
+                                          f"{index}-{part.key}-{part.index}")
+                    os.link(path, rabbit)
                 parts[number] = part._replace(read=rabbit)
         for part in parts:
-            self.handoff.put((index, root, part, part.end - part.start,
-                              owned))
+            send_up((HAND, (index, root, part, part.end - part.start,
+                            owned)))
 
     @property
     def _streaming(self):
         return sum(1 for what, _ in self._steps if what == 'stream')
 
+    def _may_read(self):
+        """Whether another report may be read: under ``one_node``, only
+        once every slot is back, so that no file a reader wrote is left
+        unscanned, see ``hand()``. The slots of a report given up are not
+        waited for: a reader killed with a file in hand never gives its
+        slot back."""
+        if not self.one_node:
+            return True
+        full = self.jobs * WAITING
+        for hal, slot in zip(self.archives, self.slots):
+            if hal not in self.failed and slot.get_value() != full:
+                return False
+        return True
+
     def run(self):
         """Scan every report and the collect archive's own files. Up to
-        one more reader than ``--jobs`` streams at a time, so that the
-        scanners are not left waiting while one ends: a reader spends
-        most of its time waiting for them.
+        ``readers`` stream at a time, by default one more than ``--jobs``
+        so that the scanners are not left waiting while one ends: a reader
+        spends most of its time waiting for them. Each holds what it has
+        read and the scanners have not, so fewer hold less.
 
         :raises CleanerFatalError: when the system fails a child, or a
                                    scanner fails. Every child process is
@@ -409,8 +476,14 @@ class CollectScan():
         os.makedirs(os.path.join(self.scratch, 'parts'))
         try:
             for number in range(self.jobs):
-                self._scanners.append(start_child(
-                    scan_worker, (self, number), self.children.note))
+                theirs, ours = multiprocessing.Pipe(duplex=False)
+                try:
+                    self._scanners.append(self.children.start(
+                        scan_worker, (self, theirs), ('scanner', number)))
+                finally:
+                    theirs.close()
+                self._down.append(ours)
+                self._ahead[number] = 0
             outer = len(self.archives) - 1
             leave = {node.archive_path for node in self.archives[:outer]}
             leave.update(self.unreadable)
@@ -420,18 +493,15 @@ class CollectScan():
                 self._start(('extract', index), extract_archive,
                             (archive.archive_path, archive.tmpdir))
             waiting = list(range(outer))
-            while waiting or self._steps:
-                while waiting and self._streaming <= self.jobs:
+            while waiting or self._steps or self._handed:
+                while waiting and self._streaming < self.readers and \
+                        self._may_read():
                     index = waiting.pop(0)
                     self._start(('stream', index), stream_node,
                                 (self, index))
                 self._hear()
-            for _ in self._scanners:
-                self.handoff.put(None)
-            # the queue's feeder thread is not left running in the parent,
-            # which forks the pipeline's children next
-            self.handoff.close()
-            self.handoff.join_thread()
+            for number in self._ahead:
+                self._send(number, None)
             while len(self._results) < len(self._scanners):
                 self._hear()
             for process in self._scanners:
@@ -441,6 +511,8 @@ class CollectScan():
             self.children.stop()
             raise
         finally:
+            for pipe in self._down:
+                pipe.close()
             shutil.rmtree(self.scratch, ignore_errors=True)
         self._end_bar()
         self._gather()
@@ -459,12 +531,47 @@ class CollectScan():
             self._idle()
         else:
             tag, sent = heard
-            if tag[0] == 'scanner':
-                self._results[tag[1]] = sent
+            outcome, value = sent
+            if outcome == HAND:
+                self._handed.append(value)
+            elif outcome == SCANNED:
+                self._ahead[tag[1]] -= 1
+                self.bytes_done += value
+            elif tag[0] == 'scanner':
+                self._results[tag[1]] = value
                 self.children.heard_from(tag)
             else:
                 self._take(tag, sent)
+        self._deal()
         self._show_progress()
+
+    def _deal(self):
+        """Hand the scanners what the readers handed, in order: the next
+        file to the scanner with the fewest it is not done with, while it
+        has fewer than ``AHEAD``. No queue is shared between the children:
+        one that died part way through a send to it would leave its lock
+        taken, and the others that send to it would never end.
+        """
+        while self._handed:
+            number = min(self._ahead, key=self._ahead.get)
+            if self._ahead[number] >= AHEAD:
+                return
+            self._send(number, self._handed.popleft())
+            self._ahead[number] += 1
+
+    def _send(self, number, handed):
+        try:
+            self._down[number].send(handed)
+        except OSError:
+            # the scanner is gone, and its end of the pipe with it
+            self._scanners[number].join()
+            self._lost(self._scanners[number])
+
+    def _lost(self, process):
+        self._hide_bar()
+        raise CleanerFatalError(
+            f"a scanner exited with code {process.exitcode}; some files were "
+            f"not scanned")
 
     def _take(self, tag, sent):
         outcome, value = sent
@@ -506,10 +613,7 @@ class CollectScan():
                 continue
             if self.children.settled(('scanner', number),
                                      process.exitcode is not None):
-                self._hide_bar()
-                raise CleanerFatalError(
-                    f"a scanner exited with code {process.exitcode}; some "
-                    f"files were not scanned")
+                self._lost(process)
 
     def _failed(self, archive, why):
         if archive is self.archives[-1]:
@@ -581,13 +685,14 @@ class CollectScan():
         if self.context.options.quiet:
             return
         total = sum(archive.size_read or 0 for archive in self.archives)
-        if not total:
+        if not total or time.monotonic() < self._drawn + REDRAW:
             return
+        self._drawn = time.monotonic()
         if self._bar is None:
             self._bar = ProgressBar(
                 f"{self.archives[-1].ui_name + ' :':<50} ", total,
                 format_fn=get_human_readable)
-        self._bar.update(min(self.bytes_done.value, total))
+        self._bar.update(min(self.bytes_done, total))
 
     def _end_bar(self):
         if self._bar is not None:

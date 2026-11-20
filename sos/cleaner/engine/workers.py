@@ -10,9 +10,12 @@
 
 import logging
 import multiprocessing
-import queue
+import multiprocessing.connection
 import signal
+import threading
 import time
+
+from collections import deque, namedtuple
 
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
 
@@ -26,7 +29,7 @@ TICK = 0.5
 STOP_TIMEOUT = 5
 
 
-def start_child(target, args, note=None):
+def start_child(target, args, note=None, up=None):
     """Start ``target(*args)`` in a forked child and return its process.
 
     A signal that reaches the child between the fork and its own first
@@ -46,12 +49,16 @@ def start_child(target, args, note=None):
     :param note:    Called with the process once it is started
     :type note:     ``callable``
 
+    :param up:      The child's end of its pipe to the parent, see
+                    ``Children.start()``
+    :type up:       ``multiprocessing.connection.Connection``
+
     :raises OSError: if the process cannot be started
     """
     held = signal.pthread_sigmask(signal.SIG_BLOCK, HELD_SIGNALS)
     try:
         process = multiprocessing.Process(target=_child,
-                                          args=(target, args, held))
+                                          args=(target, args, held, up))
         process.start()
         if note is not None:
             note(process)
@@ -60,10 +67,32 @@ def start_child(target, args, note=None):
     return process
 
 
-def _child(target, args, mask):
+class _Up():
+    """In a child started by ``Children``: its end of its pipe to the
+    parent, and a lock for the threads that send on it, see send_up()"""
+
+    pipe = None
+    lock = threading.Lock()
+
+
+def send_up(sent):
+    """For a child started by ``Children``: send ``sent`` to the parent,
+    which hears it as ``(tag, sent)``, see ``Children.hear()``.
+
+    :raises OSError: if the parent is gone
+    """
+    with _Up.lock:
+        _Up.pipe.send(sent)
+
+
+def _child(target, args, mask, up):
     # sos exits 0 on a SIGTERM; a child stopped by one must not look as
     # though it finished
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    _Up.pipe = up
+    # a lock of its own: a thread of the parent may have held the one it
+    # inherited
+    _Up.lock = threading.Lock()
     try:
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
     except KeyboardInterrupt:
@@ -73,28 +102,23 @@ def _child(target, args, mask):
 
 
 class _StepLog(logging.Handler):
-    """Sends what the child of a ``Step`` logs to the step's outbox"""
-
-    def __init__(self, outbox, tag):
-        super().__init__()
-        self.outbox = outbox
-        self.tag = tag
+    """Sends what the child of a ``Step`` logs to the parent"""
 
     def emit(self, record):
-        said = (Step.SAID, (record.levelno, record.getMessage()))
-        self.outbox.put((self.tag, said))
+        send_up((Step.SAID, (record.levelno, record.getMessage())))
 
 
 class Step():
     """One piece of work done in a child process of its own while the
     parent goes on, such as extracting a tarball or packing one:
     ``work(*args)``. The child is started at once. When it is over it
-    sends ``(tag, (outcome, value))`` to ``outbox``: DONE and what the
-    work returned, FAILED and the error as text, or FATAL and the text of
-    a ``CleanerFatalError``. Before that, whatever the work logs is sent
-    as it is logged, as ``(tag, (SAID, (level, text)))``, and is not
-    logged by the child: the parent may have a progress bar on the line
-    the child would write to, and logs it when that is out of the way.
+    sends ``(outcome, value)``, which the parent hears under ``tag``:
+    DONE and what the work returned, FAILED and the error as text, or
+    FATAL and the text of a ``CleanerFatalError``. Before that, whatever
+    the work logs is sent as it is logged, as ``(SAID, (level, text))``,
+    and is not logged by the child: the parent may have a progress bar on
+    the line the child would write to, and logs it when that is out of
+    the way.
 
     :param work:        What to run in the child
     :type work:         ``callable``
@@ -102,14 +126,11 @@ class Step():
     :param args:        Its arguments
     :type args:         ``tuple``
 
-    :param outbox:      Where the outcome is sent
-    :type outbox:       ``multiprocessing.Queue``
+    :param tag:         What tells this step from whatever else the
+                        parent hears from
 
-    :param tag:         What tells this step from whatever else sends to
-                        the outbox
-
-    :param note:        Called with the process once it is started, see
-                        ``start_child()``
+    :param children:    What starts the child and hears from it
+    :type children:     ``Children``
 
     :raises OSError: if the process cannot be started
     """
@@ -119,17 +140,16 @@ class Step():
     FATAL = 'fatal'
     SAID = 'said'
 
-    def __init__(self, work, args, outbox, tag, note=None):
+    def __init__(self, work, args, tag, children):
         self.tag = tag
-        self.process = start_child(self._run, (work, args, outbox, tag),
-                                   note)
+        self.process = children.start(self._run, (work, args), tag)
 
     @classmethod
-    def _run(cls, work, args, outbox, tag):
+    def _run(cls, work, args):
         soslog = logging.getLogger('sos')
         for handler in list(soslog.handlers):
             soslog.removeHandler(handler)
-        soslog.addHandler(_StepLog(outbox, tag))
+        soslog.addHandler(_StepLog())
         try:
             end = (cls.DONE, work(*args))
         except CleanerFatalError as err:
@@ -141,7 +161,7 @@ class Step():
         except KeyboardInterrupt:
             # the parent is told of the same interrupt
             return
-        outbox.put((tag, end))
+        send_up(end)
 
 
 class StepFailed(Exception):
@@ -150,10 +170,11 @@ class StepFailed(Exception):
 
 
 class Children():
-    """The child processes of a run, the one outbox they all send to, and
-    the parent's one way of hearing from them. Every ``Step`` and every
-    worker of a ``WorkerPool`` is started here and noted, so ``stop()``
-    stops whatever is still running, as a cancel or a fatal error needs.
+    """The child processes of a run, and the parent's one way of hearing
+    from them, each on a pipe of its own, see ``hear()``. Every ``Step``
+    and every worker of a ``WorkerPool`` is started here and noted, so
+    ``stop()`` stops whatever is still running, as a cancel or a fatal
+    error needs.
 
     A child that is gone without sending what it was to send is settled
     by one rule, see ``settled()``: having exited, it had sent all it was
@@ -162,8 +183,12 @@ class Children():
     """
 
     def __init__(self):
-        self.outbox = multiprocessing.Queue()
         self.processes = []
+        # the parent's end of each child's pipe, and the tag of what comes
+        # on it
+        self._pipes = {}
+        # what came and is not yet heard, in order
+        self._heard = deque()
         # quiet ticks in a row for which each child waited on, by key, has
         # been gone without a word
         self._quiet = {}
@@ -175,27 +200,65 @@ class Children():
         self.processes.append(process)
         return process
 
-    def step(self, work, args, tag):
-        """Start ``work(*args)`` as a ``Step`` sending to the outbox.
+    def start(self, target, args, tag, note=None):
+        """Start ``target(*args)`` in a child, see ``start_child()``, with a
+        pipe of its own to the parent: what it sends with ``send_up()`` is
+        heard as ``(tag, sent)``.
+
+        :param note:    Called with the process as well once it is started
 
         :raises OSError: if the process cannot be started
         """
-        return Step(work, args, self.outbox, tag, self.note)
+        mine, its = multiprocessing.Pipe(duplex=False)
+
+        def noted(process):
+            self.note(process)
+            self._pipes[mine] = tag
+            if note is not None:
+                note(process)
+
+        try:
+            return start_child(target, args, noted, its)
+        finally:
+            # the child holds the only other end, and no child started
+            # later inherits one: the pipe ends when the child does
+            its.close()
+
+    def step(self, work, args, tag):
+        """Start ``work(*args)`` as a ``Step``.
+
+        :raises OSError: if the process cannot be started
+        """
+        return Step(work, args, tag, self)
 
     def start_worker(self, pool):
-        """Fork one more worker of ``pool``, see ``WorkerPool``.
+        """Fork one more worker of ``pool``, see ``WorkerPool``. It sees
+        the cleaner's maps as they are now.
 
         :raises OSError: if the process cannot be started
         """
-        return pool.start_worker(self.note)
+        return self.start(pool.body, (pool,), pool.tag,
+                          pool.processes.append)
 
     def hear(self, timeout=TICK):
         """The next ``(tag, sent)`` a child sent, or None after a tick in
-        which nothing came."""
-        try:
-            return self.outbox.get(timeout=timeout)
-        except queue.Empty:
-            return None
+        which nothing came. A child that dies part way through a send ends
+        only its own pipe, which is then let go: what it was sending is
+        lost, and every other child is heard as before.
+        """
+        deadline = time.monotonic() + timeout
+        while not self._heard:
+            ready = multiprocessing.connection.wait(
+                list(self._pipes), max(0, deadline - time.monotonic()))
+            if not ready:
+                return None
+            for pipe in ready:
+                try:
+                    self._heard.append((self._pipes[pipe], pipe.recv()))
+                except (EOFError, OSError):
+                    del self._pipes[pipe]
+                    pipe.close()
+        return self._heard.popleft()
 
     def settled(self, key, gone):
         """After a quiet tick: whether the child or pool waited on under
@@ -221,8 +284,7 @@ class Children():
         waits, as a SIGTERM's or a Ctrl-C's exception, stops the child
         first: a step can be stopped where a pool of the standard library
         waits for its child to end. This is for a ``Children`` that runs
-        nothing else, as whatever comes to the outbox is taken for the
-        step's.
+        nothing else, as whatever is heard is taken for the step's.
 
         :returns:   What ``work`` returned
 
@@ -257,7 +319,8 @@ class Children():
 
     def stop(self):
         """Stop every child still running: SIGTERM first, then SIGKILL for
-        one that has not exited within ``STOP_TIMEOUT`` seconds.
+        one that has not exited within ``STOP_TIMEOUT`` seconds. What they
+        sent that was not heard is let go.
         """
         for proc in self.processes:
             if proc.is_alive():
@@ -270,6 +333,15 @@ class Children():
                 proc.kill()
                 proc.join()
         self.processes = []
+        for pipe in self._pipes:
+            pipe.close()
+        self._pipes = {}
+        self._heard.clear()
+
+
+# what a worker of a WorkerPool that fails sends in place of its result,
+# see WorkerPool.send_failure(); at module level, to be pickled
+WorkerFailed = namedtuple('WorkerFailed', ('why',))
 
 
 class WorkerPool():
@@ -278,8 +350,9 @@ class WorkerPool():
     Every worker is forked holding the same list of files, largest first,
     and takes the next one nobody has taken until none is left; it then
     sends its result and exits. Nothing is handed out by the parent, so a
-    worker can be started whenever there are files left, and the parent
-    is free between the results it reads from ``outbox``.
+    worker can be started whenever there are files left, see
+    ``Children.start_worker()``, and the parent is free between the
+    results it hears.
 
     :param archive:     The archive whose files they are
     :type archive:      ``SoSObfuscationArchive``
@@ -294,20 +367,15 @@ class WorkerPool():
     :param body:        What a worker runs, called with this pool
     :type body:         ``callable``
 
-    :param outbox:      Where each worker sends ``(tag, result)`` when it
-                        is done; a queue of the pool's own if not given
-    :type outbox:       ``multiprocessing.Queue``
-
-    :param tag:         What tells this pool's results from another's on
-                        a shared outbox
+    :param tag:         What the parent hears the workers' results under,
+                        which tells them from another pool's
     """
 
-    def __init__(self, archive, task, files, body, outbox=None, tag=None):
+    def __init__(self, archive, task, files, body, tag=None):
         self.archive = archive
         self.task = task
         self.files = files
         self.body = body
-        self.outbox = multiprocessing.Queue() if outbox is None else outbox
         self.tag = tag
         self.total_bytes = sum(size for _, size in files)
         # how many files have been taken, how many are finished, and the
@@ -317,21 +385,8 @@ class WorkerPool():
         self.bytes_done = multiprocessing.Value('L', 0)
         self.processes = []
         self.results = []
-
-    def start_worker(self, note=None):
-        """Fork one more worker. It sees the cleaner's maps as they are
-        now.
-
-        :param note:    Called with the process once it is started, see
-                        ``start_child()``
-
-        :raises OSError: if the process cannot be started
-        """
-        def noted(process):
-            self.processes.append(process)
-            if note is not None:
-                note(process)
-        return start_child(self.body, (self,), noted)
+        # why workers failed, as they said before they exited
+        self.errors = []
 
     def next_file(self):
         """For a worker: the next ``(path, size)`` to do, or None when
@@ -352,7 +407,21 @@ class WorkerPool():
 
     def send(self, result):
         """For a worker: send back its one result"""
-        self.outbox.put((self.tag, result))
+        send_up(result)
+
+    def send_failure(self, why):
+        """For a worker that is about to exit as failed: say why, for
+        ``why_broken()``. It is sent before the worker exits, so it is in
+        the worker's pipe once the parent sees the worker gone.
+        """
+        send_up(WorkerFailed(str(why)))
+
+    def take(self, sent):
+        """Take what a worker sent: its result, or why it failed"""
+        if isinstance(sent, WorkerFailed):
+            self.errors.append(sent.why)
+        else:
+            self.results.append(sent)
 
     @property
     def pending(self):
@@ -388,14 +457,17 @@ class WorkerPool():
                    if proc.exitcode == 0) - len(self.results)
 
     def why_broken(self):
-        """What to say of a pool that ``failed`` or has workers that
-        exited ``silent``.
+        """What to say of a pool that ``failed``, with why, as the workers
+        said, or has workers that exited ``unheard``.
         """
         failed = self.failed
         if failed:
-            return (f"{len(failed)} of {len(self.processes)} workers failed "
-                    f"on {self.archive.archive_name} (exit codes {failed})")
-        return (f"{self.silent} of {len(self.processes)} workers stopped "
+            why = (f"{len(failed)} of {len(self.processes)} workers failed "
+                   f"on {self.archive.archive_name} (exit codes {failed})")
+            if self.errors:
+                why += f": {'; '.join(dict.fromkeys(self.errors))}"
+            return why
+        return (f"{self.unheard} of {len(self.processes)} workers stopped "
                 f"before finishing {self.archive.archive_name}")
 
 # vim: set et ts=4 sw=4 :

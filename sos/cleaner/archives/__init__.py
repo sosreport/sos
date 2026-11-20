@@ -174,6 +174,14 @@ def make_safer_extract_filter(dest_path, warn=True):
 # python older than 3.8 will hit a pickling error when we go to spawn a new
 # process for extraction if this method is a part of the SoSObfuscationArchive
 # class. So, the simplest solution is to remove it from the class.
+def _is_fifo(path):
+    """Whether ``path`` is a FIFO, not followed if a link."""
+    try:
+        return stat.S_ISFIFO(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
 def top_directory(names, fallback):
     """The one directory every member of a tarball, by its ``names``, is
     in, which is not always the name of the tarball: sos clean names the
@@ -246,7 +254,7 @@ def unpack_dir(path, root, rel_dir):
             member = filt(member, root)
             if member is None:
                 continue
-            if not_root and member.isdev():
+            if not_root and (member.ischr() or member.isblk()):
                 _warn_skip_member(member, "device node requires root")
                 continue
             if not_root and member.mode is not None:
@@ -319,8 +327,9 @@ def _extract_into(archive, path):
         if not_root and member.isdir() and member.mode is not None:
             member.mode |= stat.S_IWUSR | stat.S_IXUSR
         # tarfile.makedev() -> os.mknod() needs CAP_MKNOD. Drop device
-        # nodes for non-root rather than aborting the whole extract.
-        if not_root and member.isdev():
+        # nodes for non-root rather than aborting the whole extract; a
+        # FIFO, which isdev() counts too, needs no privilege.
+        if not_root and (member.ischr() or member.isblk()):
             _warn_skip_member(member, "device node requires root")
             continue
         members.append(member)
@@ -574,6 +583,12 @@ class SoSObfuscationArchive():
         """
         return []
 
+    def node_names(self, left_out=None):  # pylint: disable=unused-argument
+        """The names a nested archive gives the archives in it, see
+        ``SoSCollectorArchive.node_names()``. Others give none.
+        """
+        return []
+
     def get_archive_root(self):
         """Set the root path for the archive that should be prepended to any
         filenames given to methods in this class.
@@ -729,7 +744,11 @@ class SoSObfuscationArchive():
                     # a directory or a special file of that name
                     return ''
                 return member.read().decode('utf-8', errors='replace')
-            with open(self.format_file_name(fname), 'r', encoding='utf-8',
+            ya_kid_k = self.format_file_name(fname)
+            if not os.path.isfile(ya_kid_k):
+                # as a FIFO, which a read would wait on for a writer
+                return ''
+            with open(ya_kid_k, 'r', encoding='utf-8',
                       errors='replace') as to_read:
                 return to_read.read()
         except KeyError:
@@ -832,12 +851,23 @@ class SoSObfuscationArchive():
             self.log_warn(f"Could not give the cleaner access to '{rel}': "
                           f"{err}")
 
-    def walk(self, top=None, topdown=True):
+    def walk(self, top=None):
         """``os.walk()`` over the archive, or ``top`` in it, that notes in
         ``unlisted`` each directory it cannot list rather than pass it by.
+        It never enters the cleaner's own scratch directory, which lies in
+        the archive where sos collect --clean cleans the directory it
+        collected into in place: the scanners remove what is there while
+        the walk lists it, and none of it is the archive's.
         """
-        return os.walk(top or self.extracted_path, topdown=topdown,
-                       onerror=self.note_unlisted)
+        hack_the_planet = os.path.normpath(
+            os.path.join(self.tmpdir, 'cleaner')) if self.tmpdir else None
+        for dirpath, dirs, files in os.walk(top or self.extracted_path,
+                                            onerror=self.note_unlisted):
+            if hack_the_planet is not None and 'cleaner' in dirs and \
+                    os.path.normpath(dirpath) == \
+                    os.path.dirname(hack_the_planet):
+                dirs.remove('cleaner')
+            yield dirpath, dirs, files
 
     def note_unlisted(self, err):
         """Note the directory a walk could not list for ``err``."""
@@ -1128,8 +1158,9 @@ class SoSObfuscationArchive():
                                         archive root
         """
 
-        if (not os.path.isfile(self.get_file_path(filename)) and not
-                os.path.islink(self.get_file_path(filename))):
+        path = self.get_file_path(filename)
+        if not (os.path.isfile(path) or os.path.islink(path) or
+                _is_fifo(path)):
             self.log_debug(
                 f"{filename} isn't a file or link, skipping obfuscation."
             )

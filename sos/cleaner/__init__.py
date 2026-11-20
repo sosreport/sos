@@ -9,6 +9,7 @@
 # See the LICENSE file in the source distribution for further information.
 
 import contextlib
+import errno
 import hashlib
 import itertools
 import logging
@@ -17,6 +18,7 @@ import shutil
 import fnmatch
 import multiprocessing
 import signal
+import stat
 import tempfile
 import threading
 
@@ -29,9 +31,9 @@ from sos.component import SoSComponent
 from sos.cleaner.mapfile import MapFile, check_kind
 from sos.cleaner.archives.members import MemberLedger
 from sos.cleaner.engine.rounds import AllocationRounds
-from sos.cleaner.exceptions import (CleanerFatalError, CleanerTerminated,
-                                    EXIT_FAILED, EXIT_INCOMPLETE,
-                                    EXIT_TERMINATED)
+from sos.cleaner.exceptions import (CleanerFatalError, CleanerMoveError,
+                                    CleanerTerminated, EXIT_FAILED,
+                                    EXIT_INCOMPLETE, EXIT_TERMINATED)
 from sos.cleaner.engine.collect import CollectScan
 from sos.cleaner.engine.context import RunContext, RunOptions, cleaner_message
 from sos.cleaner.engine.pipeline import NODE_LIMIT, ArchivePipeline, free_path
@@ -69,6 +71,98 @@ def _job_count(value):
     if count < 1:
         raise ArgumentTypeError('at least one worker process is needed')
     return count
+
+
+def put_in_place(cleaned, dest_name):
+    """Move the file ``cleaned`` to ``dest_name`` in one step: renamed on
+    one filesystem, and across filesystems copied under a temporary name
+    beside ``dest_name`` first, so that what is at ``dest_name`` is never
+    part of a file, and ``cleaned`` stays until it is there.
+
+    :raises OSError: when ``cleaned`` could not be moved; it stays, and
+                     nothing was written at ``dest_name``
+    """
+    try:
+        os.replace(cleaned, dest_name)
+        return
+    except OSError as err:
+        if err.errno != errno.EXDEV:
+            raise
+    acid_burn, part = tempfile.mkstemp(prefix='.sos-clean-', suffix='.part',
+                                       dir=os.path.dirname(dest_name))
+    os.close(acid_burn)
+    done = False
+    try:
+        shutil.copy2(cleaned, part)
+        os.replace(part, dest_name)
+        done = True
+    finally:
+        if not done:
+            with contextlib.suppress(OSError):
+                os.remove(part)
+    with contextlib.suppress(OSError):
+        os.remove(cleaned)
+
+
+def _copy_member(src, dst):
+    """Copy one file of a tree for ``move_out()``: a FIFO is made anew,
+    which shutil cannot copy, and a socket or device node, which no report
+    holds as collected, is left out."""
+    mode = os.lstat(src).st_mode
+    if stat.S_ISFIFO(mode):
+        os.mkfifo(dst)
+        shutil.copystat(src, dst)
+    elif stat.S_ISREG(mode):
+        shutil.copy2(src, dst)
+    return dst
+
+
+def move_out(src, dest):
+    """Move ``src``, a cleaned archive or directory, to ``dest``, which is
+    free. A directory is renamed on one filesystem, and across filesystems
+    copied under a temporary name beside ``dest`` and renamed into place
+    once whole, links as links and FIFOs as FIFOs; ``src`` is then removed.
+    A file is moved by ``put_in_place()``.
+
+    :raises OSError: when ``src`` could not be moved; it stays, and nothing
+                     was left at ``dest``
+    :returns: Why a copied directory ``src`` could not be removed, or None
+    """
+    if not os.path.isdir(src):
+        put_in_place(src, dest)
+        return None
+    try:
+        os.rename(src, dest)
+        return None
+    except OSError as err:
+        if err.errno != errno.EXDEV:
+            raise
+    part = tempfile.mkdtemp(prefix='.sos-clean-', suffix='.part',
+                            dir=os.path.dirname(dest))
+    try:
+        shutil.copytree(src, part, symlinks=True, copy_function=_copy_member,
+                        dirs_exist_ok=True)
+        os.rename(part, dest)
+    except BaseException:
+        shutil.rmtree(part, ignore_errors=True)
+        raise
+    try:
+        shutil.rmtree(src)
+    except OSError as err:
+        return err
+    return None
+
+
+def tree_size(path):
+    """The size of the regular files under the directory ``path``."""
+    size = 0
+    for top, _dirs, files in os.walk(path):
+        for name in files:
+            with contextlib.suppress(OSError):
+                kate_libby = os.lstat(os.path.join(top, name))
+                if stat.S_ISREG(kate_libby.st_mode):
+                    size += kate_libby.st_size
+    return size
 
 
 class SoSCleaner(SoSComponent):
@@ -239,6 +333,9 @@ class SoSCleaner(SoSComponent):
         self.left_out = []
         # files named as a nested archive's reports are that cannot be read
         self.unreadable_nodes = []
+        # the reports of a nested target still there as collected, while
+        # _replace_obfuscated_archives() puts their cleaned copies in
+        self.unmoved = []
         # the target, see set_target_path()
         self.main_archive = None
         os.umask(0o77)
@@ -583,6 +680,8 @@ third party.
             # nested archives are processed
             self.report_paths.remove(_arc)
             self.nested_archive = _arc
+            if self.in_place:
+                _arc.given_manifest = self.manifest.get_json()
         if self.nested_archive:
             self.nested_archive.ui_name = self.nested_archive.description
 
@@ -662,12 +761,16 @@ third party.
             self.restore_targets()
             if self.in_place:
                 raise
-            self.ui_error(
-                f"\nUnable to obfuscate {self.opts.target}: {err}\n"
-                "The target was not fully obfuscated and no obfuscated "
-                "archive was written.\n"
-            )
-            self.say_partly_cleaned()
+            if isinstance(err, CleanerMoveError):
+                self.ui_error(f"\nUnable to write {self.opts.target}: "
+                              f"{err}\n")
+            else:
+                self.ui_error(
+                    f"\nUnable to obfuscate {self.opts.target}: {err}\n"
+                    "The target was not fully obfuscated and no obfuscated "
+                    "archive was written.\n"
+                )
+                self.say_partly_cleaned()
             self.cleanup()
             self._exit(EXIT_FAILED)
         return None
@@ -678,8 +781,11 @@ third party.
         it would have, with no cleaned copy left in it, see
         ``FileEngine.remove_temps()``.
         """
-        targets = [self.main_archive, self.nested_archive] + \
-            list(getattr(self, 'report_paths', None) or [])
+        targets = [self.main_archive, self.nested_archive]
+        # a collect's nodes are tarballs, though one moved into a collect
+        # directory is gone from where it was found, and reads as none
+        if self.nested_archive is None:
+            targets.extend(getattr(self, 'report_paths', None) or [])
         seen = set()
         for archive in targets:
             if archive is None or archive.is_tarfile or id(archive) in seen:
@@ -756,6 +862,13 @@ third party.
             f"The temporary directory {self.tmpdir} was left in place and "
             f"may hold data that has not been obfuscated."
         )
+        if self.unmoved and not self.nested_archive.is_tarfile:
+            self.ui_error(
+                f"{self.opts.target} holds these as collected; their "
+                f"cleaned copies are only in the temporary directory:"
+                + ''.join(f"\n\t{os.path.basename(arc.archive_path)}: "
+                          f"{arc.final_archive_path}"
+                          for arc in self.unmoved))
         self.say_partly_cleaned()
         os._exit(EXIT_TERMINATED if terminated else 130)
 
@@ -796,7 +909,7 @@ third party.
         if self.nested_archive:
             self.prep.read_ahead(self.report_paths)
         self.start_allocation()
-        self.prep.preload(self.report_paths)
+        self.prep.preload(self.report_paths, self.nested_archive)
         self.main_archive.engine.parsers = self.parsers
         if self.nested_archive:
             self.prep.end_read_ahead(self.report_paths)
@@ -831,25 +944,28 @@ third party.
             return map_path, arc_paths
 
         final_path = None
+        chksum_path = None
         if self.nested_archive:
             arc_path = self.rebuild_nested_archive()
+            arc_name = os.path.basename(arc_path)
         else:
             arc = results.completed_reports[0]
             arc_path = arc.final_archive_path
+            # a tarball is packed under its top directory's obfuscated name,
+            # and a value obfuscated again may be another item's, as when a
+            # real host is named 'host0': a directory keeps its own name
+            arc_name = os.path.basename(arc_path)
+            if arc_path == arc.archive_path:
+                arc_name = self.obfuscate_string(arc_name)
             checksum = self.get_new_checksum(arc.final_archive_path)
             if checksum is not None:
-                chksum_name = self.obfuscate_string(
-                    f"{arc_path.split('/')[-1]}.{self.hash_name}"
-                )
-                with open(os.path.join(self.sys_tmp, chksum_name), 'w',
-                          encoding='utf-8') as cf:
+                chksum_path = os.path.join(self.sys_tmp,
+                                           f"{arc_name}.{self.hash_name}")
+                with open(chksum_path, 'w', encoding='utf-8') as cf:
                     cf.write(checksum)
             self.write_cleaner_log()
 
-        final_path = os.path.join(
-            self.sys_tmp,
-            self.obfuscate_string(arc_path.split('/')[-1])
-        )
+        final_path = os.path.join(self.sys_tmp, arc_name)
         if os.path.isdir(arc_path) or os.path.isdir(final_path):
             # never into a directory there already, as an earlier clean of
             # the same directory leaves one, which would hold this one's
@@ -858,11 +974,29 @@ third party.
         # commits what was obfuscated after the maps were written, the
         # archive names included
         self.finalize()
-        shutil.move(arc_path, final_path)
+        try:
+            left = move_out(arc_path, final_path)
+        except OSError as err:
+            if chksum_path is not None:
+                with contextlib.suppress(OSError):
+                    os.remove(chksum_path)
+            if os.path.isdir(arc_path):
+                raise CleanerMoveError(
+                    f"{arc_path} is obfuscated where it is, but could not "
+                    f"be moved to {final_path}: {err}") from err
+            raise CleanerMoveError(
+                f"the obfuscated archive could not be moved to "
+                f"{final_path}: {err}") from err
+        if left is not None:
+            self.ui_log.warning(
+                f"WARNING: {arc_path} was copied to {final_path}, but could "
+                f"not be removed: {left}")
         if os.path.isdir(final_path):
             # a directory target, written where it was moved
             self.restore_tree(results.completed_reports[0], final_path)
         arcstat = os.stat(final_path)
+        size = tree_size(final_path) if os.path.isdir(final_path) \
+            else arcstat.st_size
 
         # while these messages won't be included in the log file in the archive
         # some facilities, such as our avocado test suite, will sometimes not
@@ -874,7 +1008,7 @@ third party.
             f"\nThe obfuscated archive is available at\n\t{final_path}\n"
         )
 
-        self.ui_log.info(f"\tSize\t{get_human_readable(arcstat.st_size)}")
+        self.ui_log.info(f"\tSize\t{get_human_readable(size)}")
         try:
             owner = getpwuid(arcstat.st_uid).pw_name
         except KeyError:
@@ -926,7 +1060,9 @@ third party.
                 f"{len(self.report_paths) + len(self.unreadable_nodes)} "
                 f"reports "
                 f"could not be obfuscated and were left out of what was "
-                f"written: {', '.join(self.left_out)}.")
+                f"written: {', '.join(self.left_out)}. The collect's own "
+                f"files were cleaned with what could be read of them, so "
+                f"names and addresses of theirs may remain there.")
         if results.missed:
             said.append(
                 f"{results.missed} items were found only by the second pass "
@@ -1185,11 +1321,20 @@ third party.
             at_once = NODE_LIMIT if piped else 1
             scan = None
             if self.nested_archive:
-                scan = CollectScan(self.context, self.report_paths,
-                                   self.nested_archive,
-                                   0 if self.dry_run else at_once,
-                                   unreadable=self.unreadable_nodes)
+                # --no-overlap holds one node at a time in pass one too
+                lauren_murphy = getattr(self.opts, 'no_overlap', False)
+                scan = CollectScan(
+                    self.context, self.report_paths, self.nested_archive,
+                    0 if self.dry_run else at_once,
+                    unreadable=self.unreadable_nodes,
+                    readers=1 if lauren_murphy else None,
+                    one_node=lauren_murphy)
                 scan.run()
+                # by the name each was collected under, where the manifest
+                # names no node
+                self.prep.name_left_out(
+                    self.nested_archive,
+                    sorted(arc.archive_path for arc in scan.failed))
                 scan.allocate()
             self.clean_archives(self.report_paths, at_once, scan)
             # finally, obfuscate the nested archive if one exists
@@ -1256,21 +1401,30 @@ third party.
         """
         if not self.nested_archive.is_tarfile:
             self.results.changed_in_place = True
+        dest = self.nested_archive.extracted_path
+        self.unmoved = list(self.results.completed_reports)
         for archive in self.results.completed_reports:
-            os.remove(archive.archive_path)
-            dest = self.nested_archive.extracted_path
             cleaned = archive.final_archive_path
             tarball = os.path.basename(cleaned)
-            # two nodes with one top directory are cleaned to one name
+            # two nodes with one top directory are cleaned to one name; the
+            # node's own tarball is replaced
             stem, dot, ext = tarball.partition('.tar')
             taken = 0
-            while os.path.lexists(os.path.join(dest, tarball)):
+            while os.path.lexists(os.path.join(dest, tarball)) and \
+                    os.path.join(dest, tarball) != archive.archive_path:
                 taken += 1
                 tarball = f"{stem}-{taken}{dot}{ext}"
             dest_name = os.path.join(dest, tarball)
-            shutil.move(cleaned, dest_name)
-            # the directory the node was extracted into, now empty
+            try:
+                put_in_place(cleaned, dest_name)
+                if dest_name != archive.archive_path:
+                    os.remove(archive.archive_path)
+            except OSError as err:
+                raise CleanerFatalError(
+                    self._why_not_moved(archive, dest, err)) from err
+            self.unmoved.remove(archive)
             with contextlib.suppress(OSError):
+                # the directory the node was extracted into, now empty
                 os.rmdir(os.path.dirname(cleaned))
             archive.final_archive_path = dest_name
             self.nested_archive.cleaned_archives.add(tarball)
@@ -1278,6 +1432,19 @@ third party.
             self.nested_archive.note_rename(
                 os.path.dirname(os.path.relpath(archive.archive_path, dest)),
                 tarball, os.path.basename(archive.archive_path))
+
+    def _why_not_moved(self, archive, dest, err):
+        """What to say of a cleaned report that could not be put in its
+        nested target: and, for a directory, which reports in it are not
+        cleaned, as the run stops and its temporary directory is removed.
+        """
+        why = (f"could not put the cleaned "
+               f"{os.path.basename(archive.archive_path)} in {dest}: {err}")
+        if not self.nested_archive.is_tarfile:
+            why += ("; it holds these as collected: "
+                    + ', '.join(os.path.relpath(arc.archive_path, dest)
+                                for arc in self.unmoved))
+        return why
 
     def generate_parser_item_regexes(self):
         """For the parsers that use prebuilt lists of items, generate those

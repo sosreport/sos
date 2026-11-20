@@ -8,6 +8,7 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import json
 import os
 import re
 import tarfile
@@ -36,6 +37,11 @@ def node_tarballs(path):
 
 # named as a node's report tarball is, its checksum files excluded
 _NODE_TARBALL = re.compile(r'sosreport-.*\.tar(\.[a-z0-9]+)?$')
+# what such a name starts with, before the time it was made: the node's
+# short name, and any label and case id after it
+_NODE_NAME = re.compile(
+    r'^sosreport-([^.]+?)(?:-[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z]{7}|'
+    r'\.[^-]*-[0-9]{14}|-[0-9]{14})\.tar')
 
 
 def unreadable_node_tarballs(path):
@@ -99,6 +105,9 @@ class SoSCollectorArchive(SoSObfuscationArchive):
     type_name = 'collect'
     description = 'sos collect tarball'
     is_nested = True
+    # the text of the collect's manifest where the archive does not hold
+    # it yet: sos collect --clean writes it after the cleaner runs
+    given_manifest = None
 
     @classmethod
     def check_is_type(cls, arc_path):
@@ -117,6 +126,45 @@ class SoSCollectorArchive(SoSObfuscationArchive):
 
     def get_unreadable_nodes(self):
         return unreadable_node_tarballs(self.extracted_path)
+
+    def node_names(self, left_out=None):
+        """The names the collect gives its nodes: the addresses and host
+        names its manifest names them by, or, where it names none, what
+        the name of each node report in ``left_out`` starts with, see
+        _NODE_NAME. A node left out is prepped from nothing else, and the
+        collect's own logs and manifest name it.
+
+        :param left_out:    The paths of the reports left out, by default
+                            those that cannot be read
+        :type left_out:     ``list``
+
+        :rtype:     ``list``
+        """
+        manifest = self._manifest()
+        if not manifest and self.given_manifest:
+            manifest = json.loads(self.given_manifest)
+        collect = manifest.get('components', {})
+        collect = collect.get('collect') if isinstance(collect, dict) else {}
+        names = []
+        if isinstance(collect, dict):
+            nodes = collect.get('nodes')
+            if isinstance(nodes, dict):
+                for address, node in nodes.items():
+                    names.append(address)
+                    if isinstance(node, dict):
+                        names.append(node.get('hostname'))
+            if isinstance(collect.get('node_list'), list):
+                names.extend(collect['node_list'])
+            names.append(collect.get('primary'))
+        names = [name for name in names if isinstance(name, str) and name]
+        if not names:
+            if left_out is None:
+                left_out = self.get_unreadable_nodes()
+            for path in left_out:
+                razor = _NODE_NAME.match(os.path.basename(path))
+                if razor:
+                    names.append(razor.group(1))
+        return list(dict.fromkeys(names))
 
 
 class SoSCollectorDirectory(SoSCollectorArchive):

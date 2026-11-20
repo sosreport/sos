@@ -17,6 +17,7 @@ import os
 import pwd
 import shlex
 import shutil
+import stat
 import sys
 import tarfile
 import tempfile
@@ -262,6 +263,39 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         self.assertEqual(tree[join('boot', hosts.get(cereal))][1],
                          b'x\x00\x01')
 
+    def test_a_file_named_as_a_directory_of_its_path_is_renamed(self):
+        workdir, root = self._fixture({
+            'var/log/remote/razor.example.com/razor.example.com':
+                'quiet\n'})
+        cleaner, maps = self._clean(workdir, root)
+        host = maps['hostname_map'].get('razor.example.com')
+        tree = self._tree_of(root)
+        self.assertEqual(tree[join('var/log/remote', host, host)][1],
+                         b'quiet\n')
+        self.assertFalse([path for path in tree if 'example.com' in path])
+        self.assertEqual(self._misses(cleaner), [{}])
+
+    def test_a_fifos_name_is_cleaned_and_the_fifo_never_opened(self):
+        for keep_binary in (False, True):
+            with self.subTest(keep_binary=keep_binary):
+                workdir, root = self._fixture({
+                    'run/razor.example.com.txt': 'quiet\n'})
+                for name in ('peer_10.77.1.5.fifo', 'razor.example.com.ref'):
+                    os.mkfifo(join(root, 'run', name))
+                cleaner, maps = self._clean(workdir, root,
+                                            keep_binary=keep_binary)
+                names = os.listdir(join(root, 'run'))
+                self.assertFalse([name for name in names
+                                  if 'example.com' in name
+                                  or '10.77.1.5' in name], names)
+                host = maps['hostname_map'].get('razor.example.com')
+                peer = maps['ip_map'].get('10.77.1.5')
+                for name in (f'peer_{peer}.fifo', f'{host}.ref'):
+                    self.assertTrue(stat.S_ISFIFO(os.lstat(
+                        join(root, 'run', name)).st_mode), names)
+                self.assertIn(f'{host}.txt', names)
+                self.assertEqual(self._misses(cleaner), [{}])
+
     def test_certificate_names_are_allocated_before_pass_two(self):
         workdir, root = self._fixture(
             {'etc/pki/tls/certs/site.pem': self.CERT})
@@ -447,6 +481,18 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
                 'new.csr': 'certificaterequest',
                 'notes.pem': None,
             })
+            # named as the AAP plugins collect them, and a DER one, which
+            # is a binary file
+            for name, content, kind in (
+                    ('receptor.cert', _ArchiveFixture.CERT, 'certificate'),
+                    ('ca.cer', _ArchiveFixture.CERT, 'certificate'),
+                    ('work.cert', self.PEM['pkcs8.pem'], 'certificatekey'),
+                    ('der.cer', '0\x82\x01\n0\x81', None)):
+                with open(join(workdir, name), 'w', encoding='utf-8') as f:
+                    f.write(content)
+                with self.subTest(name=name):
+                    self.assertEqual(sos.utilities.file_is_certificate(
+                        join(workdir, name)), kind)
             # a byte that is not UTF-8 does not hide a key
             with open(join(workdir, 'latin1.pem'), 'wb') as f:
                 f.write(b'# cl\xe9\n-----BEGIN PRIVATE KEY-----\nMIIE\n')

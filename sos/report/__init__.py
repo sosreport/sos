@@ -1743,9 +1743,11 @@ class SoSReport(SoSComponent):
                 # containing directory.
                 base_archive = os.path.basename(archive)
                 if do_clean:
-                    base_archive = cleaner.obfuscate_string(
-                            base_archive.replace('.tar', '-obfuscated.tar')
-                    )
+                    # packed under the obfuscated name of its root, see
+                    # rename_archive_root(): obfuscated again, a value may
+                    # be another item's, as when a real host is 'host0'
+                    base_archive = base_archive.replace('.tar',
+                                                        '-obfuscated.tar')
                     # commits what was obfuscated after execute(), this
                     # name included
                     cleaner.finalize()

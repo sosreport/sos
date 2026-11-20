@@ -95,7 +95,7 @@ class Prepping():
         """Every prepper, see ``get_preppers()``"""
         return get_preppers(self.context.options.prep_options)
 
-    def preload(self, archives):
+    def preload(self, archives, collect=None):
         """Before doing the actual obfuscation, if we have multiple archives
         to obfuscate then we need to preload each of them into the mappings
         to ensure that node1 is obfuscated in node2 as well as node2 being
@@ -103,6 +103,11 @@ class Prepping():
 
         :param archives:    Every archive of the run
         :type archives:     ``list``
+
+        :param collect:     The nested archive that holds them, if any,
+                            whose nodes' names are fed the maps too, see
+                            ``_node_names()``
+        :type collect:      ``SoSObfuscationArchive``
         """
         context = self.context
         context.log_info("Pre-loading all archives into obfuscation maps")
@@ -115,16 +120,57 @@ class Prepping():
             for prepper in self.preppers()
             for archive in archives
         ]
+        if collect is not None:
+            prepped.extend(self._node_names(collect))
         self.keep_items(prepper for prepper, _, _ in prepped)
         sizes = dataset_sizes(self.parsers)
-        with context.rounds.locked():
-            self._reserve(prepped)
-            # then pump it into the maps
-            for prepper, archive, found in prepped:
-                with context.rounds.values_as_found(archive):
-                    self.prepare_archive(archive, prepper, found)
+        self._feed(prepped)
         self._load_audit_logs(archives)
         self.warn_of_short_names(sizes)
+
+    def _feed(self, prepped):
+        """Pump what the preppers read, ``(prepper, archive, material)``,
+        into the maps, in one round."""
+        rounds = self.context.rounds
+        with rounds.locked():
+            self._reserve(prepped)
+            for prepper, archive, found in prepped:
+                with rounds.values_as_found(archive):
+                    self.prepare_archive(archive, prepper, found)
+
+    def name_left_out(self, collect, paths):
+        """Feed the maps the names ``collect`` gives the nodes whose
+        reports, at ``paths``, it could not scan, as preload() does those
+        that cannot be read: nothing else of theirs is, and the collect's
+        own files name them.
+        """
+        if paths:
+            self._feed(self._node_names(collect, paths))
+
+    def _node_names(self, collect, left_out=None):
+        """``(prepper, archive, material)``, as preload() reads them, for
+        the names ``collect`` gives its nodes, as each prepper takes them,
+        see ``SoSPrepper.node_items()``: a node left out is never prepped,
+        see ``SoSCollectorArchive.node_names()``, and the collect's own
+        files name it.
+
+        :rtype:     ``list``
+        """
+        names = collect.node_names(left_out)
+        if not names:
+            return []
+        prepped = []
+        for prepper in self.preppers():
+            material = {parser_kind(parser): ([], [], [], {})
+                        for parser in self.parsers}
+            given = {kind: found
+                     for kind, found in prepper.node_items(names).items()
+                     if kind in material and found[0]}
+            for kind, (items, regex_items) in given.items():
+                material[kind] = ([], items, sorted(regex_items), {})
+            if given:
+                prepped.append((prepper, collect, material))
+        return prepped
 
     def prepare_archive(self, archive, prepper, found=None):
         """

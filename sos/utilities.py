@@ -62,7 +62,7 @@ recommended to install proper python3-magic package with the module.
 
 TIMEOUT_DEFAULT = 300
 # the names of the files file_is_certificate() reads
-CERTIFICATE_SUFFIXES = (".csr", ".crt", ".pem", ".key")
+CERTIFICATE_SUFFIXES = (".csr", ".crt", ".pem", ".key", ".cert", ".cer")
 
 __all__ = [
     'TIMEOUT_DEFAULT',
