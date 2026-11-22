@@ -20,6 +20,7 @@ import pdb
 from datetime import datetime
 import glob
 
+# pylint: disable-next=no-name-in-module
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from shutil import rmtree

@@ -22,6 +22,7 @@ import shutil
 import sys
 
 from datetime import datetime
+# pylint: disable-next=no-name-in-module
 from concurrent.futures import ThreadPoolExecutor
 from getpass import getpass
 from pathlib import Path

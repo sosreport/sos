@@ -18,6 +18,7 @@ import tarfile
 import tempfile
 import re
 
+# pylint: disable-next=no-name-in-module
 from concurrent.futures import ProcessPoolExecutor
 from sos.utilities import (file_is_binary, sos_get_command_output,
                            file_is_certificate)
