@@ -14,22 +14,26 @@ from sos.cleaner.finders import Finder
 
 
 class CutUserNames(Finder):
-    """The forms long user names are cut short to by ps, top, w, who and
-    last without -w, 'crashov+' and 'crashove' for 'crashoverride', in
-    their output alone, by any plugin, see
-    ``SoSUsernameMap.cut_forms_on()``. A form is replaced with the value
-    of the name it was cut from, and gives no values.
+    """The forms long user names are cut short to by ps, top, iotop and
+    pidstat, 'crashov+' for 'crashoverride', in their output alone, by
+    any plugin, see ``SoSUsernameMap.cut_forms_on()``. A form is replaced
+    with the value of the name it was cut from, and gives no values. The
+    first eight characters are no form there, as ps writes a name of
+    eight whole: 'postgres' of 'postgresadm' is the database's account.
     """
 
     map_file_key = 'username_map'
     priority = 10
     files = re.compile(
-        r'sos_commands/[^/]+/(?:ps|top|iotop|pidstat|w|who|last)(?:_|$)')
+        r'sos_commands/[^/]+/(?:ps|top|iotop|pidstat)(?:_|$)')
     gives_values = False
+    # whether the forms are those with a '+' alone
+    plus_only = True
 
     def find(self, line):
         return [(match.start(), match.end(), form)
-                for form, reg in self.mapping.cut_forms_on(line)
+                for form, reg in self.mapping.cut_forms_on(line,
+                                                           self.plus_only)
                 for match in reg.finditer(line)]
 
     def known(self, item):

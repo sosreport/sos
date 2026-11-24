@@ -40,6 +40,8 @@ class SoSHostnameParser(SoSCleanerParser):
     name = 'Hostname Parser'
     map_file_key = 'hostname_map'
     map_class = SoSHostnameMap
+    # the line match_kind() was last asked about, and _client_start() of it
+    _client = (None, None)
     # a '_' before a name is a separator, as in 'ip_gibson.example.com',
     # only after a word: '_msdcs.example.com' starts with a service label,
     # which stays, and the match then starts at the domain after it. A
@@ -78,7 +80,9 @@ class SoSHostnameParser(SoSCleanerParser):
         """We are overriding parent method since we need to swap ordering of
         _parse_line_with_compiled_regexes and _parse_line calls. A short
         name kept as a word is replaced where the line holds its full name
-        too, see ``SoSHostnameMap.held_with_full_name()``.
+        too, see ``SoSHostnameMap.held_with_full_name()``, and the label of
+        an organization where it names the organization's domain, see
+        ``SoSHostnameMap.label_contexts()``.
         """
         held = self.mapping.held_with_full_name(line)
         line, count = self._look_up(line)
@@ -92,7 +96,9 @@ class SoSHostnameParser(SoSCleanerParser):
             line, _hcount = self._put_known(
                 line, word, self.mapping.get_regex_result(word))
             count += _hcount
-        return line, count
+        line, _lcount = self._put_values(
+            line, self.mapping.label_contexts(line, tokens))
+        return line, count + _lcount
 
     def _matches(self, line):
         """The matches of the pattern and, where there are any, of the
@@ -189,11 +195,22 @@ class SoSHostnameParser(SoSCleanerParser):
         ``SoSHostnameMap.add_wildcard()``. One where a line names the
         client of a login, see _LOGIN, is given its value as a name the
         audit logs gave the preppers, see ``SoSHostnameMap.add_item()``:
-        its short name is given no key.
+        its short name is given no key. One after '://' or 'user@' is a
+        host's, whose short name the map replaces wherever it stands, see
+        ``SoSHostnameMap._named_elsewhere()``.
         """
         if start >= 2 and line[start - 2:start] == '*.':
             return 'wildcard'
-        client = _client_start(line)
+        asked, client = self._client
+        if asked is not line:
+            # the kind of each match of a line is asked for in turn, and a
+            # line of a megabyte may hold thousands
+            client = _client_start(line)
+            self._client = (line, client)
         if client is not None and start >= client:
             return 'audit'
+        if line.endswith('://', 0, start) or (
+                line.endswith('@', 0, start) and start > 1 and
+                (line[start - 2].isalnum() or line[start - 2] in '._-')):
+            return 'host'
         return None

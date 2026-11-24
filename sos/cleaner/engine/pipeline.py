@@ -880,6 +880,7 @@ class ArchivePipeline():
 
     def _start_scan(self, run):
         run.archive.report_msg("Scanning...")
+        self.context.scan_starts()
         run.pool = self._pool(run, 'scan')
         run.size = run.pool.total_bytes
         self.peak_bytes = max(

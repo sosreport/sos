@@ -11,7 +11,8 @@
 import ipaddress
 import re
 
-from sos.cleaner.mappings.hostname_map import VENDOR_DOMAINS
+from sos.cleaner.mappings.hostname_map import (COUNTRY_SECOND_LEVELS,
+                                               VENDOR_DOMAINS)
 from sos.cleaner.preppers import SoSPrepper
 
 
@@ -431,11 +432,7 @@ class HostnamePrepper(SoSPrepper):
     # somewhere, which an address or a version number has not
     name_re = re.compile(
         r'(?=.*[a-zA-Z])[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*\.?')
-    # second-level labels under a country's domain, as in ellingson.co.uk: the
-    # organization's own domain then has three labels, not two
-    country_second_levels = frozenset((
-        'ac', 'co', 'com', 'edu', 'go', 'gov', 'mil', 'ne', 'net', 'nom',
-        'or', 'org', 'sch'))
+    country_second_levels = COUNTRY_SECOND_LEVELS
     # names every hosts file may give its loopback and multicast lines
     stock_host_names = frozenset((
         'broadcasthost', 'ip6-allhosts', 'ip6-allnodes', 'ip6-allrouters',
@@ -511,9 +508,11 @@ class HostnamePrepper(SoSPrepper):
                 continue
             if address.is_unspecified:
                 continue
-            names.extend(name for name in fields[1:]
-                         if self._is_host_name(name) and not
-                         name.lower().endswith(self.cluster_suffixes))
+            # 'razor.ellingson.com.' is the name 'razor.ellingson.com'
+            names.extend(name for name in (
+                field.rstrip('.') for field in fields[1:]
+                if self._is_host_name(field))
+                if not name.lower().endswith(self.cluster_suffixes))
         return names
 
     def _get_items_for_hostname(self, archive):
@@ -531,10 +530,13 @@ class HostnamePrepper(SoSPrepper):
                 # 'gibson.lan': the other hosts are named 'x.lan' too
                 self.single_labels.add(labels[1].lower())
                 own_labels.append(self._domain(labels[1]))
-            if len(labels) > 3:
+            org = self._organization_domain(labels)
+            if len(labels) > 3 or (len(labels) > org.count('.') + 1 and
+                                   not self.is_vendor_domain(org)):
                 # make sure we get example.com if the system's hostname
-                # is something like foo.bar.example.com
-                items.append(self._domain(self._organization_domain(labels)))
+                # is something like foo.example.com, so that its label is
+                # replaced where it stands alone, see _add_organization()
+                items.append(self._domain(org))
             items.append(name)
         # a short name may come from two of the files
         items = list(dict.fromkeys(items))
@@ -582,4 +584,4 @@ class HostnamePrepper(SoSPrepper):
             if len(labels) > parent.count('.') + 1 and \
                     not self.is_vendor_domain(parent):
                 items.append(self._domain(parent))
-        return items
+        return [item.rstrip('.') for item in items if item.rstrip('.')]

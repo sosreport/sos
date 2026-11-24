@@ -70,6 +70,13 @@ class SoSMacMap(SoSMap):
         r'01:00:5e:',
         r'33:33:(?!ff:)',
         r'01:80:c2:',
+        # the group bit alone, as OpenFlow matches every group with it, and
+        # VRRP's virtual routers, for IPv4 and IPv6, which name no host
+        r'01:00:00:00:00:00',
+        r'00:00:5e:00:0[12]:',
+        # the link-local subnet prefix of an InfiniBand port, as rdma link
+        # show gives it, which IPoIB addresses hold
+        r'fe:80:00:00:00:00:00:00$',
     ]
 
     mac_template = '53:4f:53:%s:%s:%s'

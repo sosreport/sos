@@ -538,9 +538,13 @@ class MatchSubstitutionTests(unittest.TestCase):
     def test_version_strings_are_not_ranges(self):
         parser = SoSIPParser(config={})
         for line in ('kernel-5.14.0-427.13.1.el9', 'v 1.2.3-4.5.6.7',
-                     'host-10.3.3.3'):
-            self.assertEqual(parser.parse_line(line)[0], line)
-            self.assertEqual(parser.scan_line(line), [])
+                     'host-10.3.3.3',
+                     # nor are the first digits of a longer number an
+                     # address's last
+                     'build 9.2.0.20230414', 'serial 10.1.2.3456 x'):
+            with self.subTest(line=line):
+                self.assertEqual(parser.scan_line(line), [])
+                self.assertEqual(parser.parse_line(line), (line, 0))
 
     def test_slash_that_starts_no_prefix_length_ends_the_address(self):
         ip_parser = SoSIPParser(config={})
@@ -556,13 +560,117 @@ class MatchSubstitutionTests(unittest.TestCase):
                     (item, line.index(item))])
                 self.assertNotIn(item, ip_parser.parse_line(line)[0])
         ipv6_parser = SoSIPv6Parser(config={})
+        full = '2001:db8:77:14:5054:ff:fe12:3456'
         for line, item in (('at 2001:db8:a::6/443 x', '2001:db8:a::6'),
                            ('at 2001:db8:c::7/129', '2001:db8:c::7'),
-                           ('net 2001:db8:b::/48 up', '2001:db8:b::/48')):
+                           ('net 2001:db8:b::/48 up', '2001:db8:b::/48'),
+                           # nor is one of eight groups written in full cut
+                           (f'inet6 {full}/64 scope', f'{full}/64'),
+                           (f'GET /{full}/443/x', full)):
             with self.subTest(line=line):
                 self.assertEqual(ipv6_parser.scan_line(line), [
                     (item, line.index(item))])
                 self.assertNotIn(item, ipv6_parser.parse_line(line)[0])
+
+    def test_an_address_after_another_and_a_slash_is_one_of_its_own(self):
+        parser = SoSIPParser(config={})
+        for line, items in (
+                ('tunnel 10.77.70.1/10.77.70.2 up',
+                 ('10.77.70.1', '10.77.70.2')),
+                ('GET http://10.77.70.6/10.77.70.7/ks.cfg',
+                 ('10.77.70.6', '10.77.70.7'))):
+            with self.subTest(line=line):
+                self.assertEqual(parser.scan_line(line),
+                                 [(item, line.index(item)) for item in items])
+                cleaned = parser.parse_line(line)[0]
+                for item in items:
+                    self.assertNotIn(item, cleaned)
+        # and no /10 enters the map
+        self.assertFalse([key for key in parser.mapping.dataset
+                          if '/' in key])
+
+    def test_a_version_is_only_looked_up(self):
+        parser = SoSIPParser(config={})
+        # ethtool -i, modinfo and the kernel's line of the same driver
+        lines = ('version: 1.5.0.0-k-NAPI', 'version:        1.5.0.0-k-NAPI',
+                 'kernel: VMware vmxnet3 virtual NIC driver - version '
+                 '1.5.0.0-k-NAPI', 'firmware-version: 1.2.3.4',
+                 'driver=1.2.3.5', 'release v4.5.6.7 out', 'x 1.2.3.6-rc1',
+                 'pvscsi 1.0.7.0-k', '"Version" : "1.0.0.12",',
+                 "{'driver_version': '12.8.0.10'}",
+                 # where no version named it, a library's stays as well
+                 '/usr/lib64/libfoo.so.1.5.0.0',
+                 # as qede, bnx2x, bnxt_en, mpt3sas, ACPI, hpsa and
+                 # dmidecode write their firmware's
+                 'qede 0000:3b:00.0: Storm FW 8.37.7.0, Management FW '
+                 '8.37.11.0 [eth0]', 'bnx2x 0000:01:00.0: fw 7.13.15.0',
+                 'bnxt_en 0000:19:00.0: FW ver 218.0.219.13',
+                 'mpt3sas_cm0: FWVersion(16.17.1.0), BiosVersion(8.37.0.0)',
+                 'ACPI: BIOS version 2.12.1 rev 3.0.0.1',
+                 'hpsa 0000:03:00.0: fw rev 7.00.0.0',
+                 'firmware-version: mfw 8.37.7.0 storm 8.37.2.0',
+                 'firmware-version: 218.0.219.13/pkg 21.85.21.92',
+                 '\tFirmware Revision: 3.4.0.0')
+        for line in lines:
+            with self.subTest(line=line):
+                self.assertEqual(parser.scan_line(line), [])
+        # an address of a network of hosts is never a version, nor one
+        # before a hyphen and a word no driver's version ends in
+        for line, item in (('Version    : 10.0.2.15', '10.0.2.15'),
+                           ('snmp agent version 172.17.81.14', '172.17.81.14'),
+                           ('"Firmware": "192.168.82.2"', '192.168.82.2'),
+                           ('v100.64.80.10 up', '100.64.80.10'),
+                           ('version 10.0.3.0/24', '10.0.3.0/24'),
+                           ('copied to 10.77.80.9-k', '10.77.80.9'),
+                           ('conn 203.0.113.5-to-office', '203.0.113.5'),
+                           ('at 198.51.100.11-k8s-web-eth0',
+                            '198.51.100.11'),
+                           # and a word that ends in one that names a
+                           # version names none
+                           ('fw 10.0.2.15 up', '10.0.2.15'),
+                           ('server 203.0.113.9 up', '203.0.113.9'),
+                           ('prev 203.0.113.7 hop', '203.0.113.7')):
+            with self.subTest(line=line):
+                self.assertEqual(parser.scan_line(line),
+                                 [(item, line.index(item))])
+        # an address the map knows is replaced there, and none is missed
+        known = parser.mapping.get('198.51.100.15')
+        net = parser.mapping.get('198.51.100.0/24')
+        parser.mapping.freeze()
+        try:
+            for line in lines:
+                with self.subTest(line=line):
+                    self.assertEqual(parser.parse_line(line), (line, 0))
+            self.assertEqual(parser.parse_line('Version    : 198.51.100.15'),
+                             (f"Version    : {known}", 1))
+            self.assertEqual(parser.parse_line('at 198.51.100.15-k'),
+                             (f"at {known}-k", 1))
+            for line, value in (('version 198.51.100.0/24', net),
+                                ('version 198.51.100.15/24',
+                                 f"{known}/24")):
+                with self.subTest(line=line):
+                    self.assertEqual(parser.parse_line(line),
+                                     (f"version {value}", 1))
+        finally:
+            self.assertEqual(parser.mapping.thaw(), {})
+        # the word is one of its own
+        for line in ('subversion 10.0.2.16 x', 'dev 10.0.2.17 up'):
+            with self.subTest(line=line):
+                self.assertEqual([item for item, _ in parser.scan_line(line)],
+                                 [line.split()[1]])
+
+    def test_a_netmask_and_a_network_of_under_8_bits_are_kept(self):
+        parser = SoSIPParser(config={})
+        # OpenVPN's routes that cover the internet in two halves
+        for line in ('route 0.0.0.0 128.0.0.0', 'route 128.0.0.0 128.0.0.0',
+                     'ip route add 128.0.0.0/1 via 10.8.0.1',
+                     'netmask 192.0.0.0 and 240.0.0.0 and 254.0.0.0',
+                     'net 64.0.0.0/2 and 2.0.0.0/7', 'host 128.0.0.1 up'):
+            with self.subTest(line=line):
+                self.assertEqual(
+                    [item for item, _ in parser.scan_line(line)],
+                    [word for word in ('10.8.0.1', '128.0.0.1')
+                     if word in line])
 
 
 class WordItemBoundaryTests(unittest.TestCase):
@@ -578,6 +686,27 @@ class WordItemBoundaryTests(unittest.TestCase):
             parser.mapping.add(item)
         parser.generate_item_regexes()
         return parser
+
+    def test_a_keyword_after_a_java_define_is_replaced(self):
+        parser = SoSKeywordParser(config={})
+        for word in ('nightjar', 'nightjar-svc'):
+            parser.mapping.get(word)
+        parser.generate_item_regexes()
+        word, svc = (parser.mapping.get('nightjar'),
+                     parser.mapping.get('nightjar-svc'))
+        for line, cleaned in (
+                ('java -Dnightjar.db.host=db1 -jar app.jar',
+                 f'java -D{word}.db.host=db1 -jar app.jar'),
+                ('JAVA_OPTS="-Dnightjar-svc.port=8080"',
+                 f'JAVA_OPTS="-D{svc}.port=8080"'),
+                ('Environment=-Dfoo=1 -DNIGHTJAR.x',
+                 f'Environment=-Dfoo=1 -D{word}.x')):
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line), (cleaned, 1))
+        # only after a '-D' that starts a word, and before none
+        for line in ('x -dnightjar y', 'a-Dnightjar', '-Dnightjars'):
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line), (line, 0))
 
     def test_items_with_letters_outside_ascii_are_replaced(self):
         for parser_cls in (SoSKeywordParser, SoSUsernameParser):
@@ -1127,13 +1256,19 @@ class SkippedFileTests(unittest.TestCase):
     def test_anchored_ignores(self):
         parser = SoSIPParser(config={})
         for kept in ('8.8.8.8', '8.8.4.4', '1.1.1.1', '1.0.0.1', '127.0.0.5',
-                     '169.254.1.1', '0.0.0.0', '224.0.0.251'):
+                     '169.254.1.1', '0.0.0.0', '224.0.0.251', '1.2.3.4'):
             with self.subTest(kept=kept):
                 self.assertEqual(parser.parse_line(f"dns {kept} up")[0],
                                  f"dns {kept} up")
-        for real in ('8.8.8.85', '8.8.4.45', '1.2.3.4', '1.10.20.30'):
+        for real in ('8.8.8.85', '8.8.4.45', '1.2.3.5', '1.2.3.45',
+                     '1.10.20.30'):
             with self.subTest(real=real):
                 self.assertNotIn(real, parser.parse_line(f"at {real} up")[0])
+        # the stock openssl.cnf: its example address, then OIDs under it
+        for line in ('# testoid1=1.2.3.4', 'tsa_policy1 = 1.2.3.4.1',
+                     'tsa_policy2 = 1.2.3.4.5.6'):
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line)[0], line)
 
     def test_localhost_is_kept_only_as_itself(self):
         parser = SoSHostnameParser(config={})
@@ -1158,6 +1293,8 @@ class SkippedFileTests(unittest.TestCase):
         for line, cleaned in (
                 ('cert gibson_ellingson_com.pem',
                  f"cert {fqdn.replace('.', '_')}.pem"),
+                ('cert gibson_ellingson_com-key.pem',
+                 f"cert {fqdn.replace('.', '_')}-key.pem"),
                 ('x_GIBSON_ELLINGSON_COM y',
                  f"x_{fqdn.replace('.', '_')} y"),
                 ('realm ellingson_com', f"realm {domain.replace('.', '_')}"),
@@ -1165,9 +1302,12 @@ class SkippedFileTests(unittest.TestCase):
                 ('zz_ellingson_community', 'zz_ellingson_community')):
             with self.subTest(line=line):
                 self.assertEqual(parser.parse_line(line)[0], cleaned)
-        self.assertEqual(
-            parser.parse_string_for_keys('ssl-build/gibson_ellingson_com'),
-            f"ssl-build/{fqdn.replace('.', '_')}")
+        for name in ('ssl-build/gibson_ellingson_com',
+                     'certs/gibson_ellingson_com-key.pem'):
+            with self.subTest(name=name):
+                self.assertEqual(parser.parse_string_for_keys(name),
+                                 name.replace('gibson_ellingson_com',
+                                              fqdn.replace('.', '_')))
         self.assertEqual(parser.mapping.misses, {})
 
     def test_names_joined_escaped_and_reversed(self):
@@ -1191,6 +1331,8 @@ class SkippedFileTests(unittest.TestCase):
                 # a pattern
                 (r'acl ^razor-blade\.ellingson\.com$',
                  f"acl ^{fqdn.replace('.', chr(92) + '.')}$"),
+                (r'key razor-blade\.ellingson\.com-key\.pem',
+                 f"key {fqdn.replace('.', chr(92) + '.')}-key\\.pem"),
                 # from the top-level domain
                 ('at com.ellingson.app.Main', f"at {tld}.{org}.app.Main"),
                 ('iqn.2021-08.net.plaguecorp:storage',
@@ -1209,6 +1351,52 @@ class SkippedFileTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(parser.parse_line(line)[0], cleaned)
         self.assertEqual(parser.mapping.misses, {})
+
+    def test_a_sysctl_key_is_no_reversed_domain(self):
+        parser = SoSHostnameParser(config={})
+        for domain in ('core.net', 'ipv4.net', 'raid.dev'):
+            parser.mapping.add_item(domain, 'domain')
+        core = parser.mapping.get('core.net')
+        parser.mapping.freeze()
+        self.addCleanup(parser.mapping.thaw)
+        # as sysctl -a writes them and a file of /etc/sysctl.d sets them
+        for line in ('net.core.somaxconn = 4096', 'net.ipv4.ip_forward=1',
+                     '-net.core.netdev_max_backlog = 5000',
+                     'dev.raid.speed_limit_min = 1000'):
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line)[0], line)
+        # elsewhere, as in a Java package's name, it is the domain's
+        self.assertEqual(parser.parse_line('at net.core.app.Main')[0],
+                         f"at {'.'.join(reversed(core.split('.')))}.app.Main")
+        self.assertEqual(parser.mapping.misses, {})
+
+    def test_the_longest_reversed_domain_is_found_in_any_case(self):
+        names = SoSHostnameMap()
+        for domain in ('ellingson0.com', 'ellingson1.com',
+                       'sub.ellingson0.com', 'plague.net'):
+            names.add_item(domain, 'domain')
+        line = ('at COM.Ellingson0.sub.App, net.com.ellingson1 and '
+                'com.ellingson1-x, org.ellingson0')
+        found = {line[start:end]: value
+                 for start, end, value in names.known_forms(line)}
+        # the longest from where a label starts, in any case
+        self.assertEqual(found, {
+            'COM.Ellingson0.sub': '.'.join(reversed(
+                names.get('sub.ellingson0.com').split('.'))),
+            'com.ellingson1': '.'.join(reversed(
+                names.get('ellingson1.com').split('.')))})
+
+    def test_a_domain_with_an_empty_label_starts_no_reversed_domain(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add('ellingson.com')
+        # as an older map holds it, or a name the preppers did not strip
+        parser.mapping.add('razor.ellingson.com.')
+        name = parser.mapping.get('razor.ellingson.com')
+        self.assertEqual(parser.parse_line('(x) .y and razor.ellingson.com'),
+                         (f"(x) .y and {name}", 1))
+        org, tld = parser.mapping.get('ellingson.com').split('.')
+        self.assertEqual(parser.parse_line('at com.ellingson.app')[0],
+                         f"at {tld}.{org}.app")
 
     def test_names_that_hold_an_underscore_are_found_whole(self):
         parser = SoSHostnameParser(config={})

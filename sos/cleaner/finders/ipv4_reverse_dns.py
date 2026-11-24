@@ -9,7 +9,7 @@
 # See the LICENSE file in the source distribution for further information.
 
 from sos.cleaner.finders import Finder
-from sos.cleaner.parsers.ip_parser import reverse_items, reverse_value
+from sos.cleaner.codecs.ip import reverse_items, reverse_value
 
 
 class IPv4ReverseDNS(Finder):

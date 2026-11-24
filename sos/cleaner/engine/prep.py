@@ -19,7 +19,7 @@ import os
 
 import sos.cleaner.preppers
 
-from sos.cleaner.archives import MANIFEST
+from sos.cleaner.engine import MANIFEST
 from sos.cleaner.exceptions import CleanerFatalError
 from sos.cleaner.engine.harvest import NodeHarvest, PrepPaths
 from sos.cleaner.engine.rounds import added_keys

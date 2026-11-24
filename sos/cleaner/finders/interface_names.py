@@ -11,7 +11,7 @@
 import re
 
 from sos.cleaner.finders import Finder
-from sos.cleaner.parsers.mac_parser import as_written, colons
+from sos.cleaner.codecs.mac import as_written, colons
 
 # the name systemd gives an Ethernet, wireless or WWAN interface after its
 # MAC address: en, wl or ww, then x and the address's 12 digits

@@ -36,6 +36,9 @@ class UsernamePrepper(SoSPrepper):
     }
 
     skip_list = [
+        # what last writes for a session no user opened, as a display
+        # manager's greeter
+        '(unknown',
         'almalinux',
         'centos',
         'ceilometer',
@@ -110,6 +113,8 @@ class UsernamePrepper(SoSPrepper):
         super().__init__(options)
         # the os-release ID and ID_LIKE values of every archive read
         self.os_names = set()
+        # the full names of people, see _get_items_for_keyword()
+        self.full_names = set()
 
     bare_name = staticmethod(bare_name)
 
@@ -181,6 +186,15 @@ class UsernamePrepper(SoSPrepper):
                 if len(fields) > 1 and fields[0].isdigit():
                     yield fields[1], int(fields[0]), line[column:]
 
+    def item_kinds(self, parser):
+        """The full names of people, as keywords of kind 'person', which
+        the keyword map finds joined by dots or '_' but not by hyphens,
+        see ``SoSKeywordMap.add_item()``."""
+        kinds = super().item_kinds(parser)
+        if parser == 'keyword':
+            kinds.update((name, 'person') for name in self.full_names)
+        return kinds
+
     def _get_items_for_keyword(self, archive):
         """The full names of the people with accounts, see
         ``full_name_re``, as keywords: each is replaced as a whole phrase.
@@ -196,6 +210,7 @@ class UsernamePrepper(SoSPrepper):
             if not words & self.account_words:
                 names.add(name)
         self.regex_items['keyword'].update(names)
+        self.full_names = names
         return sorted(names)
 
     def _get_items_for_username(self, archive):

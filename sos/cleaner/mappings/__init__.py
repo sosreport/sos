@@ -79,6 +79,15 @@ class LineTokens():
             return tokens
 
 
+def words_pattern(item, joiners='._-'):
+    """The pattern of ``item`` written as it is, but for a run of spaces
+    between two of its words, as in a full name: there any run of spaces
+    or of ``joiners`` stands, as 'dade.murphy@' and 'Dade_Murphy' write
+    'Dade Murphy'."""
+    joint = rf'[\s{re.escape(joiners)}]+'
+    return joint.join(re.escape(word) for word in item.split())
+
+
 def has_prefix_length(item, _kind=None):
     """Whether ``item`` is written with a prefix length, as a network is,
     for the allocation steps of the address maps."""
@@ -428,6 +437,19 @@ class SoSMap():
         if items:
             raise ValueError(f"{self.cname} keeps no items as written")
 
+    def scan_starts(self):
+        """Called as a pass one starts, for an archive or for the reports
+        of a collect: what the map holds then is what that pass one may
+        find. The base map keeps nothing for it.
+        """
+
+    def leave_module_words(self, words):  # pylint: disable=unused-argument
+        """Of the items replaced as a word wherever they stand, stop
+        replacing so those that are words of ``words``, the names of the
+        kernel modules of the report, split at '_' and '-', where the map
+        holds them as no name's. The base map leaves none.
+        """
+
     def leave_plugin_words(self, plugins):  # pylint: disable=unused-argument
         """Of the items replaced as a word wherever they stand, stop
         replacing so those that are words of the names of ``plugins``, the
@@ -480,6 +502,16 @@ class SoSMap():
                 and item not in self.given_items)
 
     def insert_to_dataset(self, item, value):
+        """Store ``value`` for ``item``. While an item is given a value, a
+        key that ``sanitize_item()`` stores itself, beside the item, as a
+        host name's domain, is held to ``refusal()`` as the item is.
+
+        :raises ValueError: if the key's value is refused
+        """
+        if self._added is not None and item not in self.dataset:
+            refused = self.refusal(item, value)
+            if refused:
+                raise ValueError(f"refused '{value}' for '{item}': {refused}")
         self.dataset[item] = value
         self.values.setdefault(self.value_key(value), self.value_key(item))
         if self._added is not None:
@@ -632,6 +664,28 @@ class SoSMap():
         """
         return not self.value_known(value) and not self.is_real(value)
 
+    def heed_whole_words(self, words, keywords=frozenset()):
+        """Take ``words``, the items of the maps that replace them whole,
+        see ``SoSCleanerParser.whole_words``, into account before pass two:
+        the map leaves its items inside them to those maps. Maps whose
+        items stand inside such words override this, and
+        ``outside_whole_words()``.
+
+        :param words:   The items of those maps, in lower case, each with
+                        the pattern its map finds it with
+        :type words:    ``dict``
+        :param keywords: Those of them given as keywords, in lower case
+        :type keywords: ``set``
+        """
+
+    def outside_whole_words(self, line,  # pylint: disable=unused-argument
+                            spans):
+        """``spans``, ``(start, end, value)`` of the map's items in
+        ``line``, without those inside a word of
+        ``heed_whole_words()``.
+        """
+        return spans
+
     def taken_as_fake(self, item):
         """Whether ``item``, found in an archive, is taken for one of the
         map's values, and so left as written. It is only where sos clean
@@ -725,15 +779,19 @@ class SoSMap():
         item is written as a value. Two spellings of one item, which
         ``value_key()`` makes one, may share a value, as an address with
         and without its prefix length do, and so may the items of a value
-        the map gives out shared, see ``shared_value()``.
+        the map gives out shared, see ``shared_value()``. A spelling of an
+        item keeps the value another spelling holds even where a real item
+        of that text has turned up since: it is written already.
 
         :rtype:     ``str`` or None
         """
         if value == item:
             return "it is the item itself"
         mine = self.value_key(item)
-        phantom = self.values.get(self.value_key(value), mine)
-        if phantom != mine and not self.shared_value(value):
+        phantom = self.values.get(self.value_key(value))
+        if phantom == mine:
+            return None
+        if phantom is not None and not self.shared_value(value):
             return "another item holds it already"
         if self.is_real(value):
             return "it is a real item"
@@ -888,7 +946,8 @@ class SoSMap():
         else:
             self._complex_always.append(item)
 
-    def _complex_in(self, first, line_lower):
+    def _complex_in(self, first, line_lower,
+                    tokens=None):  # pylint: disable=unused-argument
         """The complex items filed under ``first`` that ``line_lower``
         holds anywhere, as a substring. A few items are looked for one by
         one. Where hosts are named 'node-001' to 'node-500' that would be
@@ -902,6 +961,10 @@ class SoSMap():
 
         :param line_lower:  The line in lower case
         :type line_lower:   ``str``
+
+        :param tokens:      The line's tokens, which a map that looks for
+                            more than the items' text may use
+        :type tokens:       ``set``
 
         :returns:   The items found
         :rtype:     ``list`` or ``set``
@@ -920,6 +983,13 @@ class SoSMap():
                     found.add(piece)
             at = line_lower.find(first, at + 1)
         return found
+
+    def _complex_unindexed(self, line_lower):
+        """The complex items that ``line_lower`` holds anywhere, as a
+        substring, for a map that does not file them by first token, see
+        _index_complex.
+        """
+        return [item for item in self._complex_items if item in line_lower]
 
     def get_matched_items(self, line, tokens=None):
         """Return (item, regex) pairs for items that match in the line.
@@ -954,14 +1024,13 @@ class SoSMap():
                     firsts = [token for token in found if token in index]
                 complex_items = [
                     item for first in firsts
-                    for item in self._complex_in(first, line_lower)
+                    for item in self._complex_in(first, line_lower, found)
                 ]
                 complex_items.extend(
                     item for item in self._complex_always
                     if item in line_lower)
             else:
-                complex_items = [item for item in self._complex_items
-                                 if item in line_lower]
+                complex_items = self._complex_unindexed(line_lower)
             for item in complex_items:
                 result.append((item, self._regex_dict[item]))
 

@@ -11,7 +11,7 @@
 import re
 
 from sos.cleaner.finders import Finder
-from sos.cleaner.parsers.ip_parser import dotted
+from sos.cleaner.codecs.ip import dotted
 
 # chronyc ntpdata: an address, then the same in hex
 _CHRONY_ADDRESS = re.compile(

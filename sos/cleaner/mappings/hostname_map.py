@@ -10,7 +10,14 @@
 
 import re
 
-from sos.cleaner.mappings import ESCAPE_END, SoSMap
+from sos.cleaner.mappings import (BASIC_SPLIT, ESCAPE_END, LineTokens,
+                                  SoSMap)
+
+# second-level labels under a country's domain, as in ellingson.co.uk: the
+# organization's own domain then has three labels, not two
+COUNTRY_SECOND_LEVELS = frozenset((
+    'ac', 'co', 'com', 'edu', 'go', 'gov', 'mil', 'ne', 'net', 'nom', 'or',
+    'org', 'sch'))
 
 # the domains of vendors and public projects, whose hosts a report names as
 # any report would: the preppers seed none, and a name under one is never
@@ -31,6 +38,15 @@ VENDOR_DOMAINS = (
     'suse.com',
     'ubuntu.com',
 )
+
+# the key of a kernel setting, as sysctl writes it and a file of
+# /etc/sysctl.d sets it: 'net.core.somaxconn = 4096'. Its first labels
+# under net. or dev. name a part of the kernel, not a domain written from
+# its top-level domain, though core.net or raid.dev may be a domain
+_SYSCTL_KEY = re.compile(
+    r'\s*-?((?:net\.(?:core|ipv4|ipv6|unix|netfilter|bridge|mptcp|sctp|'
+    r'vrf|xfrm|mpls|tipc|rds|smc|can|llc|phonet)|dev\.(?:raid|cdrom|tty|'
+    r'scsi|hpet|parport))\.[\w.-]+)\s*=')
 
 
 def _is_domain(item, kind=None):
@@ -103,7 +119,7 @@ class SoSHostnameMap(SoSMap):
     # fewer is left alone already.
     common_words = frozenset((
         'admin', 'ansible', 'apps', 'auth', 'backup', 'build', 'cache',
-        'client', 'cluster', 'console', 'data', 'database', 'demo',
+        'client', 'cluster', 'console', 'corp', 'data', 'database', 'demo',
         'directory', 'docker', 'files', 'firewall', 'gateway', 'gitlab',
         'grafana', 'home', 'host', 'imap', 'jenkins', 'kerberos', 'kernel',
         'kibana', 'login', 'logs', 'mail', 'master', 'metadata', 'mirror',
@@ -125,9 +141,31 @@ class SoSHostnameMap(SoSMap):
     # names of the plugins that ran are kept the same way, see
     # leave_plugin_words().
     path_words = frozenset((
-        'audit', 'boot', 'compute', 'config', 'controller', 'journal',
-        'network', 'secure', 'security', 'status', 'system', 'worker',
+        'audit', 'boot', 'cloud', 'compute', 'config', 'controller', 'group',
+        'journal', 'linux', 'local', 'network', 'secure', 'security',
+        'shell', 'status', 'system', 'worker',
+        # systemd's unit types, as of basic.target.wants
+        'automount', 'device', 'mount', 'path', 'scope', 'service', 'slice',
+        'socket', 'swap', 'target', 'timer',
     ))
+
+    # labels a site's domain is often named by that are no organization's
+    # name, as 'example' of 'example.com' or 'corp' of 'corp.ellingson.com':
+    # kept as common words are, see _add_organization()
+    generic_labels = frozenset((
+        'cloud', 'company', 'corp', 'corporate', 'devel', 'domain',
+        'example', 'global', 'group', 'internal', 'intra', 'intranet', 'labs',
+        'local', 'localdomain', 'online', 'private', 'site', 'world'))
+    # the labels of vendors' and public projects' domains, which a report
+    # names as the vendor or project, as dmidecode's 'Microsoft Corporation'
+    # or 'snd_hda_intel', and some sites' domains are under, as Azure's
+    # 'internal.cloudapp.net': kept as generic labels are. Unlike
+    # VENDOR_DOMAINS, names under them are still a site's
+    vendor_labels = frozenset((
+        'amazon', 'amazonaws', 'apache', 'apple', 'azure', 'broadcom',
+        'cisco', 'cloudapp', 'dell', 'github', 'google', 'googleapis',
+        'intel', 'lenovo', 'mellanox', 'microsoft', 'mozilla', 'netapp',
+        'nvidia', 'python', 'vmware', 'windows'))
 
     # single labels no site's own domain is: public and reserved top-level
     # domains, of which every country's has two letters, see add_domain()
@@ -159,8 +197,10 @@ class SoSHostnameMap(SoSMap):
         # short names the preppers found to be hosts of the report itself
         self._known_names = set()
         # the words of the names of the plugins that ran for the report,
-        # see leave_plugin_words()
+        # see leave_plugin_words(), and of its kernel modules, see
+        # leave_module_words()
         self._plugin_words = frozenset()
+        self._module_words = frozenset()
         # the short names left as written where they stand alone for being
         # such a word, a common word or a word of sos's paths
         self._word_held = set()
@@ -168,6 +208,9 @@ class SoSHostnameMap(SoSMap):
         self._loading_domain = False
         # domains of one label, as 'lan' in resolv.conf's 'search lan'
         self._single_labels = set()
+        # the (domain, top-level domain) pairs and domains of one label
+        # that another run committed while this one went on, see fold_in()
+        self._folded = set()
         # each key in lower case, to the key: names are looked up in any
         # case, and those a mapping file has in another are found too
         self._lowered = {}
@@ -175,6 +218,14 @@ class SoSHostnameMap(SoSMap):
         # them, see add_item(); and whether add_item() takes such a name
         self._held = set()
         self._from_audit = False
+        # the user names and keywords that hold a short name, see
+        # heed_whole_words()
+        self._whole_words = None
+        # short names kept as words for having been met only under a
+        # domain of one label so far, see sanitize_item(); and whether
+        # sanitize_short_name() gives a short name for such a name
+        self._label_held = set()
+        self._under_label = False
         super().__init__(*args, **kwargs)
 
     def insert_to_dataset(self, item, value):
@@ -191,6 +242,9 @@ class SoSHostnameMap(SoSMap):
         if value is not None:
             if self._held:
                 self._seen(item)
+            if '.' not in item:
+                # a short name given on its own, as /etc/hosts gives one
+                self._named_elsewhere(item.lower())
             return value
         labels = self._dn_labels(item)
         if labels is not None:
@@ -234,6 +288,10 @@ class SoSHostnameMap(SoSMap):
                 return self.add(item)
             finally:
                 self._from_audit = False
+        if kind == 'host':
+            value = self.add(item)
+            self._named_elsewhere(item.lower().split('.')[0])
+            return value
         return super().add_item(item, kind)
 
     def held_back(self, item):
@@ -310,9 +368,69 @@ class SoSHostnameMap(SoSMap):
             return domain
         self._loading_domain = True
         try:
-            return self.add(domain.lower())
+            value = self.add(domain.lower())
         finally:
             self._loading_domain = False
+        self._add_organization(domain.lower(), value)
+        return value
+
+    def _add_organization(self, domain, value):
+        """Give the label of the organization that registered ``domain``,
+        a domain loaded whole with ``value``, as 'quintarra' of
+        'lab.quintarra.net' or of 'quintarra.co.uk', the first label of
+        that organization's domain's value, or of ``value``: it is then
+        replaced alone where it names the domain, see ``label_contexts()``,
+        and never in a file's name, as a short name would be: the label
+        may be a word, as 'core' of 'core.net' or 'free' of 'free.fr'. A
+        label ``add_regex_item()`` keeps as a word, as one of
+        ``generic_labels`` or ``vendor_labels`` or a word of the name of a
+        kernel module, see ``leave_module_words()``, is replaced only next
+        to its domain. The first domain to give the label its value keeps
+        it, and a vendor's, as given with --domains, gives none: 'redhat'
+        would rename etc/redhat-release.
+        """
+        if value.lower() == domain:
+            return
+        owner = self._organization_domain(domain)
+        if owner is None or owner in VENDOR_DOMAINS:
+            return
+        label = owner.partition('.')[0]
+        if label in self.dataset or self.too_short(label):
+            return
+        kate = self._domains.get(owner.rsplit('.', 1)[0],
+                                 value.split('.')[0].lower())
+        self.insert_to_dataset(label, kate)
+        self.add_regex_item(label)
+
+    @staticmethod
+    def _organization_domain(domain):
+        """The domain of the organization that registered ``domain``, as
+        'quintarra.net' of 'lab.quintarra.net' or 'quintarra.co.uk' of
+        itself, or None for a domain of too few labels.
+        """
+        labels = domain.split('.')
+        size = 2
+        if len(labels) > 1 and len(labels[-1]) == 2 and \
+                labels[-2] in COUNTRY_SECOND_LEVELS:
+            size = 3
+        return '.'.join(labels[-size:]) if len(labels) >= size else None
+
+    def _folded_label(self, label):
+        """Whether ``label``, an organization's, is the label only of
+        domains another run committed that the frozen map takes no name
+        under, see ``_folded_out()``: pass two replaces it no more than
+        pass one did.
+        """
+        if not self._frozen or not self._folded:
+            return False
+        rollerblades = [
+            (dname, tld) for dname, tlds in self._domain_tlds.items()
+            for tld in tlds
+            if (self._organization_domain(f"{dname}.{tld}") or '')
+            .partition('.')[0] == label]
+        folded = bool(rollerblades) and \
+            all(map(self._folded_out, rollerblades))
+        return folded
 
     def known(self, item):
         """The value of ``item`` in any case, see ``_in_case_of()``:
@@ -367,22 +485,199 @@ class SoSHostnameMap(SoSMap):
     def mark_known(self, items):
         for item in items:
             self._known_names.add(item.lower())
+            self._named_elsewhere(item.lower())
+
+    def _named_elsewhere(self, short):
+        """Replace ``short``, a short name kept as a word for having been
+        met only under a domain of one label, wherever it stands, now that
+        more than such a name gives it: a host's own name, /etc/hosts, a
+        name under another domain, or one after '://' or 'user@', see
+        ``SoSHostnameParser.match_kind()``. A common word stays kept.
+
+        An organization's label given so, as /etc/hosts' '10.77.1.5
+        quintarra' gives one, is a host's short name as well: it is then
+        replaced wherever it stands, not only where it names its domain,
+        see ``label_contexts()``. One that is a word stays kept as one.
+        """
+        if self._frozen or self._from_audit:
+            return
+        if self._is_organization(short) and not self._kept_as_word(short):
+            self._known_names.add(short)
+            self.add_regex_item(short)
+            return
+        if short not in self._label_held:
+            return
+        self._label_held.discard(short)
+        self._word_held.discard(short)
+        self.add_regex_item(short)
 
     def add_regex_item(self, item):
         """A common word, a word of sos's own paths or one of the name of
         a plugin that ran is not replaced wherever it stands for having
         been the first label of a name, see ``common_words``,
         ``path_words`` and ``leave_plugin_words()``, but where the line
-        holds its full name too, see ``held_with_full_name()``.
+        holds its full name too, see ``held_with_full_name()``; nor is an
+        organization's label that is a generic or a vendor's, or a word of
+        the name of a kernel module, see ``_add_organization()``, and any
+        other organization's label is replaced in its contexts only, see
+        ``label_contexts()``. Nor is a short name met only under a domain
+        of one label so far, see ``_named_elsewhere()``.
         """
         zerocool = item.lower()
-        if (zerocool in self.common_words or
-                zerocool in self.path_words or
-                zerocool in self._plugin_words) and \
+        if self._kept_as_word(zerocool) and \
                 zerocool not in self._known_names:
             self._word_held.add(zerocool)
             return
+        if self._is_organization(zerocool) and \
+                zerocool not in self._known_names:
+            return
+        if (self._under_label or zerocool in self._label_held) and \
+                zerocool not in self._known_names:
+            # 'path' of a YAML 'path.home:' under 'search home'
+            self._label_held.add(zerocool)
+            self._word_held.add(zerocool)
+            return
         super().add_regex_item(item)
+
+    def _kept_as_word(self, item):
+        """Whether ``item``, in lower case, is a word ``add_regex_item()``
+        keeps as one."""
+        if item in self.common_words or item in self.path_words or \
+                item in self._plugin_words:
+            return True
+        return self._is_label(item) and (
+            item in self.generic_labels or item in self.vendor_labels or
+            item in self._module_words)
+
+    def _is_label(self, item):
+        """Whether ``item``, in lower case, is a label the map holds that
+        is no host's short name, as an organization's is, see
+        ``_add_organization()``."""
+        return '.' not in item and item not in self.hosts
+
+    def _is_organization(self, item):
+        """Whether ``item``, in lower case, is the label of an organization
+        the map holds, see ``_add_organization()``, from a run or from the
+        mapping file: its value is a domain's first label."""
+        value = self.dataset.get(item)
+        return value is not None and self._is_label(item) and \
+            '.' not in value and self._domain_re.match(value) is not None
+
+    def label_contexts(self, line, tokens=None):
+        """The ``(start, end, value)`` of each organization's label, see
+        ``_add_organization()``, that ``line`` writes alone where it names
+        the organization's domain:
+
+        - as a Windows domain names a user, 'QUINTARRA\\dade', and as
+          winbind does with its separator, 'QUINTARRA+dade'; before a C or
+          JSON escape, as 'free\\n', only in capitals;
+        - in a repository's file and section, 'quintarra.repo' and
+          '[quintarra-base]', and in sssd's '[domain/QUINTARRA]';
+        - in capitals or with a capital after 'workgroup', 'domain',
+          'domains' or 'idmap config', as Samba, realm and sssd write the
+          NetBIOS domain, and in capitals first on a line, as wbinfo does;
+        - in a DN, 'dc=quintarra', and as a label of a name the map does
+          not know: before a top-level domain, 'quintarra.org', or inside
+          the name, 'mx1.quintarra.lan' and 'org.quintarra.app', though
+          not in one of sysctl's keys, as 'net.core.somaxconn'.
+
+        A label kept as a word, see ``add_regex_item()``, is not looked
+        for: smb.conf's '[global]' is no domain's. Nor, in pass two, is one
+        only another run's domains brought, see ``_folded_label()``.
+
+        Every context needs a label's first word whole, so a line none of
+        whose basic tokens is one is not searched: earlier parsers only
+        replace keys, and ``tokens``, those of the line as read, hold
+        every word the line still has.
+
+        :param tokens:  The tokens of the line as read, shared with the
+                        other maps; split from ``line`` when not given
+        :type tokens:   ``LineTokens``
+        """
+        made = self.lookup_table('labels', self._label_contexts)
+        if made is None:
+            return []
+        if tokens is None:
+            tokens = LineTokens(line)
+        heads, pattern = made
+        if heads.isdisjoint(tokens.get(BASIC_SPLIT)):
+            return []
+        found = []
+        for match in pattern.finditer(line):
+            # in any case: a mapping file may hold 'Quintarra'. A form the
+            # pattern matches outside ASCII, as 'ELL\u0130NGSON', lowers
+            # to none the map holds, and is left as written
+            label = match.group(match.lastindex).lower()
+            value = None if self._folded_label(label) else self.known(label)
+            if value is not None:
+                found.append((match.start(match.lastindex),
+                              match.end(match.lastindex), value))
+        return found
+
+    # what follows an organization's label as its domain's top level: a
+    # public or a private one, or a country's, with its second level as in
+    # 'co.uk'; not a file's suffix of two letters, as '.py' or '.so'
+    _top_level = (
+        r'(?:com|net|org|edu|gov|mil|int|info|biz|arpa|io|dev|app|cloud'
+        r'|local|localdomain|lan|corp|internal|intra|home'
+        r'|(?:(?:ac|co|com|edu|gov|ne|net|or|org)\.)?'
+        r'(?!py|so|sh|js|md|pl|rb|gz|xz|ko|mo|ts|db|el|go|rs|in|am)[a-z]{2})')
+
+    def _label_contexts(self):
+        labels = sorted((key for key in self.dataset
+                         if self._is_organization(key)
+                         and key not in self._word_held),
+                        key=len, reverse=True)
+        if not labels:
+            return None
+        either = '|'.join(map(re.escape, labels))
+        capitals = '|'.join(re.escape(label.upper()) for label in labels)
+        titled = '|'.join(re.escape(label[:1].upper() + label[1:])
+                          for label in labels)
+        heads = frozenset(BASIC_SPLIT.split(label.lower(), maxsplit=1)[0]
+                          for label in labels)
+        top = self._top_level
+        # the end of a word, which a sentence's '.' may follow
+        end = r'(?![\w-])(?!\.\w)'
+        return heads, re.compile(
+            rf'(?i:(?<![\w.-])({either})'
+            rf'(?=\\{{2,}}[\w$]|\\(?![ntrfbux0])[\w$]))'
+            rf'|(?<![\w.-])({capitals})(?=[\\+][\w$])'
+            rf'|(?i:(?<![\w.-])({either})(?=\.repo(?![\w.-])))'
+            rf'|(?i:(?<=\[)({either})(?=[\]-]))'
+            rf'|(?i:(?<=\[domain/)({either})(?=\]))'
+            rf'|(?<!\w)(?i:workgroup|domains?|idmap\s+config)'
+            rf'[\s:=\'"]+(?:[\w.-]+\s*,\s*)*({capitals}|{titled}){end}'
+            # wbinfo's --online-status, --trusted-domains and -m
+            rf'|^({capitals})(?=\s+:\s|\s+\S+\.\S|\s*$)'
+            rf'|(?i:(?<=dc=)({either})(?![\w-]))'
+            rf'|(?i:(?<![\w.-])({either})(?=\.{top}{end}))'
+            rf'|(?i:(?<=[a-z0-9-]\.)(?<!(?<![\w.-])net\.)'
+            rf'(?<!(?<![\w.-])vm\.)(?<!(?<![\w.-])fs\.)'
+            rf'(?<!(?<![\w.-])kernel\.)({either})'
+            rf'(?=(?:\.[a-z0-9-]+)+\.?(?![\w.-])))')
+
+    def leave_module_words(self, words):
+        """Keep as words, see ``add_regex_item()``, the labels of
+        organizations that are one of ``words``, those of the names of the
+        kernel modules of the report, as 'intel' of 'snd_hda_intel':
+        'sys/module/intel_idle' is the kernel's name, never a site's.
+        """
+        self._module_words = frozenset(words)
+        agent_gill = {item for item in self._regexes_made
+                      if item in self._module_words and self._is_label(item)
+                      and item not in self._known_names}
+        stomping = {item for item in self._module_words
+                    if self._is_organization(item)
+                    and item not in self._known_names}
+        if stomping:
+            # see label_contexts()
+            self._word_held |= stomping
+            self.__dict__.get('_lookup_tables', {}).pop('labels', None)
+        if agent_gill:
+            self._regexes_made -= agent_gill
+            self.generate_compiled_regexes()
+            self._word_held |= agent_gill
 
     def leave_plugin_words(self, plugins):
         """Keep as words, see ``add_regex_item()``, the words of
@@ -405,6 +700,51 @@ class SoSHostnameMap(SoSMap):
             self.generate_compiled_regexes()
             self._word_held |= left
         return set(self._word_held)
+
+    def heed_whole_words(self, words, keywords=frozenset()):
+        """Leave a short name inside a longer user name or keyword to the
+        map that holds it, as 'cereal' in 'cereal_killer' or 'lord.nikon',
+        or 'libby' in 'Kate Libby': the parsers of those maps run after
+        this one's, and would find their items cut. It is left only in the
+        forms that map finds the longer one in: 'libby' of 'kate-libby' is
+        replaced, as a person's name is not found joined by '-', see
+        ``SoSKeywordMap.add_item()``. A short name kept as a
+        word, see ``add_regex_item()``, that is one of ``keywords``, given
+        with --keywords, is replaced wherever it stands, so that it has one
+        value. One that is a user name stays kept, and the user name map
+        gives it the user's value.
+        """
+        released = keywords & (self._word_held | {
+            word for word in keywords if self._is_organization(word)})
+        if released:
+            self._word_held -= released
+            self._label_held -= released
+            for word in released:
+                super().add_regex_item(word)
+            self.generate_compiled_regexes()
+        shorts = {key.lower() for key in self.dataset if '.' not in key}
+        kept = set()
+        for word in words:
+            bounds = [(m.start(), m.end())
+                      for m in re.finditer(r'[a-z0-9]+', word)]
+            if len(bounds) > 1 and any(
+                    word[first[0]:last[1]] in shorts
+                    for at, first in enumerate(bounds)
+                    for last in bounds[at:]):
+                kept.add(word)
+        dade = '|'.join(words[word]
+                        for word in sorted(kept, key=len, reverse=True))
+        self._whole_words = re.compile(
+            rf'(?<![a-z0-9])(?:{dade})(?![a-z0-9])', re.I) if kept else None
+
+    def outside_whole_words(self, line, spans):
+        if self._whole_words is None or not spans:
+            return spans
+        kept = [match.span() for match in self._whole_words.finditer(line)]
+        return [span for span in spans
+                if not any(start <= span[0] and span[1] <= end
+                           and span[1] - span[0] < end - start
+                           for start, end in kept)]
 
     def held_with_full_name(self, line):
         """The short names kept as words, see ``add_regex_item()``, of
@@ -454,6 +794,7 @@ class SoSHostnameMap(SoSMap):
             self._joined_values(sep)
         self._reversed_domains()
         self.underscore_names()
+        self.lookup_table('labels', self._label_contexts)
 
     def known_forms(self, line):
         """The ``(start, end, value)`` of each name and domain the map
@@ -480,12 +821,42 @@ class SoSHostnameMap(SoSMap):
                         break
                     start += len(labels[first]) + len(sep)
         if '.' in line:
-            pattern, table = self._reversed_domains()
-            if pattern is not None:
-                found.extend((match.start(), match.end(),
-                              table[match.group().lower()])
-                             for match in pattern.finditer(line))
+            gate, table, run = self._reversed_domains()
+            if gate is not None:
+                found.extend(self._reversed_in(line, gate, table, run))
         return found
+
+    @staticmethod
+    def _reversed_in(line, gate, table, run):
+        """The ``(start, end, value)`` of each domain of ``table`` that
+        ``line`` writes from its top-level domain: from each place
+        ``gate`` finds one of their top-level domains to start a run of
+        labels, ``run``, the longest of the run's first labels that is
+        one, or none there; then on after it. The key of a kernel
+        setting is none, see _SYSCTL_KEY.
+        """
+        place = 0
+        davinci = _SYSCTL_KEY.match(line)
+        while True:
+            worm = gate.search(line, place)
+            if worm is None:
+                return
+            start = worm.start()
+            place = start + 1
+            if davinci is not None and start == davinci.start(1):
+                place = davinci.end(1)
+                continue
+            labels = run.match(line, start)
+            if labels is None:
+                continue
+            labels = labels.group().split('.')
+            for count in range(len(labels), 1, -1):
+                written = '.'.join(labels[:count])
+                value = table.get(written.lower())
+                if value is not None:
+                    place = start + len(written)
+                    yield start, place, value
+                    break
 
     def _joined_values(self, sep):
         """The names and domains the map knows as they are written with
@@ -510,38 +881,49 @@ class SoSHostnameMap(SoSMap):
                 tlds.add(re.escape(real.rsplit('.', 1)[1].lower()))
         if not table:
             return None, table, None
-        # a label of a name joined with '-' holds none
+        # a label of a name joined with '-' holds none. A '-' may follow
+        # the top-level domain, as in 'gibson_ellingson_com-key.pem'
         label = '[0-9a-z]' if sep == '-' else '[0-9a-z-]'
         tlds = '|'.join(sorted(tlds))
         sep = re.escape(sep)
         return (re.compile(rf'(?<!{label})(?:{label}+{sep})+(?:{tlds})'
-                           rf'(?!{label})', re.I),
+                           rf'(?![0-9a-z])', re.I),
                 table,
-                re.compile(rf'{sep}(?:{tlds})(?!{label})', re.I))
+                re.compile(rf'{sep}(?:{tlds})(?![0-9a-z])', re.I))
 
     def _reversed_domains(self):
         """The domains the map knows written label by label from the
         top-level domain, as a Java package or an iSCSI name writes them:
         'com.ellingson' for 'ellingson.com', real to fake in lower case,
-        and a pattern for them; None for the pattern where there are none.
+        and a pattern for one of their top-level domains where a label
+        starts, before another; None for the pattern where there are none.
+        The domains are looked up, not matched, as a pattern of them all
+        would take longer on each line with each domain the map knows.
+        And a pattern for a run of labels from where such a domain starts,
+        no longer than the longest of them, as a run of thousands would
+        otherwise be read again from each label of it.
 
-        :rtype: ``tuple``, ``(re.Pattern, dict)``
+        :rtype: ``tuple``, ``(re.Pattern, dict, re.Pattern)``
         """
         return self.lookup_table('reversed', self._reversed_table)
 
     def _reversed_table(self):
         table = {}
         for dname, tlds in self._domain_tlds.items():
-            for tld in tlds:
+            for tld in filter(None, tlds):
                 fake = self.dataset.get(f"{dname}.{tld}")
                 if fake is not None:
                     table['.'.join(reversed(f"{dname}.{tld}".split('.')))] = \
                         '.'.join(reversed(fake.split('.')))
         if not table:
-            return None, table
-        names = '|'.join(map(re.escape, sorted(table, key=len, reverse=True)))
-        return re.compile(rf'(?<![0-9a-z-])(?:{names})(?![0-9a-z-])',
-                          re.I), table
+            return None, table, None
+        tlds = '|'.join(sorted({re.escape(name.split('.', 1)[0])
+                                for name in table}))
+        most = max(name.count('.') for name in table)
+        return (re.compile(rf'(?<![0-9a-z-])(?:{tlds})\.[0-9a-z-]', re.I),
+                table,
+                re.compile(rf'[0-9a-z-]{{1,63}}(?:\.[0-9a-z-]{{1,63}})'
+                           rf'{{0,{most}}}', re.I))
 
     def underscore_names(self):
         """A pattern for the names the map knows that hold a '_', as
@@ -574,6 +956,11 @@ class SoSHostnameMap(SoSMap):
     _fqdn_value_re = re.compile(
         rf'^(host\d+|unknown|{"|".join(map(re.escape, skip_keys))})'
         r'\.(obfuscateddomain\d+)\.([^.]+)$')
+    # the value of a name under a host's name, as 'zeuss.gibson.ellingson.com'
+    # gives, or 'zeuss.gibson.lan' under a domain of one label, which its
+    # value writes as it is
+    _nested_value_re = re.compile(
+        r'^(host\d+)\.(?:host\d+\.)+(obfuscateddomain\d+\.)?[^.]+$')
     _filename_prefix_re = re.compile(
         rf'^(?:{"|".join(map(re.escape, filename_prefixes))})[-_.]'
         r'(?=[a-z0-9])', re.I)
@@ -581,8 +968,12 @@ class SoSHostnameMap(SoSMap):
     def load_config(self, entries, section=None):
         """Rebuild the hosts, domains, top-level domains and counters from the
         mapping file section, so that names under a loaded domain are found
-        and the counters continue where the file left them.
+        and the counters continue where the file left them. A short name
+        the map already replaces wherever it stands, see
+        ``_named_elsewhere()``, stays so when another run's section is
+        folded in, see ``fold_in()``.
         """
+        released = self._under_labels_only() - self._label_held
         for label in (section or {}).get('single_labels', []):
             self.add_domain(label)
         for item, value in entries.items():
@@ -592,16 +983,37 @@ class SoSHostnameMap(SoSMap):
         # name back, see add_item()
         self._held = {short for short in self.hosts
                       if short not in self._lowered}
+        self._label_held = self._under_labels_only() - released - set(
+            (section or {}).get('named_under_label', []))
         self.set_initial_counts()
 
     def export_section(self):
         """The section, with the domains of one label the map holds, which
         no entry gives: those of the names under them are their hosts'.
+        And with the short names of such names that more than those gave,
+        see ``_named_elsewhere()``: two runs' sections are merged by
+        joining these, so that one named so in either is in both.
         """
         section = super().export_section()
         if self._single_labels:
             section['single_labels'] = sorted(self._single_labels)
+        ramon = self._under_labels_only() - self._label_held
+        if ramon:
+            section['named_under_label'] = sorted(ramon)
         return section
+
+    def _under_labels_only(self):
+        """The short names the map holds whose names it holds are all
+        under a domain of one label, as 'razorblade' of 'razorblade.lan'.
+        """
+        under = {}
+        for key in self._lowered:
+            labels = key.split('.')
+            if len(labels) > 1:
+                under[labels[0]] = under.get(labels[0], True) and \
+                    len(labels) == 2 and labels[1] in self._single_labels
+        return {short for short, only in under.items()
+                if only and short in self._lowered}
 
     def _learn_entry(self, item, value):
         labels = item.split('.')
@@ -627,6 +1039,13 @@ class SoSHostnameMap(SoSMap):
                 self.hosts[labels[0]] = match.group(1)
             self._learn_domain('.'.join(labels[1:-1]), labels[-1],
                                match.group(2))
+            return
+        match = self._nested_value_re.match(value)
+        if match and (match.group(2) or value.endswith(f".{labels[-1]}")):
+            # its host's short name, which may have no key of its own, as
+            # one an audit record names is held back, see add_item(): the
+            # next host would take its value again
+            self.hosts[labels[0]] = match.group(1)
 
     def _learn_domain(self, dname, tld, ob_domain):
         self._domains[dname] = ob_domain
@@ -649,24 +1068,76 @@ class SoSHostnameMap(SoSMap):
         if dom_max is not None:
             self.domain_count = max(self.domain_count, dom_max + 1)
 
+    def fold_in(self, section):
+        """As ``SoSMap.fold_in()``. While the map is frozen, as in pass
+        two, no name is taken for a host's for being under a domain another
+        run committed since the last pass one started, see
+        ``scan_starts()``, though the names it gives are looked up: pass
+        two takes no more than the pass one before it took. Allocation
+        takes them, as a later pass one does.
+        """
+        bogaert = self._domain_pairs()
+        gained = super().fold_in(section)
+        self._folded.update(self._domain_pairs() - bogaert)
+        return gained
+
+    def scan_starts(self):
+        """Take names under the domains folded in so far as under any
+        other: the pass one starting now runs with them, see ``fold_in()``.
+        With several archives in flight, one's pass one may take another's
+        domains so early; that one's pass two then counts the names its
+        pass one did not find as misses, and is never silent.
+        """
+        self._folded.clear()
+
+    def _domain_pairs(self):
+        """Each loaded domain with each top-level domain it was seen with,
+        and each domain of one label."""
+        return {(dname, tld) for dname, tlds in self._domain_tlds.items()
+                for tld in tlds} | self._single_labels
+
+    def _loaded(self, dname, tld):
+        """Whether names under ``dname`` with ``tld`` are a host's."""
+        return tld in self._domain_tlds.get(dname, ()) and \
+            not self._folded_out((dname, tld))
+
+    def _folded_out(self, domain):
+        """Whether ``domain``, as ``_domain_pairs()`` holds it, is one
+        another run committed that the frozen map takes no name under,
+        see ``fold_in()``."""
+        return self._frozen and domain in self._folded
+
     def domain_name_in_loaded_domains(self, domain):
         """Check if a potential domain is in one of the domains we've loaded
         and should be obfuscated
         """
-        if domain in self._domains:
+        if domain in self._domains and \
+                any(self._loaded(domain, tld)
+                    for tld in self._domain_tlds.get(domain, ())):
             return True
         if '.' not in domain:
             # don't block on host's shortname
             return domain in self.hosts
+        labels = domain.split('.')
+        if any(self._bare_domain('.'.join(labels[start:]))
+               for start in range(1, len(labels) - 1)):
+            return True
         return self._under_loaded_domain(domain)
+
+    def _bare_domain(self, name):
+        """Whether ``name``, in lower case, is a loaded domain of more than
+        one label written without its top-level domain, as 'lab.example'
+        of a loaded 'lab.example.com'."""
+        return '.' in name and name in self._domains and any(
+            self._loaded(name, tld) for tld in self._domain_tlds.get(name, ()))
 
     def _under_single_label(self, labels, tld):
         """Whether the name of ``labels`` then ``tld``, in lower case, is
         under a loaded domain of one label, see ``add_domain()``, and not
         under a vendor's. 'www.lan' names no host.
         """
-        if tld not in self._single_labels or not labels or \
-                not all(labels):
+        if tld not in self._single_labels or self._folded_out(tld) or \
+                not labels or not all(labels):
             return False
         if len(labels) == 1 and labels[0] in self.skip_keys:
             return False
@@ -687,6 +1158,19 @@ class SoSHostnameMap(SoSMap):
         labels = lowered.split('.')
         return self._under_single_label(labels[:-1], labels[-1])
 
+    def domains_after(self, cut):
+        """The loaded domains, in lower case, that ``cut`` is the start of
+        and that are longer than it, as a field cut short gives a domain's
+        start, '.ellingson' of 'ellingson.com'.
+
+        :rtype: ``list``
+        """
+        cut = cut.lower()
+        return [f"{dname}.{tld}" for dname, tlds in self._domain_tlds.items()
+                for tld in tlds if f"{dname}.{tld}".startswith(cut) and
+                len(dname) + len(tld) + 1 > len(cut) and
+                self._loaded(dname, tld)]
+
     def _under_loaded_domain(self, name, single=True):
         """Check if ``name``, in lower case, is a loaded domain or a name
         under one, or, if ``single``, a name under a domain of one label.
@@ -702,7 +1186,7 @@ class SoSHostnameMap(SoSMap):
         tld = labels.pop()
         if single and self._under_single_label(labels, tld):
             return True
-        return any(tld in self._domain_tlds.get('.'.join(labels[start:]), ())
+        return any(self._loaded('.'.join(labels[start:]), tld)
                    for start in range(len(labels)))
 
     @staticmethod
@@ -820,21 +1304,31 @@ class SoSHostnameMap(SoSMap):
         return prefix + super().get(item) + rest + suffix
 
     def real_forms(self, item):
-        # the name, and the short name it makes a key of
+        # the name, the short name it makes a key of, and the domain that
+        # a name under one makes a key of, see sanitize_item()
         item = item.lower()
-        return (item, item.split('.')[0])
+        short, _, rest = item.partition('.')
+        return (item, short, rest) if '.' in rest else (item, short)
 
     def sanitize_item(self, item):
         host = item.split('.')
         if len(host) == 1:
             # we have a shortname for a host
             return self.sanitize_short_name(host[0].lower())
-        if len(host) == 2 and not self._loading_domain and \
+        if not self._loading_domain and self._bare_domain(item.lower()):
+            ob_item = self._domains[item.lower()]
+        elif len(host) == 2 and not self._loading_domain and \
                 host[1].lower() in self._single_labels and \
                 host[0].lower() not in self._domains:
-            # a host under a domain of one label, as 'razorblade.lan'
+            # a host under a domain of one label, as 'razorblade.lan',
+            # whose short name is kept as a word until more than such
+            # names give it, see _named_elsewhere()
             if len(host[0]) > 2:
-                ob_item = self.sanitize_short_name(host[0].lower())
+                self._under_label = True
+                try:
+                    ob_item = self.sanitize_short_name(host[0].lower())
+                finally:
+                    self._under_label = False
             else:
                 ob_item = 'unknown'
             ob_item = f"{ob_item}.{host[1].lower()}"
@@ -870,7 +1364,10 @@ class SoSHostnameMap(SoSMap):
                     # don't obfuscate short strings that are likely to throw
                     # off obfuscation of unrelated bits and paths
                     ob_hostname = 'unknown'
-                ob_domain = self.sanitize_domain(domain)
+                if self._bare_domain(rest.lower()):
+                    ob_domain = self._domains[rest.lower()]
+                else:
+                    ob_domain = self.sanitize_domain(domain)
                 ob_item = '.'.join([ob_hostname, ob_domain])
         if all(h.isupper() for h in host):
             ob_item = ob_item.upper()
@@ -889,6 +1386,8 @@ class SoSHostnameMap(SoSMap):
         if not hostname or hostname in self.skip_keys:
             return hostname
         if hostname in self.dataset:
+            if not self._under_label:
+                self._named_elsewhere(hostname)
             return self.dataset[hostname]
         # a host an audit record or a mapping file's name gave its value
         ob_host = self.hosts.get(hostname)
@@ -917,7 +1416,7 @@ class SoSHostnameMap(SoSMap):
                 return '.'.join(domain)
         top_domain = domain[-1].lower()
         dname = '.'.join(domain[0:-1]).lower()
-        ob_domain = self._new_obfuscated_domain(dname)
+        ob_domain = self._new_obfuscated_domain(dname, top_domain)
         self._domain_tlds.setdefault(dname, set()).add(top_domain)
         ob_domain = '.'.join([ob_domain, top_domain])
         if '.'.join(domain) not in self.dataset:
@@ -926,10 +1425,17 @@ class SoSHostnameMap(SoSMap):
             self.insert_to_dataset('.'.join(domain), ob_domain)
         return ob_domain
 
-    def _new_obfuscated_domain(self, dname):
-        """Generate an obfuscated domain for each subdomain name given
+    def _new_obfuscated_domain(self, dname, top_domain):
+        """Generate an obfuscated domain for each subdomain name given: for
+        one new to the map, the next that is free under ``top_domain``, see
+        ``value_free()``
         """
         if dname not in self._domains:
+            while not self.value_free(
+                    f"obfuscateddomain{self.domain_count}.{top_domain}"):
+                # a real domain has this very name, as in a report an
+                # older release cleaned
+                self.domain_count += 1
             self._domains[dname] = f"obfuscateddomain{self.domain_count}"
             self.domain_count += 1
         return self._domains[dname]

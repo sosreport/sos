@@ -118,6 +118,13 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
         self.networks = {}        # real IPv6Network -> ObfuscatedIPv6Network
         self._net_index = {}      # prefixlen -> {real net int -> network}
         self._hosts = {}          # compressed real host -> fake host str
+        # the low 24 bits of a host's address -> the address, as a number,
+        # and the value of the lowest such host, see _solicited_value()
+        self._solicited_hosts = {}
+        # compressed real solicited-node group -> fake group str, and the
+        # low 24 bits of the next group a counter gives, see _group_value()
+        self._groups = {}
+        self._group_cursor = SOLICITED_BITS
         # the fake side of the allocator: sorted (start, end) integer pairs
         # for every fake network and both single-address blocks
         self._occupied = []
@@ -204,8 +211,9 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
         """
         addr = ipaddress.IPv6Interface(item)
         if '/' not in item:
-            return self._solicited_value(addr.ip) or \
-                self._sanitize_host(addr.ip)
+            if addr.ip in SOLICITED:
+                return self._group_value(addr.ip)
+            return self._sanitize_host(addr.ip)
         network = addr.network
         if network.prefixlen > 127 or \
                 network.prefixlen <= UNCHANGED_PREFIXLEN:
@@ -233,21 +241,59 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
     def _solicited_value(self, ip):
         """The value of the solicited-node group ``ip`` of a host the map
         knows, one whose address ends in the same 24 bits: the group of the
-        host's value. None for any other address, and for a group whose
-        value would not be free.
+        host's value, of the lowest such host where there are several, so
+        that the map loaded from the file gives the value the map written
+        gave. None for any other address, and for a group whose value
+        would not be free.
         """
         if ip not in SOLICITED:
             return None
-        felly = int(ip) & SOLICITED_BITS
-        for real, fake in self._hosts.items():
-            host = ipaddress.IPv6Address(real)
-            if int(host) & SOLICITED_BITS == felly and not host.is_multicast:
-                value = ipaddress.IPv6Address(
-                    int(SOLICITED.network_address)
-                    | int(ipaddress.IPv6Address(fake)) & SOLICITED_BITS)
-                return value.compressed if self.value_free(str(value)) \
-                    else None
-        return None
+        felly = self._solicited_hosts.get(int(ip) & SOLICITED_BITS)
+        if felly is None:
+            return None
+        fake = felly[1]
+        value = ipaddress.IPv6Address(
+            int(SOLICITED.network_address)
+            | int(ipaddress.IPv6Address(fake)) & SOLICITED_BITS)
+        return value.compressed if self.value_free(str(value)) else None
+
+    def _group_value(self, ip):
+        """The value of the solicited-node group ``ip``: the group of its
+        host's value, see ``_solicited_value()``, or for a group of no host
+        the map knows, as of a link-local address, which it leaves as it
+        is, the next group a counter gives. The counter counts down from
+        the last group, so that it takes none a fake host's group would
+        be: hosts count up from their network's address.
+
+        :raises IPv6PoolExhausted: when the counter has no group left
+        """
+        fake = self._groups.get(ip.compressed)
+        if fake is None:
+            fake = self._solicited_value(ip)
+        while fake is None:
+            if self._group_cursor < 0:
+                raise IPv6PoolExhausted("no solicited-node group is left")
+            group = ipaddress.IPv6Address(
+                int(SOLICITED.network_address) | self._group_cursor)
+            self._group_cursor -= 1
+            if self.value_free(group.compressed):
+                fake = group.compressed
+        self._groups[ip.compressed] = fake
+        return fake
+
+    def taken_as_fake(self, item):
+        """As ``SoSMap.taken_as_fake()``, and a solicited-node group that
+        ends in the low 24 bits of a fake host's address is taken for the
+        group of that host's value, as a report cleaned before holds it.
+        """
+        if super().taken_as_fake(item):
+            return True
+        if self.values_real is not False or not solicited_node(item):
+            return False
+        ends = self.lookup_table('host_ends', lambda: {
+            int(ipaddress.IPv6Address(fake)) & SOLICITED_BITS
+            for fake in self._hosts.values()})
+        return int(ipaddress.IPv6Address(item)) & SOLICITED_BITS in ends
 
     def known(self, item):
         if self.ignore_item(item):
@@ -274,8 +320,9 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
 
     def _known_host(self, ip):
         key = ip.compressed
-        if key in self._hosts:
-            return self._hosts[key]
+        for held in (self._hosts, self._groups):
+            if key in held:
+                return held[key]
         return self.dataset.get(key)
 
     def _host_in(self, net, ip):
@@ -289,8 +336,23 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
             else:
                 fake = self._allocate_host(net, ip)
             net.hosts[ip.compressed] = fake
-            self._hosts[ip.compressed] = fake
+            self._add_host(ip.compressed, fake)
         return fake
+
+    def _add_host(self, host, fake):
+        """Hold ``fake``, the value of the address ``host``, compressed,
+        as a host's, and index it by its low 24 bits, see
+        ``_solicited_value()``: a lookup there scanned every host the map
+        holds, once for each group, while the run held the mapping file.
+        """
+        self._hosts[host] = fake
+        address = ipaddress.IPv6Address(host)
+        if address.is_multicast:
+            return
+        bits = int(address) & SOLICITED_BITS
+        lowest = self._solicited_hosts.get(bits)
+        if lowest is None or int(address) <= lowest[0]:
+            self._solicited_hosts[bits] = (int(address), fake)
 
     def _allocate_host(self, net, ip):
         """The real network address maps to the fake one; every other host
@@ -491,12 +553,16 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
         result does not depend on the order the entries are read in.
 
         Each key of ``entries`` is a real network, each value its obfuscated
-        network and the hosts seen inside it.
+        network and the hosts seen inside it, or a real solicited-node
+        group, each value its fake group.
         """
         self.fallback = list(dict.fromkeys(
             self.fallback + list((section or {}).get('fallback', []))))
         fallen = set(self.fallback)
         for network, entry in entries.items():
+            if isinstance(entry, str):
+                self._load_group(network, entry)
+                continue
             real = ipaddress.IPv6Network(network)
             fake_int = int(ipaddress.IPv6Interface(entry['obfuscated']).ip)
             self._note_real(network)
@@ -509,7 +575,7 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
                     # held from an earlier load, or given by the run
                     continue
                 net.hosts[host] = fake_host
-                self._hosts[host] = fake_host
+                self._add_host(host, fake_host)
                 self.insert_to_dataset(host, fake_host)
                 fake = int(ipaddress.IPv6Address(fake_host))
                 if not net.fallen and \
@@ -531,6 +597,22 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
             cursor = ((net.fake_int - net.prefix) >> (128 - net.prefixlen)) + 1
             self._net_cursor[key] = max(self._net_cursor.get(key, 1), cursor)
 
+    def _load_group(self, real, fake):
+        """Take in a loaded solicited-node group and its fake group. The
+        counter goes on past the groups it gave as it gives them, skipping
+        each value it meets that is not free.
+
+        :raises ValueError: if either is not a solicited-node group
+        """
+        group = ipaddress.IPv6Address(real)
+        kamosi = ipaddress.IPv6Address(fake)
+        if group not in SOLICITED or kamosi not in SOLICITED:
+            raise ValueError(f"'{real}': '{fake}' is no solicited-node "
+                             f"group entry")
+        if group.compressed not in self._groups:
+            self._groups[group.compressed] = kamosi.compressed
+            self.insert_to_dataset(group.compressed, kamosi.compressed)
+
     def _load_network(self, real, fake_int, fallen):
         """Take in a loaded network the map does not hold, and occupy its
         fake range.
@@ -549,9 +631,14 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
 
     def new_entries(self, entries):
         """Each network entry whose network or one of whose hosts the map
-        does not hold with the value the entry gives it."""
+        does not hold with the value the entry gives it, and each group
+        entry whose group it does not hold so."""
         new = {}
         for network, entry in entries.items():
+            if isinstance(entry, str):
+                if self._groups.get(network) != entry:
+                    new[network] = entry
+                continue
             if not isinstance(entry, dict) or \
                     not isinstance(entry.get('hosts'), dict) or \
                     network not in self.dataset or \
@@ -597,6 +684,9 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
                 'hosts': {host: fake for host, fake in net.hosts.items()
                           if host != fake},
             }
+        for group, fake in self._groups.items():
+            ipaddress.IPv6Address(fake)
+            entries[group] = fake
         return entries
 
     def export_section(self):

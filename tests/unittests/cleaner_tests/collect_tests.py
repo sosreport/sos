@@ -27,16 +27,19 @@ from unittest import mock
 import sos.cleaner.engine.collect
 import sos.utilities
 from sos.cleaner import SoSCleaner
+from sos.cleaner.mapfile import MapFile
 from sos.cleaner.exceptions import CleanerFatalError
 from sos.cleaner.archives import extract_archive
 from sos.cleaner.engine.collect import CollectScan
 from sos.cleaner.engine import FileEngine
+from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.archives.sos import (SoSReportArchive, SoSReportDirectory,
                                       SoSCollectorArchive,
                                       SoSCollectorDirectory)
 from sos.cleaner.engine.pipeline import ArchivePipeline, ArchiveRun
 from sos.cleaner.engine.workers import Step, WorkerPool
-from tests.unittests.cleaner_tests.cleaner_utils import (_in_place_cleaner,
+from tests.unittests.cleaner_tests.cleaner_utils import (_commit,
+                                                         _in_place_cleaner,
                                                          _warn_then_return,
                                                          _write_tree)
 
@@ -553,6 +556,22 @@ class NodePipelineTests(unittest.TestCase):
 
     def _no_children_left(self):
         self.assertEqual(multiprocessing.active_children(), [])
+
+    def test_pass_one_starts_with_the_maps_as_they_are(self):
+        # as for one report, see DryRunTests
+        workdir = self._workdir()
+        cleaner = self._cleaner(workdir, nodes=self.FEW)
+        with open(join(cleaner.opts.target, 'sos_logs/sos.log'), 'a',
+                  encoding='utf-8') as f:
+            f.write('mail to ops@initech.co.uk\n')
+        other = SoSHostnameMap()
+        other.add_domain('initech.com')
+        _commit(MapFile(cleaner.opts.map_file),
+                {'hostname_map': other.export_section()})
+        _, tarballs = cleaner.execute()
+        cleaner.finalize()
+        self.assertIn(f"mail to ops@{other.known('initech')}.co.uk\n",
+                      self._written(cleaner, tarballs)[2])
 
     def test_overlap_writes_what_one_node_at_a_time_writes(self):
         runs = {}

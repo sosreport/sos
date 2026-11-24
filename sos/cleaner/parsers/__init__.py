@@ -138,6 +138,10 @@ class SoSCleanerParser():
     # whether the map replaces the owner and group names of archive
     # members, see SoSCleaner.owner_name()
     cleans_owner_names = False
+    # whether the map's items are replaced whole, as a user name or a
+    # keyword is, by a parser that runs after another whose items they
+    # hold, see SoSMap.heed_whole_words()
+    whole_words = False
 
     def __init__(self, config, skip_cleaning_files=[],
                  strict_tokenisation=False):
@@ -395,6 +399,16 @@ class SoSCleanerParser():
         i = bisect.bisect_right(written, (start, math.inf)) - 1
         return i >= 0 and end <= written[i][1]
 
+    def _overlaps_written(self, start, end):
+        """Whether any of ``start`` to ``end`` of the line being parsed
+        lies in a value the parser wrote in it, see ``_is_written()``.
+        """
+        written = self._written
+        if not written:
+            return False
+        i = bisect.bisect_left(written, (end, -1)) - 1
+        return i >= 0 and written[i][1] > start
+
     def _put_values(self, line, found):
         """``line`` with the value of each ``(start, end, value)`` of
         ``found`` written in place of what stands there; of two that
@@ -438,8 +452,9 @@ class SoSCleanerParser():
         value = self.mapping.get_known(item)
         if value.lower() == item:
             return line, 0
-        return self._put_values(line, [(match.start(), match.end(), value)
-                                       for match in reg.finditer(line)])
+        return self._put_values(line, self.mapping.outside_whole_words(
+            line, [(match.start(), match.end(), value)
+                   for match in reg.finditer(line)]))
 
     def _parse_line_with_compiled_regexes(self, line, tokens=None):
         """Check the provided line against known items we have encountered
@@ -505,7 +520,8 @@ class SoSCleanerParser():
                         all(end <= taken[0] or start >= taken[1]
                             for taken in spans):
                     spans.append((start, end, value))
-        return self._put_values(line, spans)
+        return self._put_values(
+            line, self.mapping.outside_whole_words(line, spans))
 
     def _parse_line(self, line):
         """Check the provided line against the parser regex patterns to try

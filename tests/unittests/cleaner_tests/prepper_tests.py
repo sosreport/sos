@@ -17,6 +17,7 @@ from unittest import mock
 from sos.cleaner.engine.context import RunOptions
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
 from sos.cleaner.parsers.username_parser import SoSUsernameParser
+from sos.cleaner.finders.cut_login_names import CutLoginNames
 from sos.cleaner.finders.cut_user_names import CutUserNames
 from sos.cleaner.preppers import SoSPrepper
 from sos.cleaner.preppers.hostname import HostnamePrepper
@@ -106,18 +107,20 @@ class PrepperTests(unittest.TestCase):
             'etc/hostname': 'plague01.ellingson.example\n',
         })
         self.assertEqual(prepper.local_hostnames,
-                         ['plague01', 'plague01.ellingson.example'])
+                         ['plague01', 'ellingson.example',
+                          'plague01.ellingson.example'])
         self.assertEqual(items, prepper.local_hostnames)
         # the first to be seeded, so the first to be numbered
         self.assertEqual(prepper.sort_items('hostname', items + ['acid']),
-                         ['plague01', 'plague01.ellingson.example', 'acid'])
+                         ['plague01', 'ellingson.example',
+                          'plague01.ellingson.example', 'acid'])
 
     def test_own_name_sources_are_read_as_one_name(self):
         for content, names in (
                 ('gibson.ellingson.example\n',
-                 ['gibson', 'gibson.ellingson.example']),
-                ('gibson.ellingson.example.', ['gibson',
-                                               'gibson.ellingson.example']),
+                 ['gibson', 'ellingson.example', 'gibson.ellingson.example']),
+                ('gibson.ellingson.example.',
+                 ['gibson', 'ellingson.example', 'gibson.ellingson.example']),
                 ('gibson\n', ['gibson']),
                 ('localhost\n', []),
                 ('localhost.localdomain\n', []),
@@ -129,20 +132,33 @@ class PrepperTests(unittest.TestCase):
                 self.assertEqual(items, names)
                 self.assertEqual(prepper.local_hostnames, names)
 
-    def test_own_domain_under_a_country_second_level(self):
-        for name, domain in (
-                ('web01.lon.acme.co.uk', 'acme.co.uk'),
-                ('db.ellingson.com.au', 'ellingson.com.au'),
-                ('web01.lon.gibson.example', 'gibson.example'),
-                ('a.b.c.razor.de', 'razor.de')):
+    def test_own_domain_is_loaded_whole_for_its_label(self):
+        # with no search domain, as systemd-resolved writes 'search .'. A
+        # domain under a country's second level is loaded whole, so that
+        # co.uk is never a domain of its own
+        for name, domain in (('gibson.ellingson.com', 'ellingson.com'),
+                             ('web01.lon.acme.co.uk', 'acme.co.uk'),
+                             ('db.ellingson.com.au', 'ellingson.com.au'),
+                             ('web01.lon.gibson.example', 'gibson.example'),
+                             ('a.b.c.razor.de', 'razor.de'),
+                             ('gibson.co.uk', None),
+                             ('laptop.redhat.com', None)):
             with self.subTest(name=name):
-                prepper, items = self._host_items(
-                    {'sos_commands/host/hostname_-f': name})
-                self.assertEqual(items,
-                                 [name.split('.', maxsplit=1)[0], domain,
-                                  name])
-                # loaded whole, so co.uk is never a domain of its own
-                self.assertIn(domain, prepper.domains['hostname'])
+                prepper, items = self._host_items({
+                    'sos_commands/host/hostname_-f': name,
+                    'etc/resolv.conf': 'nameserver 127.0.0.53\nsearch .\n'})
+                self.assertEqual(
+                    items, [name.split('.', maxsplit=1)[0]] +
+                    ([domain] if domain else []) + [name])
+                self.assertEqual(domain in prepper.domains['hostname'],
+                                 domain is not None)
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add_domain('ellingson.com')
+        parser.mapping.add('gibson.ellingson.com')
+        parser.generate_item_regexes()
+        org = parser.mapping.get('ellingson')
+        self.assertEqual(parser.parse_line('ellingson.repo')[0],
+                         f"{org}.repo")
 
     def test_hosts_file_gives_the_names_of_real_hosts(self):
         _, items = self._host_items({'etc/hosts': (
@@ -174,6 +190,24 @@ class PrepperTests(unittest.TestCase):
             'plague01.ellingson.example', 'plague01', 'nikon', 'cereal',
             'joey.ellingson.example', 'joey', 'phreak', 'razor',
             'crashpad.lan', 'crashpad'])
+
+    def test_a_name_with_a_trailing_dot_is_given_without_it(self):
+        _, items = self._host_items({
+            'etc/hosts': '10.77.1.11 razor.ellingson.com. razor\n'
+                         '10.77.1.12 pbx.lan.\n',
+            'etc/ipa/default.conf':
+                '[global]\nserver = ipa01.ellingson.com.\n',
+            'etc/rhsm/rhsm.conf': '[server]\nhostname = sat.ellingson.com.\n',
+        })
+        for name in ('razor.ellingson.com', 'pbx.lan', 'pbx',
+                     'ipa01.ellingson.com', 'sat.ellingson.com'):
+            self.assertIn(name, items)
+        self.assertEqual([item for item in items if item.endswith('.')], [])
+        # an OpenShift service's name is none, with the dot as without it
+        _, items = self._host_items({
+            'etc/hosts': '172.30.12.34 image-registry.openshift-image-'
+                         'registry.svc.cluster.local. registry.svc.\n'})
+        self.assertEqual([item for item in items if 'registry' in item], [])
 
     def test_hostname_prepper_etc_hosts_short_name_obfuscated(self):
         """Verify that short hostnames added from /etc/hosts are actually
@@ -1098,6 +1132,15 @@ class PrepSourceReadingTests(unittest.TestCase):
         self.assertIn('cerealkiller', items)
         self.assertIn('acidburn', items)
 
+    def test_a_session_last_names_no_user_for_is_no_name(self):
+        line = ':0  :0  Sun Nov 15 10:01 - 10:02  (00:01)'
+        prepper = UsernamePrepper(SoSOptions(usernames=[]))
+        items = prepper.get_items_for_map('username', PrepperTests._report({
+            'sos_commands/login/last': f"(unknown {line}\nzerocool {line}\n",
+            'sos_commands/login/last_-F': f"(unknown {line}\n",
+        }))
+        self.assertEqual(sorted(items), ['zerocool'])
+
     def test_a_name_older_last_cuts_short_is_the_cut_form_of_its_name(self):
         line = 'pts/0  10.0.0.5  Sun Nov 15 10:01:02 2026   still logged in'
         prepper = UsernamePrepper(SoSOptions(usernames=[]))
@@ -1190,11 +1233,18 @@ class PrepSourceReadingTests(unittest.TestCase):
         crash, phreak = get('CrashOverride'), get('phantom_phreak')
         line = ('crashov+  1234  0.0 bash; crashove pts/0; phantom+ 99; '
                 'phantom_ pts/1 phantom_phreak')
-        with parser.cleaning_file('sos_commands/process/ps_auxwwwm'):
+        with parser.cleaning_file('sos_commands/login/w'):
             self.assertEqual(
                 parser.parse_line(line)[0],
                 f"{crash}  1234  0.0 bash; {crash} pts/0; {phreak} 99; "
                 f"{phreak} pts/1 {phreak}")
+        # ps writes a name of eight characters whole, so there the first
+        # eight of a longer one are none
+        with parser.cleaning_file('sos_commands/process/ps_auxwwwm'):
+            self.assertEqual(
+                parser.parse_line(line)[0],
+                f"{crash}  1234  0.0 bash; crashove pts/0; {phreak} 99; "
+                f"phantom_ pts/1 {phreak}")
             # a name of its own keeps its value, and a form two names are
             # cut short to is left as written
             self.assertEqual(
@@ -1210,25 +1260,37 @@ class PrepSourceReadingTests(unittest.TestCase):
                          f"phantom+ 99; phantom_ pts/1 {phreak}")
         self.assertEqual(parser.parse_string_for_keys('etc/crashove/x'),
                          'etc/crashove/x')
+        # nor is one a name sos keeps, as what the OS calls itself, in w
+        parser.mapping.keep({'opensuse'})
+        parser.mapping.add('opensuse-adm')
+        parser.generate_item_regexes()
+        with parser.cleaning_file('sos_commands/login/w'):
+            self.assertEqual(parser.parse_line('opensuse pts/0 x')[0],
+                             'opensuse pts/0 x')
+            self.assertEqual(parser.parse_line('opensus+ pts/0 x')[0],
+                             f"{get('opensuse-adm')} pts/0 x")
 
     def test_names_are_cut_short_in_the_tables_of_processes_and_logins(self):
-        match = CutUserNames.files.match
-        for path in ('sos_commands/process/ps_auxwwwm',
+        processes = ('sos_commands/process/ps_auxwwwm',
                      'sos_commands/process/ps_axo_pid_ppid_user',
                      'sos_commands/process/iotop_-b_-o',
                      'sos_commands/process/pidstat_-tl',
                      'sos_commands/kvm/top_-b_-d_1_-n_5',
-                     'sos_commands/selinux/ps_auxZww',
-                     'sos_commands/login/w', 'sos_commands/login/who_-a',
-                     'sos_commands/login/last', 'sos_commands/login/last_-F'):
-            self.assertTrue(match(path), path)
-        for path in ('sos_commands/login/lastlog',
-                     'sos_commands/login/lslogins', 'etc/passwd',
-                     'var/log/secure', 'sos_commands/login/wtmp', 'ps',
-                     'sos_commands/podman/podman_ps',
-                     'sos_commands/process/pstree_-lp',
-                     'sos_commands/ceph_mon/ceph/ps_x'):
-            self.assertFalse(match(path), path)
+                     'sos_commands/selinux/ps_auxZww')
+        logins = ('sos_commands/login/w', 'sos_commands/login/who_-a',
+                  'sos_commands/login/last', 'sos_commands/login/last_-F')
+        for cls, paths in ((CutUserNames, processes),
+                           (CutLoginNames, logins)):
+            for path in processes + logins:
+                self.assertEqual(bool(cls.files.match(path)),
+                                 path in paths, (cls, path))
+            for path in ('sos_commands/login/lastlog',
+                         'sos_commands/login/lslogins', 'etc/passwd',
+                         'var/log/secure', 'sos_commands/login/wtmp', 'ps',
+                         'sos_commands/podman/podman_ps',
+                         'sos_commands/process/pstree_-lp',
+                         'sos_commands/ceph_mon/ceph/ps_x'):
+                self.assertFalse(cls.files.match(path), path)
 
     def test_tarball_cut_short_gives_no_content(self):
         with tempfile.TemporaryDirectory() as workdir:

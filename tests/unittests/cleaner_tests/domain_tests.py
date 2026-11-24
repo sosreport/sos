@@ -15,8 +15,9 @@ from unittest import mock
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
-from sos.cleaner.engine.scan import ScanResult
+from sos.cleaner.engine.scan import ScanResult, module_words_in
 from sos.cleaner.preppers.hostname import HostnamePrepper
+from sos.cleaner.engine.rounds import AllocationRounds
 from sos.options import SoSOptions
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _in_place_cleaner,
@@ -87,6 +88,20 @@ class WildcardDomainTests(_ArchiveFixture, unittest.TestCase):
         self.assertRegex(held, r'^host\d+\.obfuscateddomain\d+\.com$')
         self.assertIn(f"DNS:*.{held},", ' '.join(written))
         self.assertIn(f"domain: {held}", written)
+
+    def test_a_host_kind_gives_way_to_any_but_a_yielding_one(self):
+        name = 'apps.home'
+        for label, kinds, kind in (
+                ('wildcard first', ('wildcard', 'host'), 'wildcard'),
+                ('wildcard last', ('host', 'wildcard'), 'wildcard'),
+                ('audit first', ('audit', 'host'), 'host'),
+                ('audit last', ('host', 'audit'), 'host'),
+                ('plain last', ('host', None), 'host')):
+            result = ScanResult()
+            for num, each in enumerate(kinds):
+                result.add('hostname_map', name, ('a', num, 0), each)
+            with self.subTest(label):
+                self.assertEqual(result.kind('hostname_map', name), kind)
 
     def test_an_audit_kind_is_kept_only_while_no_match_is_plain(self):
         name = 'static.88.99.1.2.clients.example.net'
@@ -237,7 +252,8 @@ class DomainPathTests(unittest.TestCase):
         # no name made of what follows the first two letters
         self.assertLessEqual(full, set(parser.mapping.dataset))
         self.assertLessEqual(set(parser.mapping.dataset),
-                             full | set(names) | {'ellingson.example.com'})
+                             full | set(names) |
+                             {'ellingson.example.com', 'example'})
 
     def test_a_name_after_a_literal_percent_starts_after_it(self):
         parser = SoSHostnameParser(config={})
@@ -340,6 +356,310 @@ class DomainPathTests(unittest.TestCase):
                          names.get('acidburn.example.com').upper())
 
 
+class OrganizationLabelTests(unittest.TestCase):
+    """The label of the organization a loaded domain is registered by, as
+    'quintarra' of 'lab.quintarra.net', is replaced where it stands alone"""
+
+    def test_the_label_is_replaced_where_it_names_the_domain(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add_domain('lab.quintarra.net')
+        parser.mapping.add_domain('quintarra.net')
+        parser.mapping.add_domain('core.net')
+        parser.generate_item_regexes()
+        # with the first label of the first domain's value
+        org = parser.mapping.get('lab.quintarra.net').split('.')[0]
+        self.assertEqual(parser.mapping.get('quintarra'), org)
+        cases = (
+            ('[quintarra-base]', f"[{org}-base]"),
+            ('Domain=[QUINTARRA] OS=[Unix]', f"Domain=[{org}] OS=[Unix]"),
+            ('joined domain QUINTARRA', f"joined domain {org}"),
+            ('   workgroup = QUINTARRA', f"   workgroup = {org}"),
+            ('QUINTARRA\\dade logged in', f"{org}\\dade logged in"),
+            ('"user": "quintarra\\\\dade"', f'"user": "{org}\\\\dade"'),
+            ('quintarra.repo', f"{org}.repo"),
+            # a word, or in another context, the label is no domain's
+            ('quintarras and xquintarra', 'quintarras and xquintarra'),
+            ('Quintarra Ltd, quintarra-dc01', 'Quintarra Ltd, quintarra-dc01'),
+            ('domain quintarra', 'domain quintarra'),
+            ('Core(s) per socket:  4', 'Core(s) per socket:  4'))
+        for line, cleaned in cases:
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line)[0], cleaned)
+        # nor is a path renamed for it
+        for name in ('etc/yum.repos.d/quintarra.repo',
+                     'etc/cloud/cloud.cfg.d/90-quintarra.cfg',
+                     'proc/sys/kernel/core_pattern'):
+            with self.subTest(name=name):
+                self.assertEqual(parser.parse_string_for_keys(name), name)
+        # where a mapping file gives it, and in pass two
+        again = SoSHostnameParser(config={})
+        again.mapping = SoSHostnameMap(
+            config=parser.mapping.export_section())
+        again.generate_item_regexes()
+        again.mapping.freeze()
+        again.prepare_lookups()
+        try:
+            for line, cleaned in cases:
+                with self.subTest(line=line, loaded=True):
+                    self.assertEqual(again.parse_line(line)[0], cleaned)
+        finally:
+            self.assertEqual(again.mapping.thaw(), {})
+
+    def test_the_label_is_replaced_in_the_forms_that_name_its_domain(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add_domain('quintarra.net')
+        parser.generate_item_regexes()
+        org = parser.mapping.get('quintarra')
+        kept = (
+            # a C or JSON escape in lower case is no Windows domain's
+            '"0 kB quintarra\\nretry"',
+            # a file's name, one of sysctl's keys, prose, a longer name
+            'quintarra.conf, quintarra.py and quintarra.service',
+            'vm.quintarra.ratio = 10', 'org.quintarra',
+            'Quintarra support portal', 'quintarra-dc01 is up',
+            'the domain quintarra')
+        cases = (
+            # Samba, winbind and sssd
+            ('idmap config QUINTARRA : range = 10000-999999',
+             f"idmap config {org} : range = 10000-999999"),
+            ('QUINTARRA : active connection', f"{org} : active connection"),
+            ('QUINTARRA', org),
+            ('[domain/QUINTARRA]', f"[domain/{org}]"),
+            ('domains = ad.example.com, QUINTARRA',
+             f"domains = ad.example.com, {org}"),
+            ('ntlm_auth --domain=QUINTARRA', f"ntlm_auth --domain={org}"),
+            ('QUINTARRA+dade', f"{org}+dade"),
+            ('QUINTARRA\\nancy', f"{org}\\nancy"),
+            ('workgroup = Quintarra', f"workgroup = {org}"),
+            ('winbindd: joined domain QUINTARRA.',
+             f"winbindd: joined domain {org}."),
+            # the organization's other domains, and names under them
+            ('relay to mx1.quintarra.org', f"relay to mx1.{org}.org"),
+            ('ops@quintarra.co.uk', f"ops@{org}.co.uk"),
+            ('base dc=quintarra,dc=local', f"base dc={org},dc=local"),
+            ('default_realm = AD.QUINTARRA.LOCAL',
+             f"default_realm = AD.{org}.LOCAL"),
+            ('at org.quintarra.app.Main', f"at org.{org}.app.Main"),
+            ('vpn.quintarra.intra: up', f"vpn.{org}.intra: up"),
+            ('mount api-gw.quintarra.prod.east.cluster.zzt:/srv',
+             f"mount api-gw.{org}.prod.east.cluster.zzt:/srv"),
+            ('joined vpn.quintarra.intra.', f"joined vpn.{org}.intra.")
+        ) + tuple((line, line) for line in kept)
+        for line, cleaned in cases:
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line)[0], cleaned)
+        self.assertEqual(
+            parser.parse_string_for_keys('etc/pki/vpn.quintarra.intra.crt'),
+            'etc/pki/vpn.quintarra.intra.crt')
+
+    def test_a_host_named_as_the_label_is_replaced_wherever_it_stands(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add_domain('quintarra.net')
+        parser.mapping.add_domain('nightjar.net')
+        parser.mapping.leave_module_words({'nightjar'})
+        org = parser.mapping.get('quintarra')
+        # as /etc/hosts' '10.77.1.5 quintarra' and '10.77.1.6 nightjar'
+        # give them, after the host's own name loaded its domain
+        for host in ('quintarra', 'nightjar'):
+            parser.mapping.add_item(host)
+        parser.generate_item_regexes()
+        for line in ('ssh quintarra', 'nfs: server quintarra not responding',
+                     'quintarra:/export/home /home nfs defaults 0 0'):
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line)[0],
+                                 line.replace('quintarra', org))
+        self.assertEqual(parser.parse_string_for_keys('mnt/quintarra/x'),
+                         f"mnt/{org}/x")
+        # a kernel module's word stays one
+        line = 'hid_nightjar 0003:1B1C:1B3D.0001: probe failed'
+        self.assertEqual(parser.parse_line(line)[0], line)
+
+    def test_a_mapping_files_label_in_another_case_is_replaced(self):
+        # a mapping file edited by hand, or merged from another tool
+        parser = SoSHostnameParser(config={})
+        parser.mapping = SoSHostnameMap(config={'version': 1, 'entries': {
+            'quintarra.co.uk': 'obfuscateddomain0.co.uk',
+            'Quintarra': 'obfuscateddomain0'}})
+        parser.generate_item_regexes()
+        parser.mapping.freeze()
+        parser.prepare_lookups()
+        try:
+            for line in ('workgroup = QUINTARRA', 'Quintarra\\dade'):
+                with self.subTest(line=line):
+                    self.assertEqual(
+                        parser.parse_line(line)[0],
+                        line.replace(line.split()[-1].split('\\')[0],
+                                     'obfuscateddomain0'))
+        finally:
+            self.assertEqual(parser.mapping.thaw(), {})
+
+    def test_a_label_in_a_case_outside_ascii_is_left_as_written(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add_domain('ellingson.net')
+        parser.generate_item_regexes()
+        org = parser.mapping.get('ellingson')
+        # what the pattern's re.I matches and lower() makes no label of: a
+        # capital I with a dot, a dotless i, and a long s
+        for other in ('ELL\u0130NGSON', 'ell\u0131ngson', 'ellings\u017fon'):
+            for line in (f'ELLINGSON\\dade, {other}\\zerocool',
+                         f'[ellingson-base] [{other}-base]',
+                         f'mx1.ellingson.org mx2.{other}.org',
+                         f'dc=ellingson,dc=net dc={other},dc=net'):
+                with self.subTest(line=line):
+                    cleaned = parser.parse_line(line)[0]
+                    self.assertIn(org, cleaned)
+                    self.assertNotIn('ellingson', cleaned.lower())
+                    self.assertIn(other, cleaned)
+
+    def test_a_label_named_as_a_keyword_is_replaced_wherever_it_stands(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add_domain('quintarra.net')
+        parser.generate_item_regexes()
+        org = parser.mapping.get('quintarra')
+        parser.mapping.heed_whole_words(set(), keywords={'quintarra'})
+        self.assertEqual(parser.parse_line('Quintarra Ltd')[0], f"{org} Ltd")
+        self.assertEqual(
+            parser.parse_string_for_keys('etc/yum.repos.d/quintarra.repo'),
+            f"etc/yum.repos.d/{org}.repo")
+
+    def test_a_generic_label_or_a_vendors_is_no_organization(self):
+        parser = SoSHostnameParser(config={})
+        for domain in ('home.ellingson.co.uk', 'corp.example.com',
+                       'internal.net', 'backup.org', 'access.redhat.com',
+                       'mail.gibson.localdomain'):
+            parser.mapping.add_domain(domain)
+        parser.mapping.get('cloud.ellingson.co.uk')
+        parser.generate_item_regexes()
+        # under a country's second-level domain, the label before it
+        org = parser.mapping.get('home.ellingson.co.uk').split('.')[0]
+        self.assertEqual(parser.parse_line('ELLINGSON\\dade')[0],
+                         f"{org}\\dade")
+        # and none of a domain that is not obfuscated
+        for label in ('redhat', 'gibson'):
+            self.assertNotIn(label, parser.mapping.dataset)
+        for line in ('example code', 'internal error', 'nightly backup',
+                     'redhat-release', 'home corp'):
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line)[0], line)
+        # and a host's short name that is one is kept as a word too
+        for name in ('etc/redhat-release', 'etc/cloud/cloud.cfg'):
+            with self.subTest(name=name):
+                self.assertEqual(parser.parse_string_for_keys(name), name)
+
+    def test_a_vendors_label_or_a_kernel_modules_word_is_kept(self):
+        parser = SoSHostnameParser(config={})
+        for domain in ('reddog.microsoft.com', 'hq.target.com',
+                       'internal.cloudapp.net', 'lab.nightjar.net'):
+            parser.mapping.add_domain(domain)
+        parser.generate_item_regexes()
+        for line in ('Manufacturer: Microsoft Corporation',
+                     'systemd[1]: Reached target Basic System.',
+                     'cloudapp agent started'):
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line)[0], line)
+        for name in ('etc/yum.repos.d/microsoft-prod.repo',
+                     'etc/systemd/system/basic.target.wants/a.service'):
+            with self.subTest(name=name):
+                self.assertEqual(parser.parse_string_for_keys(name), name)
+        # names under them are still a site's
+        self.assertNotIn(
+            'reddog', parser.parse_line('vm1.reddog.microsoft.com')[0])
+        # a word of a kernel module's name, once the report names the module
+        org = parser.mapping.get('nightjar')
+        line = '[nightjar] hid_nightjar 0003:1B1C:1B3D.0001: probe failed'
+        self.assertEqual(parser.parse_line(line)[0],
+                         line.replace('[nightjar]', f"[{org}]"))
+        words = module_words_in(['sys/module/hid_nightjar/refcnt',
+                                 'sys/module/snd_hda_intel/parameters/x',
+                                 'sys/module/kvm/initstate', 'sys/kernel'])
+        self.assertEqual(words, {'nightjar', 'intel'})
+        parser.mapping.leave_module_words(words)
+        self.assertEqual(parser.parse_line(line)[0], line)
+        self.assertEqual(parser.parse_line('a.lab.nightjar.net')[0].count(
+            'nightjar'), 0)
+        # and from a mapping file
+        again = SoSHostnameParser(config={})
+        again.mapping = SoSHostnameMap(
+            config=parser.mapping.export_section())
+        again.generate_item_regexes()
+        self.assertEqual(again.parse_line('Microsoft Corporation')[0],
+                         'Microsoft Corporation')
+
+    def test_a_host_named_as_a_generic_label_is_replaced_alone(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add_domain('ellingson.com')
+        host = parser.mapping.get('devel.ellingson.com').split('.')[0]
+        parser.mapping.add_domain('vpn.labs.com')
+        parser.generate_item_regexes()
+        line = '[root@devel ~]# ssh devel'
+        self.assertEqual(parser.parse_line(line)[0],
+                         line.replace('devel', host))
+        # where the label is one, it stays; and so from a mapping file
+        again = SoSHostnameParser(config={})
+        again.mapping = SoSHostnameMap(
+            config=parser.mapping.export_section())
+        again.generate_item_regexes()
+        for each in (parser, again):
+            self.assertEqual(each.parse_line(line)[0],
+                             line.replace('devel', host))
+            self.assertEqual(each.parse_line('labs and devel')[0],
+                             f'labs and {host}')
+
+    def test_a_host_named_corp_is_kept_as_a_common_word(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add_domain('ellingson.com')
+        host = parser.mapping.get('corp.ellingson.com')
+        parser.generate_item_regexes()
+        # as lsusb and lspci name vendors, and an AD unit
+        for line in ('ID 8087:0024 Intel Corp. Integrated Rate Matching Hub',
+                     'CN=svc-backup,OU=Corp,DC=example,DC=com',
+                     'ssh corp'):
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line)[0], line)
+        # but not on a line that holds the full name
+        self.assertEqual(
+            parser.parse_line('[root@corp ~]# ping corp.ellingson.com')[0],
+            f"[root@{host.split('.')[0]} ~]# ping {host}")
+
+    def test_a_domain_written_without_its_tld_is_its_value_without_one(self):
+        line = ('realm lab.ellingson, host db1.lab.ellingson, '
+                'db lab.ellingson_x')
+        parser = SoSHostnameParser(config={})
+        # in the order of a run's round, which gives a domain of two labels
+        # its value first, see SoSHostnameMap.allocation_steps
+        for domain in ('ellingson.com', 'lab.ellingson.com'):
+            parser.mapping.add_domain(domain)
+        parser.generate_item_regexes()
+        lab = parser.mapping.get('lab.ellingson.com').split('.')[0]
+        cleaned = parser.parse_line(line)[0]
+        self.assertEqual(cleaned,
+                         f"realm {lab}, host host0.{lab}, db {lab}_x")
+        self.assertNotEqual(parser.mapping.get('ellingson'), lab)
+        self.assertEqual(parser.mapping.unallocated, {})
+        # and so in pass two, from a mapping file
+        nikon = SoSHostnameParser(config={})
+        nikon.mapping = SoSHostnameMap(
+            config=parser.mapping.export_section())
+        nikon.generate_item_regexes()
+        nikon.mapping.freeze()
+        nikon.prepare_lookups()
+        try:
+            self.assertEqual(nikon.parse_line(line)[0], cleaned)
+        finally:
+            self.assertEqual(nikon.mapping.thaw(), {})
+
+    def test_a_subdomain_loaded_first_shares_no_value_with_its_label(self):
+        # which no run does: the label takes the subdomain's value, which
+        # is also that of the subdomain without its TLD
+        mapping = SoSHostnameMap()
+        lab = mapping.add_domain('lab.ellingson.com').split('.')[0]
+        self.assertEqual(mapping.get('ellingson'), lab)
+        self.assertEqual(mapping.get('lab.ellingson'), 'lab.ellingson')
+        self.assertIn('lab.ellingson', mapping.unallocated)
+        values = list(mapping.dataset.values())
+        self.assertEqual(len(values), len(set(values)))
+
+
 class SingleLabelDomainTests(unittest.TestCase):
     """A name under a domain of one label, as 'razor.lan' under resolv.conf's
     'search lan', is a host's"""
@@ -360,10 +680,14 @@ class SingleLabelDomainTests(unittest.TestCase):
         self.assertEqual(parser.mapping.get('gibson.lan'), 'host1.lan')
         # a short name cut short, as for any domain
         self.assertEqual(parser.mapping.get('ab.lan'), 'unknown.lan')
-        # its short name is a host's, wherever it stands
-        self.assertEqual(parser.parse_line('Nov 18 razor sshd[1]: ok')[0],
-                         'Nov 18 host0 sshd[1]: ok')
+        # its short name is a host's, replaced where it stands alone once
+        # more than such names give it
         self.assertEqual(parser.mapping.hosts['razor'], 'host0')
+        line = 'Nov 18 razor sshd[1]: ok'
+        self.assertEqual(parser.parse_line(line)[0], line)
+        parser.mapping.add_item('razor.lan', 'host')
+        self.assertEqual(parser.parse_line(line)[0],
+                         'Nov 18 host0 sshd[1]: ok')
 
     def test_what_only_looks_like_a_name_under_one_stays(self):
         parser = self._parser('lan', 'home', 'internal', 'de')
@@ -396,8 +720,11 @@ class SingleLabelDomainTests(unittest.TestCase):
     def test_one_is_kept_in_the_mapping_file(self):
         parser = self._parser('lan')
         parser.parse_line('razor.lan is up')
+        # and the short names more than names under it gave
+        parser.mapping.add_item('razor.lan', 'host')
         section = parser.mapping.export_section()
         self.assertEqual(section['single_labels'], ['lan'])
+        self.assertEqual(section['named_under_label'], ['razor'])
         # as a file written without the key has it, from its hosts
         for loaded in (section, dict(section, single_labels=[])):
             with self.subTest(single_labels=loaded['single_labels']):
@@ -412,8 +739,92 @@ class SingleLabelDomainTests(unittest.TestCase):
                 again.parse_line('nas03.lan up')
                 self.assertEqual(again.mapping.get('nas03.lan'), 'host1.lan')
                 self.assertEqual(again.parse_line('razor')[0], 'host0')
+                self.assertEqual(again.parse_line('nas03')[0], 'nas03')
         self.assertNotIn('single_labels',
                          self._parser().mapping.export_section())
+        # a run that did not name nas03 so, and one that did
+        for named in (['razor'], ['nas03', 'razor']):
+            with self.subTest(named=named):
+                again = SoSHostnameMap(config=dict(
+                    section, named_under_label=named,
+                    entries=dict(section['entries'],
+                                 **{'nas03.lan': 'host1.lan',
+                                    'nas03': 'host1'})))
+                self.assertEqual(again.export_section()['named_under_label'],
+                                 named)
+
+    def test_one_released_stays_so_when_a_section_is_folded_in(self):
+        parser = self._parser('lan')
+        parser.generate_item_regexes()
+        for line in ('razor.lan is up', 'nas01.lan is up'):
+            parser.parse_line(line)
+        # as /etc/hosts names it
+        parser.mapping.add_item('nas01.lan', 'host')
+        section = parser.mapping.export_section()
+        self.assertEqual(section['named_under_label'], ['nas01'])
+        # another run's, which did not name it so, and met one more
+        parser.mapping.fold_in(dict(
+            section, named_under_label=[],
+            entries=dict(section['entries'],
+                         **{'nas03.lan': 'host2.lan', 'nas03': 'host2'})))
+        self.assertEqual(parser.mapping.export_section()['named_under_label'],
+                         ['nas01'])
+        self.assertEqual(parser.parse_line('mount nas01:/srv')[0],
+                         f"mount {parser.mapping.get('nas01')}:/srv")
+        self.assertEqual(parser.parse_line('razor nas03')[0], 'razor nas03')
+
+    def test_a_short_name_met_only_under_one_is_kept_as_a_word(self):
+        parser = self._parser('home')
+        parser.generate_item_regexes()
+        # Elasticsearch's YAML under resolv.conf's 'search home'
+        parser.parse_line('path.home: /usr/share/elasticsearch')
+        value = parser.mapping.get('path.home')
+        self.assertRegex(value, r'^host\d+\.home$')
+        for line in ('dev/disk/by-path/pci-0000:00:1f.2-ata-1',
+                     'the PATH is set; search path ok'):
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line)[0], line)
+        self.assertEqual(parser.parse_string_for_keys('dev/disk/by-path'),
+                         'dev/disk/by-path')
+        # where the line holds its full name too, it is the host's
+        self.assertEqual(parser.parse_line('path.home is path')[0],
+                         f"{value} is {value.split('.')[0]}")
+
+    def test_a_short_name_a_hosts_like_source_gives_is_replaced(self):
+        parser = self._parser('home')
+        parser.generate_item_regexes()
+        lines = ('path.home: /usr/share/elasticsearch',
+                 'url: https://cereal.home/x', 'ssh root@razor.home',
+                 'nikon.home and gibson.home and phreak.home',
+                 'from @blade.home', 'margo.home and joey.home')
+        result = ScanResult()
+        for num, line in enumerate(lines):
+            for item, column in parser.scan_line(line):
+                # as pass one records them
+                result.add(parser.map_file_key, item, ('f', num, column),
+                           parser.match_kind(line, column))
+        AllocationRounds(None, [parser], mock.Mock(),
+                         mock.Mock()).allocate(result)
+        # as /etc/hosts gives a short name, and a host's own name; a name
+        # under another domain, but not one an audit record gave
+        parser.mapping.add_item('gibson')
+        parser.mapping.mark_known(['nikon'])
+        parser.mapping.add_domain('ellingson.com')
+        parser.mapping.get('margo.ellingson.com')
+        parser.mapping.add_item('joey.ellingson.com', 'audit')
+        for word in ('cereal', 'razor', 'gibson', 'nikon', 'margo'):
+            with self.subTest(word=word):
+                self.assertEqual(parser.parse_line(f"at {word}")[0],
+                                 f"at {parser.mapping.get(word)}")
+        for word in ('path', 'phreak', 'blade', 'joey'):
+            with self.subTest(word=word):
+                self.assertEqual(parser.parse_line(f"at {word}")[0],
+                                 f"at {word}")
+        # nor is one given so while the map is frozen
+        parser.mapping.freeze()
+        self.addCleanup(parser.mapping.thaw)
+        parser.mapping.mark_known(['phreak'])
+        self.assertEqual(parser.parse_line('at phreak')[0], 'at phreak')
 
     def test_the_last_label_of_an_own_name_of_two_is_one(self):
         files = {

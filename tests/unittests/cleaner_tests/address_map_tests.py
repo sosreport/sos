@@ -15,6 +15,7 @@ import unittest
 from ipaddress import ip_address, ip_interface, ip_network
 from unittest import mock
 
+from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser
 from sos.cleaner.mappings.ip_map import SoSIPMap, RESERVED
 from sos.cleaner.mappings.ipv6_map import (SoSIPv6Map, GLOBAL_PREFIX,
                                            PRIVATE_PREFIX)
@@ -256,6 +257,17 @@ class IPv6MapTests(unittest.TestCase):
         self.assertNotEqual(fake, 'fd53:abcd::1')
         self.assertTrue(fake.startswith('fd53:'))
         self.assertFalse(ipv6_map.ignore_item('534f:abcd::1'))
+
+    def test_a_tc_filter_handle_is_no_address(self):
+        parser = SoSIPv6Parser(config={})
+        line = ('filter parent 1: protocol ip pref 1 u32 chain 0 fh 800::800 '
+                'order 2048 key ht 800 bkt 0 flowid 1:10')
+        self.assertEqual(parser.scan_line(line), [])
+        self.assertEqual(parser.parse_line(line), (line, 0))
+        # an address in the same reserved range is a host's elsewhere, as
+        # a lab may give one
+        self.assertEqual(parser.scan_line('inet6 800::800/64 scope global'),
+                         [('800::800/64', 6)])
 
     def test_ipv6_fake_recognized_in_every_spelling(self):
         ipv6_map = SoSIPv6Map()

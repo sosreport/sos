@@ -14,9 +14,13 @@ import unittest
 from os.path import join
 
 from sos.cleaner.parsers.ip_parser import SoSIPParser
-from sos.cleaner.parsers.mac_parser import SoSMacParser, eui64_mac, with_eui64
+from sos.cleaner.parsers.mac_parser import SoSMacParser
+from sos.cleaner.codecs.mac import eui64_mac, with_eui64
 from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser
+from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
+from sos.cleaner.finders.ipv6_with_port import IPv6WithPort
+from sos.cleaner.finders.octal_client_ids import OctalClientIDs
 from sos.cleaner.engine.scan import ScanResult, allocation_order
 from tests.unittests.cleaner_tests.cleaner_utils import _ArchiveFixture
 
@@ -129,13 +133,13 @@ class AddressPatternTests(unittest.TestCase):
     def test_names_for_reverse_dns(self):
         lines = ['inet 10.11.12.13/24 brd 10.11.12.255',
                  'inet6 2001:db8:12::5/48',
-                 '10.11.0.0/16 via 10.11.12.1 dev eth0',
+                 '64.250.0.0/16 via 10.11.12.1 dev eth0',
                  'zone "12.11.10.in-addr.arpa" IN { type master; };',
                  'query: 13.12.11.10.in-addr.arpa IN PTR +',
                  'zone "2.1.0.0.8.b.d.0.1.0.0.2.ip6.arpa" IN {',
                  '5.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.'
                  '2.1.0.0.8.b.d.0.1.0.0.2.ip6.arpa. PTR gibson.',
-                 'automatic empty zone: 11.10.IN-ADDR.ARPA',
+                 'automatic empty zone: 250.64.IN-ADDR.ARPA',
                  'zone 2.1.0.0.8.B.D.0.1.0.0.2.IP6.ARPA/IN: loaded',
                  # after a '/'
                  'server=/12.11.10.in-addr.arpa/10.11.12.1',
@@ -172,6 +176,28 @@ class AddressPatternTests(unittest.TestCase):
                          [('10.11.12.13', 7)])
         self.assertEqual(SoSIPParser(config={}).scan_line(
             '4.3.2.1.b.d.0.1.0.0.2.ip6.arpa. IN NS ns1.'), [])
+
+    def test_the_zones_of_private_ranges_are_kept(self):
+        # networks a host's interfaces, and examples that chrony.conf and
+        # dnsmasq.conf ship, name; then resolved's trust anchors at boot
+        lines = ['inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0',
+                 'inet 100.72.0.5/16 scope global tailscale0',
+                 '#allow 192.168.0.0/16',
+                 '#dhcp-option=121,192.168.1.0/24,1.2.3.4,10.0.0.0/8,5.6.7.8',
+                 'Negative trust anchors: 10.in-addr.arpa 17.172.in-addr.arpa '
+                 '168.192.in-addr.arpa 72.100.in-addr.arpa',
+                 'zone "254.169.in-addr.arpa" { type master; };']
+        cleaned, misses = self._both_passes(lines, False)
+        self.assertEqual(misses, [{}, {}])
+        for line, kept in zip(lines[:4], cleaned[:4]):
+            with self.subTest(line=line):
+                self.assertNotEqual(line, kept)
+        self.assertEqual(cleaned[4:], lines[4:])
+        # a /24's zone is a site's
+        cleaned = self._both_passes(['inet 172.17.0.1/24',
+                                     'zone "0.17.172.in-addr.arpa"'],
+                                    False)[0]
+        self.assertNotIn('0.17.172', cleaned[1])
 
     def test_an_ipv6_address_with_a_port_after_a_dot(self):
         lines = ['12:00:01 IP6 2a02:1234:5678:9abc::5.22 > '
@@ -215,6 +241,10 @@ class AddressPatternTests(unittest.TestCase):
                  'LISTEN     0      128    :::22                 :::*',
                  'tcp    ESTAB  0  0  [2a02:1234:5678:9abc::5]:22  '
                  '[2a02:1234:5678:9abc::9]:4022',
+                 # an address after the columns is one of its own
+                 'ESTAB 0 0 2a02:1234:5678:9abc::5:22 '
+                 '2a02:1234:5678:9abc::9:4022 users:(("sshd",pid=1,fd=3)) '
+                 'peer [2a02:1234:5678:9abc::1]:9',
                  'inet6 2a02:1234:5678:9abc::5/64',
                  'inet6 2a02:1234:5678:9abc::9/64',
                  'inet6 2a02:1234:5678:9abc::1/64']
@@ -222,7 +252,7 @@ class AddressPatternTests(unittest.TestCase):
         self.assertEqual(misses, [{}, {}])
         self.assertEqual(cleaned, self._both_passes(lines, False)[0])
         host, peer, gateway = (line.split()[1].split('/')[0]
-                               for line in cleaned[4:])
+                               for line in cleaned[5:])
         self.assertEqual(cleaned[0].split()[4:6],
                          [f"{host}:22", f"{peer}:51234"])
         self.assertEqual(cleaned[1].split()[3:],
@@ -230,9 +260,15 @@ class AddressPatternTests(unittest.TestCase):
         self.assertEqual(cleaned[2], lines[2])
         self.assertEqual(cleaned[3].split()[4:],
                          [f"[{host}]:22", f"[{peer}]:4022"])
-        items = ('2a02:1234:5678:9abc::5', '2a02:1234:5678:9abc::1')
-        self.assertEqual(SoSIPv6Parser(config={}).scan_line(lines[1]),
-                         [(item, lines[1].index(item)) for item in items])
+        self.assertEqual(cleaned[4].split()[3:],
+                         [f"{host}:22", f"{peer}:4022",
+                          'users:(("sshd",pid=1,fd=3))', 'peer',
+                          f"[{gateway}]:9"])
+        items = ('2a02:1234:5678:9abc::5', '2a02:1234:5678:9abc::9',
+                 '2a02:1234:5678:9abc::1')
+        for line, held in ((lines[1], items[::2]), (lines[4], items)):
+            self.assertEqual(SoSIPv6Parser(config={}).scan_line(line),
+                             [(item, line.index(item)) for item in held])
 
     def test_an_ipv6_address_in_full_with_a_port(self):
         # nine groups with no '::' are an address and a port, as Java
@@ -322,6 +358,71 @@ class AddressPatternTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual([item for item, _ in parser.scan_line(line)],
                                  found)
+
+    def test_an_address_after_an_escape_is_read_whole(self):
+        # JSON writes a newline or a tab before each address of a list
+        cleaned, misses = self._both_passes([
+            '"hosts": "\\n2001:db8:77:1::10 web1\\t2001:db8:77:1::11"',
+            'via 2001:db8:77:1::10 dev eth0'], False)
+        self.assertEqual(misses, [{}, {}])
+        value = cleaned[1].split()[1]
+        self.assertTrue(cleaned[0].startswith(f'"hosts": "\\n{value} web1'))
+        self.assertNotIn('2001', cleaned[0])
+        parser = SoSIPv6Parser(config={})
+        self.assertEqual(parser.scan_line('id \\u00272001:db8::6\\u0027'),
+                         [('2001:db8::6', 9)])
+        # a label that ends in what may be the address's first group is
+        # none, and what follows it no address of its own
+        for line in ('ip_route_get_2001:db8:77:1::1', 'host-fd12:3456::7 up',
+                     'x2001:db8:77:80::4  .GPS.  1 u', 'a \\\\n2001:db8::5 b'):
+            with self.subTest(line=line):
+                self.assertEqual(parser.scan_line(line), [])
+                self.assertEqual(parser.parse_line(line), (line, 0))
+        for line in ('src:2001:db8::2', 'inet6:2001:db8::3'):
+            with self.subTest(line=line):
+                self.assertEqual([item for item, _ in parser.scan_line(line)],
+                                 [line.split(':', 1)[1]])
+
+    def test_an_address_after_a_color_sequence_is_read(self):
+        # as rsyslog writes the escape, as JSON does, and the 256-color
+        # and reset forms
+        parser = SoSIPv6Parser(config={})
+        for start in ('#033[1m', '\\u001b[1m', '\x1b[1m', '[38;5;12m',
+                      '\x1b[m'):
+            line = f'peer={start}2a02:c7f:77:40::90#033[0m done'
+            with self.subTest(line=line):
+                self.assertEqual(parser.scan_line(line),
+                                 [('2a02:c7f:77:40::90', 5 + len(start))])
+        # nor does one start inside a word that ends in an 'm'
+        for line in ('dm2a02:c7f:77:40::90', 'v2m2a02:c7f:77:40::90'):
+            with self.subTest(line=line):
+                self.assertNotIn(('2a02:c7f:77:40::90', len(line) - 18),
+                                 parser.scan_line(line))
+
+    def test_an_address_glued_to_a_label_is_looked_up(self):
+        parser = SoSIPv6Parser(config={})
+        peer = parser.mapping.get('2001:db8:77:63::96')
+        host = parser.mapping.get('2001:db8:77:1::5')
+        parser.mapping.freeze()
+        try:
+            # the group glued to the label is the address's first, where
+            # the map knows it so, and else the label's
+            for line, cleaned in (
+                    ('peer-2001:db8:77:63::96', f'peer-{peer}'),
+                    ('vip_2001:db8:77:63::96 up', f'vip_{peer} up'),
+                    ('ip_route_get_2001:db8:77:63::96',
+                     f'ip_route_get_{peer}'),
+                    ('br0_2001:db8:77:1::5/64 scope', f'br0_{host}/64 scope'),
+                    ('peer node-01:2001:db8:77:1::5', f'peer node-01:{host}'),
+                    ('x1234:2001:db8:77:1::5', f'x1234:{host}')):
+                with self.subTest(line=line):
+                    self.assertEqual(parser.parse_line(line), (cleaned, 1))
+            # an address the map does not know stays, and is no miss
+            for line in ('vip_2001:db8:77:99::1', 'node-01:2001:db8:77:1::6'):
+                with self.subTest(line=line):
+                    self.assertEqual(parser.parse_line(line), (line, 0))
+        finally:
+            self.assertEqual(parser.mapping.thaw(), {})
 
 
 class PrefilterTests(unittest.TestCase):
@@ -522,12 +623,24 @@ class RunawayLineTests(unittest.TestCase):
         macs.mapping.get(MacLongRunTests.MAC)
         macs.generate_item_regexes()
         octets = 'x ' + ':'.join(['6b'] * 20000) + ':6 end'
+        names = SoSHostnameMap()
+        names.add_item('sub.ellingson.com', 'domain')
         for read, line, expected in (
+                # each escape could be read two ways, which doubled the
+                # time with each one when no quote closed the string
+                (OctalClientIDs(None).find, 'uid "' + '\\001' * 24, []),
                 (lambda line: len(addresses.scan_line(line)),
                  'x' * 16384 + ' ' + ' '.join(f"ip:2a02:1234::{n:x}"
                                               for n in range(4000)), 4000),
                 (macs.parse_line, octets, (octets, 0)),
-                (macs.scan_line, octets, [])):
+                (macs.scan_line, octets, []),
+                # each '::' of the run was tried against each colon after it
+                (IPv6WithPort(None).find, ' ' + 'a:b::c:' * 4000, []),
+                # each label of the run started a read of all of it, and
+                # each read tried all its first labels
+                (lambda line: [line[start:end] for start, end, _
+                               in names.known_forms(line)],
+                 'com.' * 2000 + 'ellingson.sub', ['com.ellingson.sub'])):
             with self.subTest(line=line[:20]):
                 start = time.process_time()
                 self.assertEqual(read(line), expected)
@@ -601,6 +714,53 @@ class MacLongRunTests(unittest.TestCase):
         self.assertEqual(parser.scan_line(f'x be:{self.MAC} y'),
                          [(f'be:{self.MAC}', 2)])
 
+    def test_an_address_glued_to_an_ip_address_is_found_in_both_passes(
+            self):
+        traffic_jam = {
+            # after an IPv4 address, whatever its last octet's width
+            '10.77.13.21-52:54:00:11:22:01': 12,
+            '10.77.13.21:52:54:00:11:22:02': 12,
+            '10.77.13.21_52:54:00:11:22:03': 12,
+            '10.77.13.5-52:54:00:11:22:04': 11,
+            '10.77.13.121-52:54:00:11:22:05': 13,
+            'qemu-6.2-52:54:00:11:22:06': 9,
+            # after an IPv6 address that ends in a hex group or a digit
+            '2001:db8:77:13::6aa5-52:54:00:CC:DC:07': 21,
+            '2001:db8:77:13::21_52:54:00:11:22:08': 19,
+            # before an IPv4 address
+            '52:54:00:11:22:09-10.77.13.21': 0,
+            '52:54:00:11:22:0a_10.77.13.21': 0,
+            '52-54-00-11-22-0b-10.77.1.99': 0,
+        }
+        parsers = [SoSIPParser(config={}), SoSIPv6Parser(config={}),
+                   SoSMacParser(config={})]
+        macs = parsers[2].mapping
+        for line, column in traffic_jam.items():
+            with self.subTest(line=line):
+                found = parsers[2].scan_line(line)
+                self.assertEqual(len(found), 1)
+                mac, at = found[0]
+                self.assertEqual(at, column)
+                self.assertEqual(mac, line[at:at + 17].lower().replace(
+                    '-', ':'))
+                for parser in parsers:
+                    for item, _ in parser.scan_line(line):
+                        parser.mapping.get(item)
+        for line, column in traffic_jam.items():
+            with self.subTest(line=line):
+                fake = macs.dataset[line[column:column + 17].lower().replace(
+                    '-', ':')]
+                cleaned, count = line, 0
+                for parser in parsers:
+                    cleaned, more = parser.parse_line(cleaned)
+                    count += more
+                self.assertIn(fake, cleaned.lower().replace('-', ':'))
+                self.assertNotIn('52:54', cleaned.replace('-', ':'))
+        # a key of six octets each, and no miss
+        self.assertEqual(len(macs.dataset), len(traffic_jam))
+        self.assertEqual(sum(len(mapping.misses) for mapping in
+                             (parser.mapping for parser in parsers)), 0)
+
     def test_long_runs_that_hold_no_address_are_left_whole(self):
         parser = self._parser()
         for line in self.NOT_ADDRESSES:
@@ -608,6 +768,34 @@ class MacLongRunTests(unittest.TestCase):
                 self.assertEqual(parser.parse_line(line)[0], line)
                 self.assertEqual(parser.scan_line(line), [])
         self.assertEqual(list(parser.mapping.dataset), [self.MAC])
+
+    def test_each_address_of_a_range_is_its_own(self):
+        # as oVirt's engine-config writes its pools
+        line = ('MacPoolRanges=00:1a:4a:16:01:51-00:1a:4a:16:01:e6,'
+                '02:00:00:00:00:00-02:00:00:00:00:10')
+        items = ('00:1a:4a:16:01:51', '00:1a:4a:16:01:e6',
+                 '02:00:00:00:00:00', '02:00:00:00:00:10')
+        parser = self._parser()
+        self.assertEqual(parser.scan_line(line),
+                         [(item, line.index(item)) for item in items])
+        cleaned = line
+        for item in items:
+            cleaned = cleaned.replace(item, parser.mapping.get(item))
+        self.assertEqual(parser.parse_line(line)[0], cleaned)
+        # a run whose octets one separator parts is still one
+        line = 'id 52-54-00-12-34-58-52-54-00-12-34-59 x'
+        self.assertEqual(parser.scan_line(line), [])
+
+    def test_one_separator_parts_the_octets_of_an_address(self):
+        parser = self._parser()
+        # a range glued to a word, of addresses with an octet in common
+        line = 'x3c:fd:fe:9a:12:44-3c:fd:fe:9a:12:45 y'
+        self.assertEqual(parser.scan_line(line),
+                         [('3c:fd:fe:9a:12:44', 1), ('3c:fd:fe:9a:12:45', 19)])
+        for line in ('id 52:54-00:12:34:56 x', 'id 52:54:00:fe:ff-12:34:56 x'):
+            with self.subTest(line=line):
+                self.assertEqual(parser.scan_line(line), [])
+                self.assertEqual(parser.parse_line(line)[0], line)
 
     def test_duid_gets_the_value_of_the_address_it_ends_in(self):
         parser = self._parser()
@@ -675,20 +863,6 @@ class MacLongRunTests(unittest.TestCase):
                 fake = parser.mapping.dataset[key]
                 self.assertEqual(cleaned, line.replace(held, fake))
                 self.assertEqual(list(parser.mapping.dataset), [key])
-
-    def test_infiniband_address_has_its_port_guid_replaced(self):
-        parser = SoSMacParser(config={})
-        guid = 'f4:52:14:03:00:7b:cb:a1'
-        line = (f'link/infiniband 80:00:02:08:fe:80:00:00:00:00:00:00:{guid}'
-                f' brd 00:ff:ff:ff:ff:12:40:1b:ff:ff:00:00:00:00:00:00:'
-                f'ff:ff:ff:ff')
-        cleaned = parser.parse_line(line)[0]
-        self.assertEqual(cleaned, line.replace(guid,
-                                               '53:4f:53:ff:fe:00:00:01'))
-        self.assertEqual(list(parser.mapping.dataset), [guid])
-        # the same GUID on its own gets the same value
-        self.assertEqual(parser.parse_line(f'guid {guid} ')[0],
-                         'guid 53:4f:53:ff:fe:00:00:01 ')
 
     def test_known_address_is_replaced_inside_any_long_run(self):
         parser = self._parser()
@@ -929,6 +1103,29 @@ class InfinibandGuidTests(_ArchiveFixture, unittest.TestCase):
                 self.assertEqual(parser.parse_line(line)[0], cleaned)
         self.assertEqual(parser.mapping.misses, {})
 
+    def test_the_subnet_prefix_of_a_port_is_kept(self):
+        # rdma link show's, which every IPoIB address holds after its flags
+        parser = SoSMacParser(config={})
+        rdma = ('link mlx5_0/1 subnet_prefix fe80:0000:0000:0000 lid 2 '
+                'sm_lid 1 lmc 0 state ACTIVE physical_state LINK_UP '
+                'netdev ib0')
+        for line in (rdma, self.IPOIB):
+            parser.scan_line(line)
+            parser.parse_line(line)
+        self.assertEqual(list(parser.mapping.dataset),
+                         ['00:02:c9:03:00:a1:b2:c5'])
+        fake = parser.mapping.dataset['00:02:c9:03:00:a1:b2:c5']
+        parser.mapping.freeze()
+        try:
+            self.assertEqual(parser.parse_line(rdma)[0], rdma)
+            # nor does a GUID on its own get another value
+            for line in (self.IPOIB, 'guid 00:02:c9:03:00:a1:b2:c5 '):
+                self.assertEqual(
+                    parser.parse_line(line)[0],
+                    line.replace('00:02:c9:03:00:a1:b2:c5', fake))
+        finally:
+            parser.mapping.thaw()
+
     def test_only_known_guids_and_named_ones_are_taken(self):
         parser = SoSMacParser(config={})
         # ibstat names its GUIDs, which may be in no other file
@@ -1043,11 +1240,84 @@ class MulticastTests(_ArchiveFixture, unittest.TestCase):
         self.assertEqual(lines[1], f'    link  33:33:ff:{mac[-8:]}')
         self.assertEqual(lines[3], '    inet6 ' + str(ipaddress.IPv6Address(
             int(ipaddress.IPv6Address('ff02::1:ff00:0')) | low)))
-        # one of no host it knows has a value of its own, as before
+        # one of no host it knows has a value of its own, a group too
         self.assertNotIn('0d:ad:e0', lines[2])
-        self.assertNotIn('ade0', lines[4])
+        self.assertEqual(lines[4], '    inet6 ff02::1:ffff:ffff')
         self.assertEqual(_ArchiveFixture._misses(cleaner), [{}])
         cleaner.finalize()
+
+    @staticmethod
+    def _group_of(address):
+        return str(ipaddress.IPv6Address(
+            int(ipaddress.IPv6Address('ff02::1:ff00:0'))
+            | int(ipaddress.IPv6Address(address)) & 0xffffff))
+
+    def test_the_group_of_several_hosts_follows_the_lowest(self):
+        written = SoSIPv6Map()
+        with written.values_as_real(True):
+            written.get('2001:db8:77:2::5')
+            written.get('2001:db8:77:1::9')
+            lowest = written.get('2001:db8:77:1::5')
+        # as the map loaded from the file holds its hosts, in another order
+        for groups in (written, SoSIPv6Map(config=written.export_section())):
+            with groups.values_as_real(True):
+                self.assertEqual(groups.get('ff02::1:ff00:5'),
+                                 self._group_of(lowest))
+
+    def test_a_group_of_no_known_host_is_a_group_in_the_file(self):
+        groups = SoSIPv6Map()
+        with groups.values_as_real(True):
+            host = groups.get('2001:db8:77:1::10')
+            other = groups.get('2001:db8:77:1::11')
+            # the groups of link-local addresses, which it leaves alone
+            first = groups.get('ff02::1:ff77:aa01')
+            second = groups.get('ff02:0:0:0:0:1:ff77:aa02')
+            self.assertEqual(groups.get('FF02:0:0:0:0:1:FF77:AA01'), first)
+            self.assertEqual(groups.known('ff02::1:ff77:aa02'), second)
+            hosts = groups.get('ff02::1:ff00:10')
+        # from a counter that counts down, as hosts count up
+        self.assertEqual((first, second),
+                         ('ff02::1:ffff:ffff', 'ff02::1:ffff:fffe'))
+        self.assertEqual(hosts, self._group_of(host))
+        self.assertEqual([str(net) for net in groups.networks],
+                         ['2001:db8:77:1::/64'])
+        section = groups.export_section()
+        for group, value in (('ff02::1:ff77:aa01', first),
+                             ('ff02::1:ff77:aa02', second),
+                             ('ff02::1:ff00:10', hosts)):
+            self.assertEqual(section['entries'][group], value)
+        loaded = SoSIPv6Map(config=section)
+        self.assertFalse(loaded.section_discarded, loaded.section_error)
+        for real, fake in (('ff02::1:ff77:aa01', '534f::1'),
+                           ('2001:db8:77:1::12', 'ff02::1:ff00:9')):
+            odd = SoSIPv6Map(config={'version': 1, 'entries': {real: fake}})
+            self.assertTrue(odd.section_discarded, (real, fake))
+        with loaded.values_as_real(True):
+            self.assertEqual(loaded.get('ff02::1:ff77:aa01'), first)
+            self.assertEqual(loaded.get('ff02::1:ff77:aa03'),
+                             'ff02::1:ffff:fffd')
+        # a report cleaned before holds the values, and the group of a
+        # fake host it was not seen with
+        with loaded.values_as_real(False):
+            for value in (first, hosts, self._group_of(other)):
+                self.assertTrue(loaded.taken_as_fake(value), value)
+            self.assertFalse(loaded.taken_as_fake('ff02::1:ff00:77'))
+        with loaded.values_as_real(True):
+            self.assertFalse(loaded.taken_as_fake(self._group_of(other)))
+        # a spelling seen later keeps its group's value, though a real
+        # group of that text has turned up since
+        with groups.values_as_real(True):
+            self.assertNotEqual(groups.get(hosts), hosts)
+            self.assertEqual(groups.get('ff02:0:0:0:0:1:ff00:10'), hosts)
+        self.assertEqual(groups.unallocated, {})
+        # never the group itself, however it is spelled
+        last = SoSIPv6Map()
+        self.assertEqual(last.get('FF02:0:0:0:0:1:FFFF:FFFF'),
+                         'ff02::1:ffff:fffe')
+        # and none once the counter has given every group
+        last._group_cursor = -1
+        self.assertEqual(last.get('ff02::1:ff77:aa09'), 'ff02::1:ff77:aa09')
+        self.assertIn('ff02::1:ff77:aa09', last.unallocated)
 
 
 class CompactIPv6Tests(_ArchiveFixture, unittest.TestCase):

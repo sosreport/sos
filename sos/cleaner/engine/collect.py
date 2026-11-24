@@ -402,6 +402,7 @@ class CollectScan():
         context = self.context
         context.ui_log.info("Scanning every report before obfuscating "
                             "any...")
+        context.scan_starts()
         base = os.path.join(context.options.tmpdir, 'cleaner')
         os.makedirs(base, exist_ok=True)
         self.scratch = tempfile.mkdtemp(prefix='scan-', dir=base)

@@ -39,7 +39,7 @@ from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.mappings.username_map import SoSUsernameMap
 from sos.cleaner.engine.pipeline import ArchiveRun
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
-                                                         _big_log,
+                                                         _big_log, _commit,
                                                          _in_place_cleaner,
                                                          _run_cleaner)
 
@@ -166,6 +166,24 @@ class DryRunTests(_ArchiveFixture, unittest.TestCase):
         self.assertEqual(
             addresses['10.0.0.0/24'], addresses['10.0.0.5/24'])
 
+    def test_pass_one_starts_with_the_maps_as_they_are(self):
+        # a domain another run commits as this one starts is in the map by
+        # its pass one, and names its organization in pass two too
+        workdir, root = self._fixture({
+            'var/log/messages': 'mail to ops@initech.co.uk\n'})
+        cleaner, _ = _in_place_cleaner(self, join(workdir, 'run'),
+                                       start=False, quiet=True)
+        other = SoSHostnameMap()
+        other.add_domain('initech.com')
+        _commit(MapFile(cleaner.opts.map_file),
+                {'hostname_map': other.export_section()})
+        cleaner.set_target_path(root)
+        cleaner.execute()
+        cleaner.finalize()
+        with open(join(root, 'var/log/messages'), encoding='utf-8') as f:
+            self.assertEqual(
+                f.read(), f"mail to ops@{other.known('initech')}.co.uk\n")
+
     def test_relative_target_under_a_directory_is_cleaned(self):
         for dry in (True, False):
             with self.subTest(dry=dry):
@@ -240,7 +258,7 @@ class DryRunTests(_ArchiveFixture, unittest.TestCase):
         known = SoSIPv6Map()
         known.get('fd12:3456:789a::5')
         hosts = SoSHostnameMap()
-        hosts.add('example.com')
+        hosts.add_domain('example.com')
         hosts.add('cereal.example.com')
         MapFile(mapping).write({'ipv6_map': known.export_section(),
                                 'hostname_map': hosts.export_section()})
