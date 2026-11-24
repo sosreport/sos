@@ -10,6 +10,7 @@
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -109,6 +110,10 @@ class MapFile:
         # backed up, the run's own take their place rather than being merged
         # into them, so long as they are still as read
         self.replaced = {}
+        # the SHA-256 of the content this run last read whole or wrote,
+        # and whether a round found the file still holds it, see round()
+        self.digest = None
+        self.unchanged = False
 
     def log(self, level, msg):
         self._log(level, msg)
@@ -146,13 +151,15 @@ class MapFile:
 
     def _read(self):
         self.sections = {}
+        self.digest = None
         self.newer_format = None
         if not os.path.exists(self.path) or os.path.getsize(self.path) == 0:
             return
         try:
             # a link put at the path once it was resolved is not followed
-            with _open_no_link(self.path, 'r', encoding='utf-8') as mf:
-                content = json.load(mf)
+            with _open_no_link(self.path) as mf:
+                ramon = mf.read()
+            content = json.loads(ramon.decode('utf-8'))
         except ValueError:
             # not JSON, or not text
             self._reset('malformed', 'error', 'cannot be parsed')
@@ -192,6 +199,7 @@ class MapFile:
             self._reset('malformed', 'error', 'cannot be parsed')
             return
         self.sections = dict(maps)
+        self.digest = hashlib.sha256(ramon).digest()
 
     def _reset(self, reason, level, problem):
         """Back up a file that cannot be loaded, unless it is read-only,
@@ -335,6 +343,9 @@ class MapFile:
                               f"rewritten")
             if old is not None and foreign(path, old):
                 old = None
+        if path == self.path:
+            # unknown while the write may be half done
+            self.digest = None
         if old is not None and old.st_nlink > 1:
             # a replace would part the file from its other names, so it is
             # rewritten where it is, as the lock keeps other runs out
@@ -343,6 +354,7 @@ class MapFile:
                 dst.truncate()
                 dst.flush()
                 os.fsync(dst.fileno())
+            self._wrote(path, text)
             return path
         dest_dir = os.path.dirname(path) or '.'
         tmp = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
@@ -369,7 +381,14 @@ class MapFile:
                 # the error that ended the write is raised
                 pass
             raise
+        self._wrote(path, text)
         return path
+
+    def _wrote(self, path, text):
+        """Note the digest of ``text``, written to ``path``, if that is
+        this file."""
+        if path == self.path:
+            self.digest = hashlib.sha256(text.encode('utf-8')).digest()
 
     @property
     def lock_path(self):
@@ -522,6 +541,10 @@ class MapFile:
                 raise OSError(
                     f"{self.path} has mapping format {disk.newer_format}, "
                     f"newer than this release writes")
+            # where the file holds what this run last read or wrote, no
+            # other run committed anything since
+            self.unchanged = disk.digest is not None and \
+                disk.digest == self.digest
             yield disk.sections
             merged = {}
             for key, section in export().items():
@@ -531,6 +554,7 @@ class MapFile:
                 merged[key] = merge_section(
                     theirs, section, (merge_entry or {}).get(key))
             disk.write(merged)
+            self.digest = disk.digest
 
 
 def check_kind(path):

@@ -751,10 +751,11 @@ class NodePipelineTests(unittest.TestCase):
                     'sos.cleaner.engine.collect.part_count',
                     _noting(part_count, noted, 'part_count')))
                 if limit is not None:
-                    for module in ('engine', 'engine.collect'):
-                        stack.enter_context(mock.patch(
-                            f"sos.cleaner.{module}.split_limit",
-                            return_value=limit))
+                    # pass two's, and pass one's for files that stream in
+                    stack.enter_context(mock.patch(
+                        'sos.cleaner.engine.split_limit', return_value=limit))
+                    stack.enter_context(mock.patch(
+                        'sos.cleaner.engine.collect.SPLIT_SIZE', limit))
                 for name in ('scan_part', 'obfuscate_part'):
                     stack.enter_context(mock.patch.object(
                         FileEngine, name,

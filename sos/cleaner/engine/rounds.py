@@ -165,7 +165,8 @@ class AllocationRounds():
             return
         self._open = stack
         try:
-            self.fold_in(disk)
+            if not self.map_file.unchanged:
+                self.fold_in(disk)
         except ValueError as err:
             # release the lock without writing
             self.close(sys.exc_info())

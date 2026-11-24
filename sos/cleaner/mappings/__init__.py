@@ -517,6 +517,12 @@ class SoSMap():
         if self._added is not None:
             self._added.append(item)
 
+    @property
+    def frozen(self):
+        """Whether the map is frozen, see ``freeze()``: it then gives the
+        same answer for an item every time it is asked."""
+        return self._frozen
+
     def freeze(self):
         """Stop allocating, for the second pass and the renames after it,
         which only substitute what the allocation round gave out. ``add()``

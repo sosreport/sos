@@ -25,6 +25,18 @@ _LOGIN = re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} RHOST +|'
                     r'\bsshd(?:-session|-auth)?\[[0-9]+\]: |\brhost=')
 
 
+# the rest of a host name from where one may start, its end group 4: the
+# same in each of the parser's patterns
+_NAME = r'[a-zA-Z0-9-\.]{1,200}\.[a-zA-Z]{1,63}(\b|_)'
+
+
+def _name_pattern(start):
+    """The host name pattern for a name that starts where ``start``
+    matches: groups 1 and 2 are the whole name, 3 its start and 4 its
+    end, in every such pattern."""
+    return re.compile(rf'((({start}){_NAME}))')
+
+
 def _client_start(line):
     """Where the part of ``line`` that names the client of a login starts,
     see _LOGIN, or None for a line that names none."""
@@ -56,20 +68,23 @@ class SoSHostnameParser(SoSCleanerParser):
     # The %XX escapes of a space or punctuation are those of 20 to 2F, 3A
     # to 40, 5B to 60 and 7B to 7E
     url_escaped = r'(?:2[0-9a-fA-F]|3[a-fA-F]|40|5[b-fB-F]|60|7[b-eB-E])'
-    regex_pattern = re.compile(
-        r'((((?<!%)(?!(?<=(?<!\\)\\)(?:[ntr]|u[0-9a-fA-F]{4}))\b|'
+    regex_pattern = _name_pattern(
+        r'(?<!%)(?!(?<=(?<!\\)\\)(?:[ntr]|u[0-9a-fA-F]{4}))\b|'
         rf'(?<=%{url_escaped})|'
-        rf'(?<=%)(?!{url_escaped}|[a-zA-Z]\.)|{ESCAPE_END}|(?<=\w)_)'
-        r'[a-zA-Z0-9-\.]{1,200}\.[a-zA-Z]{1,63}(\b|_)))'
-    )
+        rf'(?<=%)(?!{url_escaped}|[a-zA-Z]\.)|{ESCAPE_END}|(?<=\w)_')
     # the same for a line with no backslash, so no escape: what looks
     # for one takes about as long as all the rest
-    plain_pattern = re.compile(
-        r'((((?<!%)\b|'
+    plain_pattern = _name_pattern(
+        r'(?<!%)\b|'
         rf'(?<=%{url_escaped})|'
-        rf'(?<=%)(?!{url_escaped}|[a-zA-Z]\.)|(?<=\w)_)'
-        r'[a-zA-Z0-9-\.]{1,200}\.[a-zA-Z]{1,63}(\b|_)))'
-    )
+        rf'(?<=%)(?!{url_escaped}|[a-zA-Z]\.)|(?<=\w)_')
+    # the same for a line with no '%' either, where neither start after one
+    # can match, and one with a '_': the start after a word written with
+    # the '_' first, which fails sooner everywhere else; and for a line
+    # with neither, where only a word's start is left. Most lines are one
+    # of these, on which the pattern takes half the time or less
+    underscore_pattern = _name_pattern(r'\b|_(?<=\w_)')
+    word_pattern = _name_pattern(r'\b')
     # a domain written as an LDAP DN, as 'dc=ad,dc=initech,dc=com', also
     # as a setting's value: 'ldap_search_base=dc=initech,dc=com'
     dn_pattern = re.compile(
@@ -106,12 +121,15 @@ class SoSHostnameParser(SoSCleanerParser):
         the names the map knows that hold a '_', in order: of two that
         overlap, the one that starts first.
         """
-        dns = list(self.dn_pattern.finditer(line)) if '=' in line else []
+        # a DN holds 'dc=' in some case, and under re.I only 'D' and 'C'
+        # match 'd' and 'c' besides themselves
+        dns = list(self.dn_pattern.finditer(line)) \
+            if '=' in line and 'dc=' in line.lower() else []
         named = self.mapping.underscore_names() if '_' in line else None
         if named is not None:
             # first, of two that start in one place
             dns = list(named.finditer(line)) + dns
-        pattern = self.regex_pattern if '\\' in line else self.plain_pattern
+        pattern = self._pattern(line)
         if not dns:
             return self._not_settings(line, pattern.finditer(line))
         found = []
@@ -122,6 +140,16 @@ class SoSHostnameParser(SoSCleanerParser):
                 found.append(match)
                 done = match.end(1)
         return self._not_settings(line, found)
+
+    def _pattern(self, line):
+        """The pattern that finds in ``line`` what the plain one would, or
+        the one for escapes in a line with a backslash, at the least cost:
+        see ``underscore_pattern`` and ``word_pattern``."""
+        if '\\' in line:
+            return self.regex_pattern
+        if '%' in line:
+            return self.plain_pattern
+        return self.underscore_pattern if '_' in line else self.word_pattern
 
     def _not_settings(self, line, matches):
         """``matches`` without those that a setting is, right before an

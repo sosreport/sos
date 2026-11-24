@@ -40,6 +40,18 @@ RESERVED = [ipaddress.IPv4Network(n) for n in (
 soslog = logging.getLogger('sos')
 
 
+def _parsed(text):
+    """``text``, an address with or without a prefix length, as its
+    address as an int and as an ``IPv4Interface``, from one parse of the
+    address: the interface is made from the int.
+
+    :raises ValueError: if ``text`` is no address
+    """
+    address, _, prefix = text.partition('/')
+    number = int(ipaddress.IPv4Address(address))
+    return number, ipaddress.IPv4Interface((number, prefix or 32))
+
+
 def _align_up(value, size):
     return (value + size - 1) // size * size
 
@@ -136,6 +148,9 @@ class SoSIPMap(OccupiedRanges, SoSMap):
         self._given = []
         self._given_real = []
         self._given_sorted = True
+        # while load_config() runs, which adds to _given and _given_real
+        # what insert_to_dataset() would, from what it parsed already
+        self._loading = False
         # (fake IPv4Network, block size) -> the next place to try for a
         # network of that size inside it, see _nested_network()
         self._nest_cursor = {}
@@ -160,6 +175,8 @@ class SoSIPMap(OccupiedRanges, SoSMap):
 
     def insert_to_dataset(self, item, value):
         super().insert_to_dataset(item, value)
+        if self._loading:
+            return
         try:
             real = int(ipaddress.IPv4Address(self.value_key(item)))
             fake = int(ipaddress.IPv4Address(self.value_key(value)))
@@ -268,21 +285,22 @@ class SoSIPMap(OccupiedRanges, SoSMap):
 
     def reserve(self, items):
         super().reserve(items)
+        found = []
         for kate in items:
-            self._note_real(kate)
+            try:
+                found.append(_parsed(kate.lstrip(self._filt_chars))[0])
+            except ValueError:
+                continue
+        self._note_real(found)
 
-    def _note_real(self, item):
-        """Note the address of ``item``, a real item, if it is in the fake
-        pool, see ``_first_real()``."""
-        try:
-            addr = int(ipaddress.IPv4Interface(
-                item.lstrip(self._filt_chars)).ip)
-        except ValueError:
-            return
-        i = bisect.bisect_left(self._real_in_pool, addr)
-        if POOL_START <= addr <= POOL_END and \
-                self._real_in_pool[i:i + 1] != [addr]:
-            self._real_in_pool.insert(i, addr)
+    def _note_real(self, addresses):
+        """Note those of ``addresses``, the addresses of real items as
+        ints, that are in the fake pool, see ``_first_real()``: all at
+        once, as an insert in order for each would take time in the square
+        of their number."""
+        found = {addr for addr in addresses if POOL_START <= addr <= POOL_END}
+        if not found.issubset(self._real_in_pool):
+            self._real_in_pool = sorted(found.union(self._real_in_pool))
 
     def _first_real(self, start, end):
         """The first real address between ``start`` and ``end``, or None: a
@@ -747,7 +765,11 @@ class SoSIPMap(OccupiedRanges, SoSMap):
         # the fake networks placed before this load, as by an earlier one
         # or by the run, see fold_in()
         held = set(self._networks.values())
-        super().load_config(entries, section)
+        self._loading = True
+        try:
+            super().load_config(entries, section)
+        finally:
+            self._loading = False
         self.fallback = list(dict.fromkeys(self.fallback + [
             net for net in (section or {}).get('fallback', [])
             if net.split('/', maxsplit=1)[0] != '0.0.0.0']))
@@ -755,12 +777,15 @@ class SoSIPMap(OccupiedRanges, SoSMap):
         highest_host = {}     # fake IPv4Network -> highest fake host int
         bare_fakes = []
         loaded_nets = []
+        real_ints = []
         for item, value in entries.items():
             # an entry that is not a pair of addresses raises, and the
             # section is discarded
-            real = ipaddress.IPv4Interface(item)
-            fake = ipaddress.IPv4Interface(value)
-            self._note_real(item)
+            real_int, real = _parsed(item)
+            fake_int, fake = _parsed(value)
+            real_ints.append(real_int)
+            self._given.append(fake_int)
+            self._given_real.append((real_int, fake_int))
             if '/' not in item:
                 bare_fakes.append(fake.ip)
                 continue
@@ -781,6 +806,8 @@ class SoSIPMap(OccupiedRanges, SoSMap):
             else:
                 self._bare_to_cidr[str(real.ip)] = str(fake.ip)
                 bare_fakes.append(fake.ip)
+        self._given_sorted = False
+        self._note_real(real_ints)
         fake_index = self._place_loaded(loaded_nets, held)
         # a host's fake inside a loaded fake network advances the cursor of
         # the smallest that holds it; any other inside the single range

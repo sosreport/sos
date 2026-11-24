@@ -84,7 +84,9 @@ class OctalClientIDs(Finder):
     gives_values = False
 
     def find(self, line):
-        if '"' not in line:
+        # each keyword of QUOTED_ID holds 'uid', 'client-id' or 'ia-'
+        if '"' not in line or ('uid' not in line and 'client-id' not in line
+                               and 'ia-' not in line):
             return []
         found = []
         for match in QUOTED_ID.finditer(line):

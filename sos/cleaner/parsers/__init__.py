@@ -257,6 +257,17 @@ class SoSCleanerParser():
                   if finder.gives_values and finder.replaces),
             tuple(finder for finder in here if not finder.gives_values))
 
+    def cleaning_setup(self):
+        """What, besides a line itself, decides what ``parse_line()`` makes
+        of the line while the map is frozen: the finders that run in the
+        file, see ``cleaning_file()``, and whether the parser only looks up
+        in it, see ``looking_up_only()``. Pass two gives a line it reads
+        again under the same setup what it made of the line before, see
+        ``FileEngine._clean_lines()``, so a parser that keeps any other
+        state from one line to the next must add it here.
+        """
+        return self._running, self.in_skipped_file
+
     @contextlib.contextmanager
     def looking_up_only(self):
         """Clean, within this, a file the parser skips by its own
@@ -354,8 +365,10 @@ class SoSCleanerParser():
                 if value is not None:
                     found.append((start, end, finder.write(
                         value, line[start:end], *how)))
-            line, applied = self._put_values(line, found)
-            count += applied
+            # most find nothing on most lines
+            if found:
+                line, applied = self._put_values(line, found)
+                count += applied
         return line, count
 
     def prepare_lookups(self):
@@ -572,7 +585,9 @@ class SoSCleanerParser():
                 if value != item:
                     found.append((start, end, finder.write(
                         value, line[start:end], *how)))
-            line, applied = self._put_values(line, found)
+            applied = 0
+            if found:
+                line, applied = self._put_values(line, found)
             count += seen if finder.counts_all else applied
         return line, count
 

@@ -44,11 +44,13 @@ except ImportError:
 
 log = logging.getLogger('sos')
 
-# try loading magic>=0.4.20 which implements detect_from_filename method
+# try loading magic>=0.4.20 which implements the detect_from_filename and
+# open methods
 magic_mod = False
 try:
     import magic
     magic.detect_from_filename(__file__)
+    magic.open(magic.MAGIC_NONE).close()
     magic_mod = True
 except (ImportError, AttributeError):
     from textwrap import fill
@@ -178,6 +180,82 @@ def file_is_certificate(fname):
     return None
 
 
+# libmagic's handles are not thread safe: one per thread, as magic keeps
+_magic_handles = threading.local()
+# the checks that give a file its type: libmagic takes a file's MIME
+# encoding from its bytes apart from them all, so with them turned off it
+# gives the same encoding in a small part of the time, see
+# _magic_encoding(). NO_CHECK_BUILTIN would turn off the encoding as well
+_TYPE_CHECKS = ('MAGIC_NO_CHECK_COMPRESS', 'MAGIC_NO_CHECK_TAR',
+                'MAGIC_NO_CHECK_SOFT', 'MAGIC_NO_CHECK_APPTYPE',
+                'MAGIC_NO_CHECK_ELF', 'MAGIC_NO_CHECK_TEXT',
+                'MAGIC_NO_CHECK_CDF', 'MAGIC_NO_CHECK_TOKENS')
+# the MIME encodings libmagic gives a file other than 'binary': a file
+# given one is no binary file whatever its type, see file_is_binary()
+_TEXT_ENCODINGS = frozenset(('us-ascii', 'utf-8', 'utf-7', 'utf-16le',
+                             'utf-16be', 'utf-32le', 'utf-32be',
+                             'iso-8859-1', 'unknown-8bit', 'ebcdic'))
+
+
+def _magic_handle(kind, *flags):
+    """This thread's libmagic handle of ``kind``, opened with the magic
+    module's ``flags``, by name, the first time it is asked for.
+
+    :raises OSError: if libmagic cannot be opened or load its database
+    """
+    handle = getattr(_magic_handles, kind, None)
+    if handle is None:
+        bits = 0
+        for flag in flags:
+            bits |= getattr(magic, flag, 0)
+        handle = magic.open(bits)
+        if handle is None:
+            raise OSError('libmagic could not be opened')
+        if handle.load() == -1:
+            handle.close()
+            raise OSError('libmagic could not load its database')
+        setattr(_magic_handles, kind, handle)
+    return handle
+
+
+def _magic_mime(fname):
+    """The MIME type and encoding libmagic gives ``fname``, as
+    ``magic.detect_from_filename()`` gives them, without the description
+    it also asks libmagic for: sos does not read it, and it takes as long
+    again. Both python3-file-magic and python-magic's compatible layer,
+    which sos needs for ``detect_from_filename()``, have ``open()``.
+
+    :param fname:   The full path of the file to check
+    :type fname:    ``str``
+
+    :returns:   The MIME type and the encoding
+    :rtype:     ``tuple``, ``(str, str)``
+    """
+    handle = _magic_handle('mime', 'MAGIC_MIME_TYPE', 'MAGIC_MIME_ENCODING')
+    mime_type, encoding = handle.file(fname).split('; ')
+    return mime_type, encoding.replace('charset=', '')
+
+
+def _magic_encoding(fname):
+    """The MIME encoding libmagic gives ``fname`` with none of the checks
+    for its type, see _TYPE_CHECKS: the encoding ``_magic_mime()`` gives,
+    in about a twentieth of the time. Where libmagic cannot say, as for a
+    file it cannot read, this is its error text, or None.
+
+    :param fname:   The full path of the file to check
+    :type fname:    ``str``
+
+    :rtype:     ``str``
+    """
+    try:
+        handle = _magic_handle('encoding', 'MAGIC_MIME_ENCODING',
+                               *_TYPE_CHECKS)
+        return handle.file(fname)
+    except Exception:  # pylint: disable=broad-except
+        # whatever fails here leaves the question to _magic_mime()
+        return None
+
+
 def file_is_binary(fname):
     """Helper to determine if a given file contains binary content or not.
 
@@ -192,14 +270,18 @@ def file_is_binary(fname):
     """
     if magic_mod:
         try:
-            _ftup = magic.detect_from_filename(fname)
+            # most files are text, which their encoding says, and finding
+            # their type as well takes far longer
+            if _magic_encoding(fname) in _TEXT_ENCODINGS:
+                return False
+            mime_type, encoding = _magic_mime(fname)
             _mimes = ['text/', 'inode/']
             # since `magic` (as well as "file" cmd) treats audit logs as
             # binary files due to 0x1d separator, we need to explicitly mark
             # audit.log and audit.log.[1-9]* as non-binary
             return (
-                _ftup.encoding == 'binary' and not
-                any(_ftup.mime_type.startswith(_mt) for _mt in _mimes) and not
+                encoding == 'binary' and not
+                any(mime_type.startswith(_mt) for _mt in _mimes) and not
                 bool(re.search(r'audit\.log(?:\.[1-9]\d*)?$', fname))
             )
         except Exception:

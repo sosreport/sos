@@ -1000,6 +1000,38 @@ class StrictTokenisationTests(unittest.TestCase):
                     f'"user":"ELLINGSON\\{users.mapping.get("nikon")}",'
                     f'"raw":"\\\\ngibson"}}')
 
+    def test_the_pattern_for_a_line_finds_what_the_plain_one_does(self):
+        names = SoSHostnameParser(config={})
+        plain = names.plain_pattern
+
+        def spans(pattern, line):
+            return [tuple(match.span(group)
+                          for group in range(plain.groups + 1))
+                    for match in pattern.finditer(line)]
+
+        lines = ['ip_gibson.example.com', '_msdcs.example.com',
+                 'a__b.example.com', '__init__.py.example.com', 'x_.y_.com',
+                 '\u00e9_razor.example.com', '\u0131_blade.example.com',
+                 'kernel.org_', 'foo-_bar.example.com', '_.a_b',
+                 'id_rollerblades.ellingson.com:443 _nikon.ellingson.com']
+        # and at the bounds of a name's length and its last label's
+        for size in (199, 200, 201):
+            lines += [f"{'a' * size}.com", f"x_{'b' * size}.com",
+                      f"_{'c' * size}.example.com"]
+        for size in (63, 64):
+            lines += [f"gibson.{'z' * size}", f"id_gibson.{'z' * size}_"]
+        dice = random.Random(1995)
+        lines += [''.join(dice.choice('aZ09-._ :/\u00e9\u0131')
+                          for _ in range(dice.randint(1, 30)))
+                  for _ in range(5000)]
+        # long runs of a name's characters
+        lines += [''.join(dice.choice('aaaaaaaa0-...__ ')
+                          for _ in range(dice.randint(150, 320)))
+                  for _ in range(500)]
+        self.assertEqual([line for line in lines
+                          if spans(names._pattern(line), line) !=
+                          spans(plain, line)], [])
+
     def test_strict_split_rsyslog_decimal_009(self):
         """rsyslog #009 (TAB) is recognised as a split boundary."""
         self.assertIn('secret', self._split_tokens('#009secret#009'))
