@@ -663,14 +663,11 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
 
     def export_entries(self):
         """Each network with its obfuscated network and hosts, in the shape
-        ``load_config`` reads back. Every value is checked to parse; a
-        failure is a bug and raises.
+        ``load_config`` reads back. Every value parsed as it was given or
+        loaded, so none is parsed again here.
         """
         entries = {}
         for net in self.networks.values():
-            ipaddress.IPv6Interface(net.obfuscated_address)
-            for fake_host in net.hosts.values():
-                ipaddress.IPv6Address(fake_host)
             held = [str(net.real)] if \
                 net.obfuscated_address == str(net.real) else []
             held += [host for host, fake in net.hosts.items() if host == fake]
@@ -684,9 +681,7 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
                 'hosts': {host: fake for host, fake in net.hosts.items()
                           if host != fake},
             }
-        for group, fake in self._groups.items():
-            ipaddress.IPv6Address(fake)
-            entries[group] = fake
+        entries.update(self._groups)
         return entries
 
     def export_section(self):

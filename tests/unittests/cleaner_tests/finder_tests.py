@@ -7,6 +7,7 @@
 # See the LICENSE file in the source distribution for further information.
 
 import ast
+import contextlib
 import ipaddress
 import itertools
 import os
@@ -31,10 +32,109 @@ from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser
 from sos.cleaner.parsers.username_parser import SoSUsernameParser
 from sos.cleaner.finders import Finder, finder_classes, finders_for
 from sos.cleaner.finders.octal_client_ids import quoted
-from sos.cleaner.engine.scan import ScanResult
+from sos.cleaner.engine.scan import SCAN, FileAction, ScanResult
 from sos.cleaner.preppers.mac import MacPrepper
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _run_cleaner)
+
+
+class CleanedLineTests(_ArchiveFixture, unittest.TestCase):
+    """Pass two gives a line it read before under the same setup of the
+    parsers what it made of the line then, which is what cleaning it again
+    gives: in each file, with the counts and the misses."""
+
+    # cleaned in this order: where the IP map is only looked up, where the
+    # finder of the forms ps cuts user names to runs, and twice where it
+    # does not
+    FILES = ('etc/hosts.allow', 'sos_commands/process/ps_auxwww',
+             'var/log/messages', 'var/log/secure')
+    LINES = ['crashov+  812  sshd: crashoverride\n',
+             'peer 10.20.30.40 up\n',
+             # a miss where misses are counted
+             'peer 10.99.99.99 up\n',
+             '\n',
+             'crashov+  812  sshd: crashoverride\n',
+             # too long to be remembered
+             f"{'x' * 5000} 10.20.30.40\n"]
+
+    def _clean(self, **limits):
+        """Each file's content, the counts given the archive, the misses by
+        map and the lines cleaned, with the engine's ``limits``"""
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        for rel_name in self.FILES:
+            path = join(root, rel_name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w', encoding='utf-8') as dest:
+                dest.writelines(self.LINES)
+        archive = mock.Mock(extracted_path=root)
+        # the names here are short enough to keep as they are
+        archive.fit_name_max.side_effect = lambda name: name
+        engine = FileEngine(archive, False, 'obfuscate')
+        users = SoSUsernameParser(config={})
+        users.mapping.add('crashoverride')
+        addresses = SoSIPParser(config={})
+        addresses.mapping.get('10.20.30.40')
+        engine.parsers = [addresses, users]
+        engine.file_actions = {
+            rel_name: FileAction(SCAN, ('ip_map', 'username_map'), ())
+            for rel_name in self.FILES}
+        engine.file_actions['etc/hosts.allow'] = FileAction(
+            SCAN, ('username_map',), ('ip_map',))
+        for parser in engine.parsers:
+            parser.generate_item_regexes()
+            parser.mapping.freeze()
+            parser.remember()
+        cleaned = []
+        clean_line = FileEngine.obfuscate_line
+
+        def noted(self, line, parsers=None):
+            cleaned.append(line)
+            return clean_line(self, line, parsers)
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(
+                FileEngine, 'obfuscate_line', noted))
+            for name, limit in limits.items():
+                stack.enter_context(mock.patch(
+                    f"sos.cleaner.engine.{name}", limit))
+            try:
+                for rel_name in self.FILES:
+                    engine.obfuscate_arc_file(join(root, rel_name))
+            finally:
+                misses = {parser.map_file_key: parser.mapping.thaw()
+                          for parser in engine.parsers}
+        self.assertEqual(engine.failed_files, [])
+        contents = {}
+        for rel_name in self.FILES:
+            with open(join(root, rel_name), encoding='utf-8') as content:
+                contents[rel_name] = content.read()
+        return (contents, archive.update_sub_count.call_args_list, misses,
+                cleaned, users.mapping.get('crashoverride'),
+                sum(map(len, engine._photographic.values())))
+
+    def test_a_line_read_again_is_given_what_cleaning_it_gives(self):
+        each = self._clean(CLEANED_LINE_MAX=-1)
+        self.assertEqual(len(each[3]), len(self.FILES) * len(self.LINES))
+        contents, _, misses, _, crash, *_ = each
+        for rel_name, content in contents.items():
+            # the forms ps cuts names to are names in its output alone
+            self.assertEqual(content.startswith('crashov+ '),
+                             rel_name != 'sos_commands/process/ps_auxwww')
+            self.assertIn(crash, content)
+            self.assertNotIn('10.20.30.40', content)
+        # first where misses are counted
+        self.assertEqual(misses, {
+            'ip_map': {'10.99.99.99': 'sos_commands/process/ps_auxwww'},
+            'username_map': {}})
+        for limits in ({}, {'CLEANED_LINES': 2}, {'CLEANED_TEXT': 100}):
+            with self.subTest(limits=limits):
+                remembered = self._clean(**limits)
+                self.assertEqual(remembered[:3], each[:3])
+                # some are read again, and no more are held than may be
+                self.assertLess(len(remembered[3]), len(each[3]))
+                self.assertLessEqual(remembered[5],
+                                     limits.get('CLEANED_LINES', 1 << 14))
 
 
 class DashedIPv4(Finder):

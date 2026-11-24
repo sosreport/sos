@@ -52,7 +52,8 @@ _BOMS = (
 
 # a text file larger than this, or than an even share of the files of its
 # pass per job where that is larger, is cleaned in parts, see
-# FileEngine.plan_work()
+# FileEngine.plan_work(). sos collect's pass one, whose files stream in,
+# cuts one larger than this alone, see CollectScan
 SPLIT_SIZE = 64 * 1024 * 1024
 # the least a part of a file cut in parts holds, see part_count()
 PART_SIZE = 8 * 1024 * 1024
@@ -62,6 +63,13 @@ PART_SIZE = 8 * 1024 * 1024
 TEMP_PREFIX = f'.sos-clean-{os.getpid()}-'
 # how much is read at a time for the end of the line a cut falls in
 _CUT_READ = 64 * 1024
+# pass two remembers what it made of this many lines at most, and of this
+# much of their text, see FileEngine._clean_lines(): at either limit it
+# forgets them all. A line longer than CLEANED_LINE_MAX is cleaned each
+# time it is read, as few such lines are read twice
+CLEANED_LINES = 1 << 14
+CLEANED_TEXT = 16 * 1024 * 1024
+CLEANED_LINE_MAX = 4096
 
 FilePart = namedtuple('FilePart', ('path', 'key', 'index', 'count', 'start',
                                    'end', 'action', 'read'),
@@ -189,6 +197,12 @@ class FileEngine():
         # files that could not be obfuscated and were removed, by name
         # relative to the archive's root
         self.failed_files = []
+        # pass two's photographic memory: what it made of each line it
+        # cleaned, by line, under each setup of the parsers that cleaned
+        # it, see _clean_lines(), and how many lines and characters that is
+        self._photographic = {}
+        self._held_lines = 0
+        self._held_text = 0
 
     # Trees of kernel and firmware state. A file there that cannot be
     # obfuscated, such as an ACPI table, is the kernel's own data and is
@@ -480,15 +494,32 @@ class FileEngine():
 
     def _clean_lines(self, raw, cleaned, parsers, audit):
         """Write each line of ``raw`` to ``cleaned`` as ``parsers`` clean
-        it, see ``_rewrite_file()``.
+        it, see ``_rewrite_file()``. With every map frozen, as in pass two,
+        what a line becomes depends on the line and on the setup of the
+        parsers alone, see ``SoSCleanerParser.cleaning_setup()``: a line
+        cleaned before under the same setup, in this file or another, is
+        given what it was made then, with its count, and not cleaned again.
+        All that cleaning it again would do besides is note its misses
+        again, which keeps the first, see ``SoSMap._miss()``.
 
         :returns:   The number of matches, and whether a line changed
         :rtype:     ``tuple``
         """
         subs = 0
         changed = False
+        known = None
+        if all(parser.mapping.frozen for parser in parsers):
+            setup = tuple((parser, parser.cleaning_setup())
+                          for parser in parsers)
+            known = self._photographic.setdefault(setup, {})
         for line in raw:
-            new_line, cnt = self.obfuscate_line(line, parsers)
+            remember = known is not None and len(line) <= CLEANED_LINE_MAX
+            got = known.get(line) if remember else None
+            if got is None:
+                got = self.obfuscate_line(line, parsers)
+                if remember:
+                    self._remember_cleaned(known, line, got)
+            new_line, cnt = got
             if audit or is_audit_record(line):
                 new_line, more = rewrite_hex_fields(
                     new_line,
@@ -498,6 +529,24 @@ class FileEngine():
             changed = changed or new_line != line
             cleaned.write(new_line)
         return subs, changed
+
+    def _remember_cleaned(self, known, line, cleaned):
+        """Keep in ``known`` that ``line`` was cleaned to ``cleaned``, the
+        line and count ``obfuscate_line()`` gave, see ``_clean_lines()``.
+        Past CLEANED_LINES lines or CLEANED_TEXT characters, every line
+        kept under every setup is forgotten first.
+        """
+        text = len(line)
+        if cleaned[0] is not line:
+            text += len(cleaned[0])
+        if self._held_lines >= CLEANED_LINES or \
+                self._held_text + text > CLEANED_TEXT:
+            for lines in self._photographic.values():
+                lines.clear()
+            self._held_lines = self._held_text = 0
+        known[line] = cleaned
+        self._held_lines += 1
+        self._held_text += text
 
     @staticmethod
     def _put_in_place(cleaned, filename):

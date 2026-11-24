@@ -19,9 +19,11 @@ from unittest import mock
 # PYCOMPAT
 from io import StringIO
 
+from sos import utilities
 from sos.utilities import (grep, is_executable, sos_get_command_output,
                            find, tail, shell_out, tac_logs, StdinWriter,
-                           SoSTimeoutError, BlockXZFile)
+                           SoSTimeoutError, BlockXZFile, file_is_binary,
+                           magic_mod)
 
 TEST_DIR = os.path.dirname(__file__)
 
@@ -120,6 +122,72 @@ class FindTest(unittest.TestCase):
     def test_not_in_pattern(self):
         leaves = find("leaf", TEST_DIR, path_pattern="tests/path")
         self.assertFalse(any(name.endswith("leaf") for name in leaves))
+
+
+@unittest.skipUnless(magic_mod, 'the magic module is not installed')
+class FileIsBinaryTest(unittest.TestCase):
+
+    def setUp(self):
+        garbage_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, garbage_dir)
+        self.files = {}
+        for name, data in (
+                ('notes.txt', b'relay to mx1.example.com\n'),
+                ('empty', b''),
+                ('garbage.bin', bytes(range(256)) * 16),
+                ('audit.log', b'type=USER_LOGIN msg=audit(1.0:2): \x1d'
+                              b'UID="root"\n'),
+                ('latin1.txt', 'caf\u00e9 cr\u00e8me\n'.encode('latin-1')),
+                ('bom.txt', '\ufeffword\n'.encode('utf-16')),
+                ('utf8.txt', 'caf\u00e9 cr\u00e8me\n'.encode('utf-8')),
+                ('notes.xz', lzma.compress(b'relay to mx1.example.com\n')),
+                ('crash_and_burn', b'\x7fELF\x02\x01\x01' + bytes(57))):
+            path = os.path.join(garbage_dir, name)
+            with open(path, 'wb') as dest:
+                dest.write(data)
+            self.files[name] = path
+
+    def test_libmagic_gives_what_detect_from_filename_does(self):
+        for name, path in self.files.items():
+            with self.subTest(name=name):
+                found = utilities.magic.detect_from_filename(path)
+                self.assertEqual(utilities._magic_mime(path),
+                                 (found.mime_type, found.encoding))
+
+    def test_the_encoding_and_the_type_say_whether_a_file_is_binary(self):
+        found = {name: file_is_binary(path)
+                 for name, path in self.files.items()}
+        self.assertEqual(found, {
+            'notes.txt': False, 'empty': False, 'garbage.bin': True,
+            'audit.log': False, 'latin1.txt': False, 'bom.txt': False,
+            'utf8.txt': False, 'notes.xz': True, 'crash_and_burn': True})
+        # what the type and the encoding together give
+        with mock.patch.object(utilities, '_magic_encoding',
+                               return_value=None):
+            self.assertEqual({name: file_is_binary(path)
+                              for name, path in self.files.items()}, found)
+
+    def test_a_file_libmagic_cannot_read_is_left_to_the_type_check(self):
+        gone = os.path.join(os.path.dirname(self.files['empty']), 'gone')
+        # the error text libmagic gives for the encoding names none
+        self.assertNotIn(utilities._magic_encoding(gone),
+                         utilities._TEXT_ENCODINGS)
+        with self.assertRaises(FileNotFoundError):
+            file_is_binary(gone)
+
+    def test_a_thread_opens_each_libmagic_handle_once(self):
+        # each opened again would keep its database in memory
+        def check():
+            for _ in range(3):
+                for name in ('notes.txt', 'garbage.bin'):
+                    file_is_binary(self.files[name])
+
+        with mock.patch.object(utilities.magic, 'open',
+                               wraps=utilities.magic.open) as opened:
+            thread = threading.Thread(target=check)
+            thread.start()
+            thread.join()
+        self.assertEqual(opened.call_count, 2)
 
 
 class TacTest(unittest.TestCase):

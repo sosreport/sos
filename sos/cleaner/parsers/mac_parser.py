@@ -231,6 +231,8 @@ class SoSMacParser(SoSCleanerParser):
         r'[:\-_](?:(?:[0-9a-fA-F]{2}[:\-_]){4}|(?:[0-9a-fA-F]{4}[:-]){2})'
     )
     LEAD = 4
+    # the line _may_match() was last asked about, and its answer
+    _asked = (None, False)
     regex_pattern = re.compile(
         rf'(({IPV6_REG_8HEX})|({IPV6_REG_4HEX})|({IPV4_REG}))'
     )
@@ -379,6 +381,27 @@ class SoSMacParser(SoSCleanerParser):
         self.mapping.guid_values()
 
     def _parse_known_forms(self, line):
+        # every form _digit_runs() looks for holds a match of BARE_MAC, a
+        # scan that costs a fraction of theirs
+        found = self._digit_runs(line) if BARE_MAC.search(line) else []
+        for start, end, forms in socket_addresses(line):
+            for address, swapped in forms:
+                mac = eui64_mac(address.compressed)
+                fake = (None if mac is None or self.mapping.taken_as_fake(mac)
+                        else self.mapping.known(mac))
+                if fake is not None:
+                    found.append((start, end, socket_form(
+                        with_eui64(address.compressed, fake), swapped)))
+                    break
+        found.extend(self._flow_macs(line))
+        found.extend(self._after_hex_words(line))
+        return self._put_values(line, found)
+
+    def _digit_runs(self, line):
+        """The ``(start, end, value)`` of each address the map knows that
+        ``line`` writes as a run of digits: 12 hex digits or Cisco's dotted
+        form, see bare_macs(), 16 of a GUID, and an Open vSwitch datapath
+        ID, see _datapath_ids()."""
         found = []
         written = bare_macs(line)
         if written:
@@ -399,18 +422,7 @@ class SoSMacParser(SoSCleanerParser):
             found.append((match.start(1), match.end(1),
                           as_written(fake, digits)))
         found.extend(self._datapath_ids(line, guids))
-        for start, end, forms in socket_addresses(line):
-            for address, swapped in forms:
-                mac = eui64_mac(address.compressed)
-                fake = (None if mac is None or self.mapping.taken_as_fake(mac)
-                        else self.mapping.known(mac))
-                if fake is not None:
-                    found.append((start, end, socket_form(
-                        with_eui64(address.compressed, fake), swapped)))
-                    break
-        found.extend(self._flow_macs(line))
-        found.extend(self._after_hex_words(line))
-        return self._put_values(line, found)
+        return found
 
     def _datapath_ids(self, line, guids):
         """The ``(start, end, value)`` of the address of each Open vSwitch
@@ -488,7 +500,11 @@ class SoSMacParser(SoSCleanerParser):
         return name, count + more
 
     def _may_match(self, line):
-        return self._quick_check.search(line) is not None
+        # asked twice of each line, by _after_hex_words() and _parse_line(),
+        # which mostly have it as one str
+        if line is not self._asked[0]:
+            self._asked = (line, self._quick_check.search(line) is not None)
+        return self._asked[1]
 
     def _pattern_texts(self, line):
         """The text and start of each MAC address the pattern finds in

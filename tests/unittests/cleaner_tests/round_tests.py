@@ -402,6 +402,25 @@ class LockedRoundTests(unittest.TestCase):
             self.assertTrue(mapping.domain_name_in_loaded_domains(name), name)
         self.assertEqual(len(mapping.domains_after('ellingson.')), 2)
 
+    def test_a_round_takes_in_what_another_run_committed(self):
+        cleaner, parsers = _in_place_cleaner(self, self._workdir())
+        addresses = parsers['ip_map'].mapping
+        path = cleaner.opts.map_file
+        with cleaner.rounds.locked():
+            addresses.get('10.1.1.1')
+        with cleaner.rounds.locked():
+            addresses.get('10.1.1.2')
+        # another run commits, and the next round takes in its value
+        other = SoSIPMap(config=addresses.export_section())
+        theirs = other.get('10.1.1.3')
+        _commit(MapFile(path), {'ip_map': other.export_section()})
+        for _ in range(2):
+            with cleaner.rounds.locked():
+                pass
+        self.assertEqual(addresses.known('10.1.1.3'), theirs)
+        self.assertEqual(set(self._entries(path)['ip_map']),
+                         {'10.1.1.1', '10.1.1.2', '10.1.1.3'})
+
     def test_a_domain_committed_before_pass_one_names_hosts(self):
         cleaner, parsers = _in_place_cleaner(self, self._workdir())
         mapping = parsers['hostname_map'].mapping

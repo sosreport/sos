@@ -336,9 +336,10 @@ class MapFileTests(unittest.TestCase):
         eio = OSError(errno.EIO, 'Input/output error')
         with tempfile.TemporaryDirectory() as workdir:
             path = self._write(workdir, content)
-            with mock.patch('sos.cleaner.mapfile.json.load', side_effect=eio):
+            with mock.patch('sos.cleaner.mapfile.json.loads', side_effect=eio):
                 mf = self._read(path)
             self.assertEqual(mf.sections, {})
+            self.assertIsNone(mf.digest)
             self.assertTrue(mf.read_only)
             self.assertEqual([lvl for lvl, _ in self.notices], ['error'])
             self.assertIn('left as it is', self.notices[0][1])
@@ -347,7 +348,7 @@ class MapFileTests(unittest.TestCase):
                     pass
             # nor when the file could be read first, and not in the round
             readable = self._read(path)
-            with mock.patch('sos.cleaner.mapfile.json.load', side_effect=eio):
+            with mock.patch('sos.cleaner.mapfile.json.loads', side_effect=eio):
                 with self.assertRaises(OSError):
                     with readable.round(lambda: ours):
                         pass

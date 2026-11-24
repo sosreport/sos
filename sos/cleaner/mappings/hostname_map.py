@@ -59,6 +59,17 @@ def _not_domain(item, kind=None):
     return not _is_domain(item, kind)
 
 
+def _may_write(line, words):
+    """Whether ``line`` may write one of ``words``, given in lower case,
+    in any case that re.I matches: not where the line is ASCII, so that
+    re.I matches no other letter for one of theirs, and none of them is in
+    it in lower case. ``words`` is None where one of them is not ASCII."""
+    if words is None or not line.isascii():
+        return True
+    lowered = line.lower()
+    return any(word in lowered for word in words)
+
+
 class SoSHostnameMap(SoSMap):
     """Mapping store for hostnames and domain names
 
@@ -588,7 +599,8 @@ class SoSHostnameMap(SoSMap):
         Every context needs a label's first word whole, so a line none of
         whose basic tokens is one is not searched: earlier parsers only
         replace keys, and ``tokens``, those of the line as read, hold
-        every word the line still has.
+        every word the line still has. Nor is one that no longer writes a
+        label, as once this parser has replaced the names it stood in.
 
         :param tokens:  The tokens of the line as read, shared with the
                         other maps; split from ``line`` when not given
@@ -599,8 +611,9 @@ class SoSHostnameMap(SoSMap):
             return []
         if tokens is None:
             tokens = LineTokens(line)
-        heads, pattern = made
-        if heads.isdisjoint(tokens.get(BASIC_SPLIT)):
+        heads, labels, pattern = made
+        if heads.isdisjoint(tokens.get(BASIC_SPLIT)) or \
+                not _may_write(line, labels):
             return []
         found = []
         for match in pattern.finditer(line):
@@ -636,10 +649,11 @@ class SoSHostnameMap(SoSMap):
                           for label in labels)
         heads = frozenset(BASIC_SPLIT.split(label.lower(), maxsplit=1)[0]
                           for label in labels)
+        written = tuple(label.lower() for label in labels)
         top = self._top_level
         # the end of a word, which a sentence's '.' may follow
         end = r'(?![\w-])(?!\.\w)'
-        return heads, re.compile(
+        pattern = re.compile(
             rf'(?i:(?<![\w.-])({either})'
             rf'(?=\\{{2,}}[\w$]|\\(?![ntrfbux0])[\w$]))'
             rf'|(?<![\w.-])({capitals})(?=[\\+][\w$])'
@@ -656,6 +670,8 @@ class SoSHostnameMap(SoSMap):
             rf'(?<!(?<![\w.-])vm\.)(?<!(?<![\w.-])fs\.)'
             rf'(?<!(?<![\w.-])kernel\.)({either})'
             rf'(?=(?:\.[a-z0-9-]+)+\.?(?![\w.-])))')
+        return (heads, written if all(map(str.isascii, written)) else None,
+                pattern)
 
     def leave_module_words(self, words):
         """Keep as words, see ``add_regex_item()``, the labels of
@@ -821,8 +837,8 @@ class SoSHostnameMap(SoSMap):
                         break
                     start += len(labels[first]) + len(sep)
         if '.' in line:
-            gate, table, run = self._reversed_domains()
-            if gate is not None:
+            gate, table, run, ends = self._reversed_domains()
+            if gate is not None and _may_write(line, ends):
                 found.extend(self._reversed_in(line, gate, table, run))
         return found
 
@@ -901,9 +917,12 @@ class SoSHostnameMap(SoSMap):
         would take longer on each line with each domain the map knows.
         And a pattern for a run of labels from where such a domain starts,
         no longer than the longest of them, as a run of thousands would
-        otherwise be read again from each label of it.
+        otherwise be read again from each label of it. Last, their
+        top-level domains, each with the '.' after it, in lower case, one
+        of which a line must write for the first pattern to match, see
+        ``_may_write()``.
 
-        :rtype: ``tuple``, ``(re.Pattern, dict, re.Pattern)``
+        :rtype: ``tuple``, ``(re.Pattern, dict, re.Pattern, tuple)``
         """
         return self.lookup_table('reversed', self._reversed_table)
 
@@ -916,14 +935,17 @@ class SoSHostnameMap(SoSMap):
                     table['.'.join(reversed(f"{dname}.{tld}".split('.')))] = \
                         '.'.join(reversed(fake.split('.')))
         if not table:
-            return None, table, None
+            return None, table, None, None
         tlds = '|'.join(sorted({re.escape(name.split('.', 1)[0])
                                 for name in table}))
         most = max(name.count('.') for name in table)
+        ends = tuple(sorted({f"{name.split('.', 1)[0].lower()}."
+                             for name in table}))
         return (re.compile(rf'(?<![0-9a-z-])(?:{tlds})\.[0-9a-z-]', re.I),
                 table,
                 re.compile(rf'[0-9a-z-]{{1,63}}(?:\.[0-9a-z-]{{1,63}})'
-                           rf'{{0,{most}}}', re.I))
+                           rf'{{0,{most}}}', re.I),
+                ends if all(map(str.isascii, ends)) else None)
 
     def underscore_names(self):
         """A pattern for the names the map knows that hold a '_', as

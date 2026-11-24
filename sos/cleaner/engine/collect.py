@@ -41,7 +41,7 @@ import time
 from sos.cleaner.archives import (extract_archive,
                                   make_safer_extract_filter,
                                   tarball_damage, unpack_dir)
-from sos.cleaner.engine import FilePart, part_count, split_limit
+from sos.cleaner.engine import SPLIT_SIZE, FilePart, part_count
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
 from sos.cleaner.archives.members import member_parts
 from sos.cleaner.engine.pipeline import scan_names
@@ -369,9 +369,12 @@ class CollectScan():
         self.unreadable = list(unreadable)
         self.readers = readers or self.jobs + 1
         self.one_node = one_node
-        # a file larger than this is handed to the scanners in parts
-        self.split_at = split_limit(
-            sum(node.size_read or 0 for node in nodes), self.jobs)
+        # a file larger than this is handed to the scanners in parts. The
+        # files come as the nodes are read, so a large one may come last,
+        # when the others are done: an even share of all the nodes' bytes
+        # per job, as a pass over files known at its start allows, see
+        # split_limit(), would leave it to one scanner
+        self.split_at = SPLIT_SIZE
         self._cut = itertools.count()
         self.children = context.children
         self.slots = [multiprocessing.Semaphore(self.jobs * WAITING)

@@ -27,5 +27,14 @@ class SoSKeywordParser(SoSCleanerParser):
         """No line holds a match: the parser has no pattern."""
         return False
 
+    def parse_line(self, line, tokens=None):
+        """A map that holds no keyword, as in a run given none, has nothing
+        to replace in a line and no miss to note: the parser has no
+        pattern and no finders, and finds only the keywords the map holds.
+        """
+        if not self.mapping.dataset:
+            return line, 0
+        return super().parse_line(line, tokens)
+
     def _parse_line(self, line):
         return line, 0
