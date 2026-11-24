@@ -44,8 +44,8 @@ class Libraries(Plugin, IndependentPlugin):
                 dirs.add(fqlib[1].rsplit('/', 1)[0])
 
             if dirs:
-                self.add_dir_listing(
-                    f"{' '.join(dirs)}",
+                self.add_cmd_output(
+                    f"ls -alZ {' '.join(sorted(dirs))}",
                     suggest_filename='ld_so_cache'
                 )
 
