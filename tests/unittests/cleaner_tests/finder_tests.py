@@ -8,9 +8,12 @@
 
 import ast
 import ipaddress
+import itertools
 import os
 import re
+import shutil
 import struct
+import tempfile
 import time
 import unittest
 from os.path import join
@@ -20,13 +23,16 @@ from sos.cleaner.engine import FileEngine
 from sos.cleaner.engine.audit import hex_fields, rewrite_hex_fields
 from sos.cleaner.codecs.ipv6 import compact_form
 from sos.cleaner.parsers.ip_parser import SoSIPParser
-from sos.cleaner.parsers.mac_parser import SoSMacParser, with_eui64
+from sos.cleaner.parsers.mac_parser import SoSMacParser
+from sos.cleaner.codecs.mac import unpadded, with_eui64
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
 from sos.cleaner.parsers.keyword_parser import SoSKeywordParser
 from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser
 from sos.cleaner.parsers.username_parser import SoSUsernameParser
 from sos.cleaner.finders import Finder, finder_classes, finders_for
+from sos.cleaner.finders.octal_client_ids import quoted
 from sos.cleaner.engine.scan import ScanResult
+from sos.cleaner.preppers.mac import MacPrepper
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _run_cleaner)
 
@@ -100,38 +106,108 @@ class FinderTests(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertEqual(misses, {})
 
+    def test_an_nfs_clients_servers_are_replaced_in_hex(self):
+        rows = (
+            ('servers', 'v4 0a4d0d1e  801   1 10.77.13.30'),
+            ('servers', 'v4 20010db8007700130000000000000030  801   1 x'),
+            ('volumes', 'v4 0a4d0d1f  801 0:52  d4e8fa38a1b2c3d4:0  no'),
+            ('volumes', 'v3 20010db8007700130000000000000031  801 0:53  '
+                        'd4e8fa38a1b2c3d5:0  no'))
+        for cls, server in ((SoSIPParser, '10.77.13.31'),
+                            (SoSIPv6Parser, '2001:db8:77:13::31')):
+            parser = cls(config={})
+            with self.subTest(parser=parser.name):
+                for name, line in rows:
+                    with parser.cleaning_file(f"proc/fs/nfsfs/{name}"):
+                        for item, _ in parser.scan_line(line):
+                            parser.mapping.get(item)
+                # the server of a share mounted by its name is given a
+                # value from the hex alone
+                self.assertIn(server, parser.mapping.dataset)
+                parser.mapping.freeze()
+                try:
+                    for name, line in rows:
+                        with parser.cleaning_file(f"proc/fs/nfsfs/{name}"):
+                            cleaned = parser.parse_line(line)[0]
+                        digits = line.split()[1]
+                        if len(digits) == (8 if cls is SoSIPParser else 32):
+                            self.assertNotIn(digits, cleaned)
+                        # elsewhere such a row is no NFS client's
+                        with parser.cleaning_file('var/log/messages'):
+                            self.assertIn(digits, parser.parse_line(line)[0])
+                finally:
+                    self.assertEqual(parser.mapping.thaw(), {})
+        parser = SoSIPParser(config={})
+        with parser.cleaning_file('proc/fs/nfsfs/servers'):
+            line = rows[0][1]
+            for item, _ in parser.scan_line(line):
+                parser.mapping.get(item)
+            fake = parser.mapping.dataset['10.77.13.30']
+            self.assertEqual(parser.parse_line(line)[0],
+                             f"v4 {bytes(map(int, fake.split('.'))).hex()}"
+                             f"  801   1 {fake}")
+
+    LOG = 'var/log/messages'
+    # a file each finder runs in, and a line it finds an item in; one
+    # that only looks up replaces an item another line gives a value
+    LINES = {
+        SoSIPParser: [
+            (LOG, 'Reference ID    : 0A141E28 (time.example.net)'),
+            (LOG, 'query: 41.30.20.10.in-addr.arpa IN PTR'),
+            ('proc/fs/nfsfs/volumes', 'v4 0a141e2d  801 0:52  1:0  no'),
+            ('sos_commands/ntp/ntpq_-pn',
+             '-10.20.30.42    .GPS.   1 u   33   64  377    0.211'),
+            ('var/log/audit/audit.log',
+             'saddr=020000160A141E2B0000000000000000')],
+        SoSIPv6Parser: [
+            (LOG, 'tcp6 0 0 fd12:3456:789a::5:22 fd12:3456:789a::6:4022'),
+            (LOG, 'nat64 peer 2a02:1234:5678:9abc::10.20.30.50 end'),
+            (LOG, '20010db8000000000000000000000009 01 40 00 80 eth0'),
+            ('proc/fs/nfsfs/servers',
+             'v4 fd123456789a000000000000000000aa  801   1 x'),
+            (LOG, 'zone "c.b.a.9.8.7.6.5.4.3.2.1.2.1.d.f.ip6.arpa" IN {'),
+            (LOG, 'from /fd12:3456:789a:0:0:0:0:7:51234'),
+            ('sos_commands/ntp/ntpq_-pn',
+             'xfd12:3456:789a::8  .GPS.   1 u   33   64  377'),
+            ('sos_commands/ntp/ntpq_-pn',
+             '*fd12:3456:789a: .GPS.   1 u   33   64  377'),
+            ('var/log/audit/audit.log',
+             'saddr=0A00001600000000FD123456789A00000000'
+             '00000000000900000000'),
+            ('var/log/haproxy.log', 'local=fd12:3456:789a::5:8443 x'),
+            (LOG, 'Accepted from 2a02:8108:1c0:6e00::17 port 22'),
+            ('sos_commands/login/last',
+             'zerocool pts/1        2a02:8108:1c0:6e Tue Nov 19 10:00')],
+        SoSMacParser: [
+            (LOG, 'inet6 fe80::5054:ff:fe12:3456/64 scope link'),
+            (LOG, 'dev enx525400123457 up'),
+            (LOG, 'client-id 1:52:54:0:12:34:58;'),
+            (LOG, 'Port GUID: 0x0002c903000a1b2c'),
+            ('sos_commands/networking/ip_-d_link',
+             'bridge_id 8000.52:54:0:12:34:59 root_port 0'),
+            ('var/lib/dhcp/dhclient6.leases',
+             'option dhcp6.client-id 0:3:0:1:52:54:0:12:34:5a;'),
+            ('var/lib/dhcpd/dhcpd.leases', r'uid "\001RT\000\0224X";')],
+    }
+
     def test_each_finder_of_a_parser_is_scanned_where_it_is_replaced(self):
-        lines = {
-            SoSIPParser: ['Reference ID    : 0A141E28 (time.example.net)',
-                          'query: 41.30.20.10.in-addr.arpa IN PTR'],
-            SoSIPv6Parser: [
-                'tcp6 0 0 fd12:3456:789a::5:22 fd12:3456:789a::6:4022 EST',
-                'nat64 peer 2a02:1234:5678:9abc::10.20.30.50 end',
-                '20010db8000000000000000000000009 01 40 00 80 eth0',
-                'zone "c.b.a.9.8.7.6.5.4.3.2.1.2.1.d.f.ip6.arpa" IN {',
-                'from /fd12:3456:789a:0:0:0:0:7:51234'],
-            SoSMacParser: [
-                'inet6 fe80::5054:ff:fe12:3456/64 scope link',
-                'dev enx525400123457 up',
-                'client-id 1:52:54:0:12:34:58;',
-                'Port GUID: 0x0002c903000a1b2c'],
-        }
-        for cls, cls_lines in lines.items():
+        for cls, cls_lines in self.LINES.items():
             parser = cls(config={})
             with self.subTest(parser=parser.name):
                 # each finder finds an item in one of the lines
                 for finder in parser.finders():
                     self.assertTrue(any(finder.find(line)
-                                        for line in cls_lines), finder)
-                for line in cls_lines:
-                    found = parser.scan_line(line)
-                    self.assertTrue(found, line)
-                    for item, _ in found:
-                        parser.mapping.get(item)
+                                        for _, line in cls_lines), finder)
+                for rel_name, line in cls_lines:
+                    with parser.cleaning_file(rel_name):
+                        for item, _ in parser.scan_line(line):
+                            parser.mapping.get(item)
                 parser.mapping.freeze()
                 try:
-                    for line in cls_lines:
-                        self.assertNotEqual(parser.parse_line(line)[0], line)
+                    for rel_name, line in cls_lines:
+                        with parser.cleaning_file(rel_name):
+                            self.assertNotEqual(parser.parse_line(line)[0],
+                                                line)
                 finally:
                     self.assertEqual(parser.mapping.thaw(), {})
 
@@ -192,6 +268,449 @@ class FinderTests(unittest.TestCase):
             self.assertEqual(result.items, items)
         # and runs those of a name again after the file
         self.assertEqual(parser._running.scanning, ())
+
+
+class FinderFormTests(_ArchiveFixture, unittest.TestCase):
+    """Forms of items only a finder reads: given values where the finder
+    is for, by pass one and pass two alike, and looked up elsewhere"""
+
+    @staticmethod
+    def _in(parser, rel_name, line):
+        """What pass one finds in ``line`` of the file ``rel_name``, and
+        what pass two writes in its place."""
+        with parser.cleaning_file(rel_name):
+            return parser.scan_line(line), parser.parse_line(line)[0]
+
+    def test_a_bridge_id_gives_its_mac_written_unpadded_a_value(self):
+        parser = SoSMacParser(config={})
+        ip_d = 'sos_commands/networking/ip_-d_address'
+        line = ('    bridge forward_delay 1500 bridge_id 8000.c:c4:7a:9e:31:62'
+                ' designated_root 8000.52:54:0:aa:1:2 root_port 0')
+        found, written = self._in(parser, ip_d, line)
+        self.assertEqual(found, [('0c:c4:7a:9e:31:62', line.index('c:c4')),
+                                 ('52:54:00:aa:01:02', line.index('52:54'))])
+        nic = parser.mapping.get('0c:c4:7a:9e:31:62')
+        root = parser.mapping.get('52:54:00:aa:01:02')
+        self.assertEqual(written, line.replace(
+            'c:c4:7a:9e:31:62', unpadded(nic)).replace(
+            '52:54:0:aa:1:2', unpadded(root)))
+        # the same value as where it is written padded
+        self.assertEqual(
+            self._in(parser, ip_d, 'link/ether 0c:c4:7a:9e:31:62 brd')[1],
+            f'link/ether {nic} brd')
+        # in a namespace's output, and in iproute2's JSON
+        for rel_name, form in (
+                ('sos_commands/networking/namespaces/ns1/'
+                 'ip_netns_exec_ns1_ip_-d_address_show',
+                 'designated_bridge 8000.c:c4:7a:9e:31:62 '),
+                ('sos_commands/networking/ip_-s_-d_link',
+                 '"bridge_id":"8000.c:c4:7a:9e:31:62",')):
+            with self.subTest(rel_name=rel_name):
+                self.assertEqual(self._in(parser, rel_name, form)[1],
+                                 form.replace('c:c4:7a:9e:31:62',
+                                              unpadded(nic)))
+        # padded, it is the pattern's alone
+        padded = 'bridge_id 8000.52:54:00:aa:01:03 x'
+        self.assertEqual(self._in(parser, ip_d, padded)[0],
+                         [('52:54:00:aa:01:03', 15)])
+        # elsewhere a known one is replaced and none is given a value
+        journal = 'kernel: br0: bridge_id 8000.c:c4:7a:9e:31:62 up'
+        self.assertEqual(self._in(parser, 'var/log/messages', journal),
+                         ([], journal.replace('c:c4:7a:9e:31:62',
+                                              unpadded(nic))))
+        other = 'kernel: br1: bridge_id 8000.2:0:0:0:0:9 up'
+        self.assertEqual(self._in(parser, 'var/log/messages', other),
+                         ([], other))
+
+    def test_the_mac_prepper_gives_bridge_ids_their_values(self):
+        files = {'sos_commands/networking/ip_-d_address':
+                 '3: br0: <BROADCAST,MULTICAST,UP> mtu 1500\n'
+                 '    link/ether 0c:c4:7a:9e:31:62 brd ff:ff:ff:ff:ff:ff\n'
+                 '    bridge forward_delay 1500 '
+                 'bridge_id 8000.c:c4:7a:9e:31:62 '
+                 'designated_root 8000.2:0:0:0:0:9 root_port 1\n'}
+        archive = mock.Mock(
+            spec_set=('is_sos', 'is_insights', 'get_file_content',
+                      'engine', 'ui_name', 'archive_name'),
+            is_sos=True, is_insights=False, ui_name='sosreport-gibson',
+            archive_name='sosreport-gibson',
+            get_file_content=lambda name: files.get(name, ''))
+        cleaner = self._cleaner(tempfile.mkdtemp(), start=True)
+        self.addCleanup(shutil.rmtree, os.path.dirname(cleaner.tmpdir))
+        self.addCleanup(cleaner.finalize)
+        cleaner.prep.prepare_archive(archive,
+                                     MacPrepper(options=cleaner.opts))
+        mac_map = {p.map_file_key: p.mapping
+                   for p in cleaner.parsers}['mac_map']
+        self.assertIn('0c:c4:7a:9e:31:62', mac_map.dataset)
+        self.assertIn('02:00:00:00:00:09', mac_map.dataset)
+
+    def test_a_duid_written_unpadded_gives_its_mac_a_value(self):
+        parser = SoSMacParser(config={})
+        lease = 'var/lib/dhcp/dhclient6.leases'
+        for line, mac in (
+                ('option dhcp6.client-id '
+                 '0:1:0:1:2a:bb:cc:dd:52:54:0:77:72:2;', '52:54:00:77:72:02'),
+                ('  option dhcp6.client-id 0:3:0:1:52:54:0:77:72:3;',
+                 '52:54:00:77:72:03'),
+                ('send dhcp-client-identifier ff:0:0:0:1:0:3:0:1:'
+                 '52:54:0:77:72:4;', '52:54:00:77:72:04')):
+            with self.subTest(line=line):
+                found, written = self._in(parser, lease, line)
+                cut = mac.replace(':0', ':')
+                self.assertEqual(found, [(mac, line.index(cut))])
+                self.assertEqual(written, line.replace(
+                    cut, unpadded(parser.mapping.get(mac))))
+        # a run with no layout that holds an address holds none
+        for line in ('option dhcp6.client-id 0:2:0:0:ab:1:2:3:4:5;',
+                     'key 1:2:3:4:5:6:7:8:9:a:b:c:d:e'):
+            with self.subTest(line=line):
+                self.assertEqual(self._in(parser, lease, line), ([], line))
+        # elsewhere a known one is replaced and none is given a value
+        line = 'dhclient: DUID 0:3:0:1:52:54:0:77:72:3 sent'
+        self.assertEqual(
+            self._in(parser, 'var/log/messages', line),
+            ([], line.replace('52:54:0:77:72:3', unpadded(
+                parser.mapping.get('52:54:00:77:72:03')))))
+        line = 'dhclient: DUID 0:3:0:1:52:54:0:77:72:9 sent'
+        self.assertEqual(self._in(parser, 'var/log/messages', line),
+                         ([], line))
+
+    def test_ntpq_peer_rows_give_their_addresses_values(self):
+        ip_parser, ipv6_parser = SoSIPParser(config={}), \
+            SoSIPv6Parser(config={})
+        ntpq = 'sos_commands/ntp/ntpq_-pn'
+        rest = '  10.77.80.1   2 u   33   64  377    0.211   -0.104   0.044'
+        for parser, first in ((ip_parser, '10.77.80.'),
+                              (ipv6_parser, '2001:db8:77:80::')):
+            for host, tally in enumerate('-.x+*', start=3):
+                peer = f"{first}{host}"
+                line = f"{tally}{peer}{rest}"
+                with self.subTest(peer=peer, tally=tally):
+                    found, written = self._in(parser, ntpq, line)
+                    self.assertIn((peer, 1), found)
+                    self.assertTrue(written.startswith(
+                        f"{tally}{parser.mapping.get(peer)} "))
+            # elsewhere a known one is replaced and none is given a value
+            peer = f"{first}3"
+            line = f"-{peer}{rest}"
+            found, written = self._in(parser, 'var/log/messages', line)
+            self.assertNotIn((peer, 1), found)
+            self.assertTrue(written.startswith(
+                f"-{parser.mapping.get(peer)} "))
+
+    def test_an_ntpq_peer_cut_short_is_looked_up(self):
+        # without -w, ntpq cuts the remote column to 15 characters
+        parser = SoSIPv6Parser(config={})
+        ntpq = 'sos_commands/ntp/ntpq_-pn'
+        rest = ' .GPS.            1 u   33   64  377    0.123    0.004   0.010'
+        server = parser.mapping.get('2001:470:1:258::123')
+        net = parser.mapping.get('2610:20:6f15::/48').split('/')[0]
+        for cut, value in (('2001:470:1:258:', server),
+                           ('2610:20:6f15:15', net),
+                           ('2620:fe:7:1:250', None)):
+            line = f"*{cut}{rest}"
+            with self.subTest(cut=cut):
+                found, written = self._in(parser, ntpq, line)
+                self.assertEqual(found, [])
+                self.assertEqual(written, line if value is None else
+                                 f"*{value[:15].ljust(15)}{rest}")
+        # a whole address is given a value, as NtpqPeersIPv6 gives one
+        line = f"+2001:db8::1:2:3{rest}"
+        self.assertIn(('2001:db8::1:2:3', 1), self._in(parser, ntpq, line)[0])
+
+    def test_an_audit_socket_address_is_given_its_value(self):
+        ip_parser, ipv6_parser = SoSIPParser(config={}), \
+            SoSIPv6Parser(config={})
+        audit = 'var/log/audit/audit.log'
+        head = 'type=SOCKADDR msg=audit(1763550000.123:4521): saddr='
+        v4 = f"{head}020000160A4D3C630000000000000000"
+        mapped = (f"{head}0A0000160000000000000000000000000000FFFF0A4D3C07"
+                  f"00000000")
+        v6 = (f"{head}0A0000160000000020010DB8007700010000000000000099"
+              f"00000000")
+        found, written = self._in(ip_parser, audit, v4)
+        self.assertEqual(found, [('10.77.60.99', len(head) + 8)])
+        fake = ip_parser.mapping.get('10.77.60.99')
+        self.assertEqual(written, v4.replace('0A4D3C63', bytes(
+            int(octet) for octet in fake.split('.')).hex().upper()))
+        found, written = self._in(ip_parser, audit, mapped)
+        self.assertEqual(found, [('10.77.60.7', len(head) + 40)])
+        # the IPv4 client of an AF_INET6 socket is the IPv4 map's alone
+        self.assertEqual(self._in(ipv6_parser, audit, mapped), ([], mapped))
+        found, written = self._in(ipv6_parser, audit, v6)
+        self.assertEqual(found, [('2001:db8:77:1::99', len(head) + 16)])
+        fake = ipv6_parser.mapping.get('2001:db8:77:1::99')
+        self.assertEqual(written, v6.replace(
+            '20010DB8007700010000000000000099',
+            f"{int(ipaddress.IPv6Address(fake)):032X}"))
+
+    def test_an_ipv6_address_is_parted_from_the_port_after_it(self):
+        parser = SoSIPv6Parser(config={})
+        log = 'var/log/haproxy.log'
+        # five digits are no group
+        for line, address in (
+                ('haproxy[1234]: 2001:db8:77:1::99:51234 [19/Nov/2026:10:00]',
+                 '2001:db8:77:1::99'),
+                ('[AF_INET6]2001:db8:77:1::98:61000 TLS: Initial packet',
+                 '2001:db8:77:1::98'),
+                ('peer fd00::7%eth0:40000 up', 'fd00::7')):
+            with self.subTest(line=line):
+                found, written = self._in(parser, log, line)
+                self.assertEqual(set(found), {(address, line.index(address))})
+                self.assertEqual(written, line.replace(
+                    address, parser.mapping.get(address)))
+        # up to four may be the last group of a longer address, which the
+        # map may hold as well: the pattern takes the whole, known or not
+        fake = parser.mapping.get('2001:db8:77:1::10')
+        for line, whole in (
+                ('inet6 2001:db8:77:1::10:1/64 scope global',
+                 '2001:db8:77:1::10:1/64'),
+                ('local=2001:db8:77:1::10:8443 x', '2001:db8:77:1::10:8443'),
+                ('local=2001:db8:77:1::11:8443 x', '2001:db8:77:1::11:8443')):
+            with self.subTest(line=line):
+                found, written = self._in(parser, log, line)
+                self.assertEqual([item for item, _ in found], [whole])
+                self.assertEqual(written, line.replace(
+                    whole, parser.mapping.get(whole)))
+        # nor is a value the finder wrote, and the port after it, taken for
+        # an address
+        size = len(parser.mapping.dataset)
+        line = 'local=2001:db8:77:1::10:51234'
+        self.assertEqual(parser.parse_line(line), (f'local={fake}:51234', 1))
+        self.assertEqual(len(parser.mapping.dataset), size)
+
+    def test_an_ipv6_address_last_cut_short_is_looked_up(self):
+        parser = SoSIPv6Parser(config={})
+        last = 'sos_commands/login/last_-F'
+        host = parser.mapping.get('2a02:8108:1c0:6e00::17')
+        for client in ('2a02:8108:1c0:5e00::17', '2a02:8108:1c0:5e00::18'):
+            parser.mapping.get(client)
+        net = parser.mapping.dataset['2a02:8108:1c0:5e00::/64'].split('/')[0]
+        row = 'zerocool pts/1        {} Tue Nov 19 10:00:01 2026   still in'
+        # the start of one address, of two in a network, of none
+        for cut, value in (('2a02:8108:1c0:6e', host),
+                           ('2a02:8108:1c0:5e', net),
+                           ('2a02:8108:1c0:7e', None)):
+            line = row.format(cut)
+            with self.subTest(cut=cut):
+                found, written = self._in(parser, last, line)
+                self.assertEqual(found, [])
+                self.assertEqual(written, line if value is None else
+                                 row.format(value[:16].ljust(16)))
+        # or of a network that holds its whole groups, the narrowest, which
+        # its text need not start
+        wide = parser.mapping.get('2001:db8:77::/48')
+        narrow = parser.mapping.get('2001:db8:77:1::/64')
+        for cut, value in (('2001:db8:77:1:50', narrow),
+                           ('2001:db8:77:2:50', wide),
+                           ('2001:db8:78:1:50', None)):
+            line = row.format(cut)
+            with self.subTest(cut=cut):
+                self.assertEqual(self._in(parser, last, line), ([], (
+                    line if value is None else
+                    row.format(value.split('/')[0][:16].ljust(16)))))
+        # or of the network of an interface's address, until the map holds
+        # another address that starts so
+        parser.mapping.get('2001:db8:77:14:5054:ff:fe12:3456/64')
+        line = row.format('2001:db8:77:14:5')
+        for give, item in ((parser.mapping.known, '2001:db8:77:14::/64'),
+                           (parser.mapping.get,
+                            '2001:db8:77:14:5054:ff:fe99:2')):
+            with self.subTest(item=item):
+                value = give(item).split('/')[0]
+                self.assertEqual(self._in(parser, last, line)[1],
+                                 row.format(value[:16].ljust(16)))
+        # nor in a last that writes the whole address, nor elsewhere
+        for rel_name in ('sos_commands/login/last_-F_-w', 'var/log/secure'):
+            line = row.format('2a02:8108:1c0:5e')
+            with self.subTest(rel_name=rel_name):
+                self.assertEqual(self._in(parser, rel_name, line)[1], line)
+
+    def test_a_cut_ipv6_address_is_no_interfaces_value(self):
+        rows = (('sos_commands/login/last',
+                 'root     pts/0        {} Tue Aug  3 17:47   still in'),
+                ('sos_commands/ntp/ntpq_-pn',
+                 '*{} 10.77.13.124     2 u   35   64  377    0.123'))
+        # as ip addr writes a host's addresses, each with the prefix length
+        # of its network, and ip route the network; the host's one address;
+        # and a DHCPv6 /128 beside the /64 route of the router's
+        # advertisements
+        for items, reload in itertools.product((
+                ('2001:db8:77:13::21/64', '2001:db8:77:13::22/64',
+                 '2001:db8:77:13::/64'),
+                ('2001:db8:77:13::22/64',),
+                ('2001:db8:77:13::/64', '2001:db8:77:13::22/128')),
+                (False, True)):
+            parser = SoSIPv6Parser(config={})
+            hosts = [parser.mapping.get(item).split('/')[0] for item in items
+                     if not item.startswith('2001:db8:77:13::/')]
+            if reload:
+                # which gives a host's address on its own too, and the
+                # next run's ip addr its address with its prefix
+                parser = SoSIPv6Parser(config={
+                    'ipv6_map': parser.mapping.export_section()})
+            for item in items:
+                parser.mapping.get(item)
+            net = parser.mapping.known('2001:db8:77:13::/64').split('/')[0]
+            for rel_name, row in rows:
+                cut = '2001:db8:77:13::' if 'last' in rel_name else \
+                    '2001:db8:77:13:'
+                with self.subTest(items=items, reload=reload,
+                                  rel_name=rel_name):
+                    self.assertEqual(
+                        self._in(parser, rel_name, row.format(cut))[1],
+                        row.format(net[:len(cut)].ljust(len(cut))))
+                    for host in hosts:
+                        self.assertNotEqual(net[:15], host[:15])
+        # nor the network of such a key alone
+        parser = SoSIPv6Parser(config={})
+        for item in ('2001:db8:88:13::21/64', '2001:db8:88:13::22/64'):
+            parser.mapping.get(item)
+        line = rows[0][1].format('2001:db8:88:13::')
+        written = self._in(parser, rows[0][0], line)[1]
+        self.assertNotIn(parser.mapping.known('2001:db8:88:13::21')
+                         or '-', written)
+        self.assertNotIn(parser.mapping.known('2001:db8:88:13::22')
+                         or '-', written)
+
+    def test_a_whole_name_last_wrote_is_not_completed(self):
+        parser = SoSHostnameParser(config={})
+        for domain in ('ellingson.de', 'dev.ellingson.de'):
+            parser.mapping.add_domain(domain)
+        parser.generate_item_regexes()
+        last = 'sos_commands/login/last'
+        row = 'plague   pts/0        {} Tue Nov 19 10:00 - 11:00  (01:00)'
+        # 16 characters, whose last label alone starts dev.ellingson.de
+        line = row.format('db1.ellingson.de')
+        found, written = self._in(parser, last, line)
+        self.assertEqual(found, [('db1.ellingson.de', 22)])
+        self.assertEqual(written, row.format(
+            parser.mapping.get('db1.ellingson.de')))
+        self.assertNotIn('db1.ellingson.dev.ellingson.de',
+                         parser.mapping.dataset)
+        line = row.format('cereal.ellingson')
+        self.assertEqual(self._in(parser, last, line)[0],
+                         [('cereal.ellingson.de', 22)])
+
+    def test_a_host_name_last_cut_short_is_one_in_its_domain(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add_domain('ellingson.com')
+        parser.mapping.add_domain('lab.quintarra.net')
+        known = parser.mapping.get('cereal.ellingson.com')
+        parser.generate_item_regexes()
+        last = 'sos_commands/login/last'
+        row = 'plague   pts/0        {} Tue Nov 19 10:00 - 11:00  (01:00)'
+        for cut, name in (('cereal.ellingson', 'cereal.ellingson.com'),
+                          ('joeypc.ellingson', 'joeypc.ellingson.com'),
+                          ('nikon.lab.quinta', 'nikon.lab.quintarra.net'),
+                          ('a.b.ellingson.co', 'a.b.ellingson.com')):
+            line = row.format(cut)
+            with self.subTest(cut=cut):
+                fresh = name not in parser.mapping.dataset
+                found, written = self._in(parser, last, line)
+                self.assertEqual(found, [(name, 22)] if fresh else [])
+                value = parser.mapping.get(name)
+                self.assertEqual(written, row.format(value[:16]))
+        self.assertEqual(parser.mapping.get('cereal.ellingson.com'), known)
+        # a kernel's version is no name, and a field that is not cut, or
+        # names no domain, is the pattern's
+        for field, cleaned in (('5.14.0-284.11.1.', '5.14.0-284.11.1.'),
+                               ('gibson.local', 'gibson.local')):
+            line = row.format(field.ljust(16))
+            with self.subTest(field=field):
+                self.assertEqual(
+                    self._in(parser, last, line),
+                    ([], line.replace(field, cleaned)))
+        # nor is it one in lastlog, but in lastlog2, which writes it whole
+        row = 'plague           pts/0    {} Mon Nov 23 10:00:00 +0000 2026'
+        line = row.format('cereal.ellingson')
+        for rel_name, cuts in (('lastlog', True),
+                               ('lastlog_-u_0-999', True),
+                               ('lastlog_-u_1000-60000', True),
+                               ('lastlog_-u_65537-4294967295', True),
+                               ('lastlog2', False)):
+            parser = SoSHostnameParser(config={})
+            parser.mapping.add_domain('ellingson.com')
+            parser.generate_item_regexes()
+            with self.subTest(rel_name=rel_name):
+                found, written = self._in(
+                    parser, f"sos_commands/login/{rel_name}", line)
+                self.assertEqual(found, [('cereal.ellingson.com', 26)]
+                                 if cuts else [])
+                if cuts:
+                    self.assertEqual(written, row.format(
+                        parser.mapping.get('cereal.ellingson.com')[:16]))
+
+    def test_a_quoted_client_id_of_a_known_mac_is_replaced(self):
+        parser = SoSMacParser(config={})
+        leases = 'var/lib/dhcpd/dhcpd.leases'
+        hardware = '  hardware ethernet 52:54:00:77:72:01;'
+        self.assertEqual(self._in(parser, leases, hardware)[0],
+                         [('52:54:00:77:72:01', 20)])
+        fake = parser.mapping.get('52:54:00:77:72:01')
+        octets = bytes.fromhex(fake.replace(':', ''))
+        for line, before in (
+                ('  uid "\\001RT\\000wr\\001";', b'\x01'),
+                ('default-duid "\\000\\001\\000\\001*\\273\\314\\335'
+                 'RT\\000wr\\001";', b'\x00\x01\x00\x01*\xbb\xcc\xdd'),
+                # the server's own, and an IAID before a client's DUID
+                ('server-duid "\\000\\001\\000\\001*\\273\\314\\335'
+                 'RT\\000wr\\001";', b'\x00\x01\x00\x01*\xbb\xcc\xdd'),
+                ('ia-na "\\0014Vx\\000\\001\\000\\001*\\273\\314\\335'
+                 'RT\\000wr\\001";', b'\x014Vx\x00\x01\x00\x01*\xbb\xcc\xdd'),
+                ('ia-pd "\\0014Vx\\000\\003\\000\\001RT\\000wr\\001";',
+                 b'\x014Vx\x00\x03\x00\x01')):
+            with self.subTest(line=line):
+                found, written = self._in(parser, leases, line)
+                self.assertEqual(found, [])
+                start = line.index('"') + 1
+                self.assertEqual(written, line[:start] + quoted(
+                    before + octets) + '";')
+        # an identity association's layouts are its own: a DUID-LLT of 14
+        # bytes there has no IAID before it
+        llt = ('ia-ta "\\000\\001\\000\\001*\\273\\314\\335'
+               'RT\\000wr\\001";')
+        self.assertEqual(self._in(parser, leases, llt), ([], llt))
+        # nor any MAC the map does not hold
+        unknown = '  uid "\\001RT\\000wr\\011";'
+        self.assertEqual(self._in(parser, leases, unknown), ([], unknown))
+
+    def test_an_iaid_of_the_last_octets_of_a_known_mac_is_replaced(self):
+        # as dhclient makes one, from the MAC's last four octets
+        parser = SoSMacParser(config={})
+        leases = 'var/lib/dhcp/dhclient6.leases'
+        fake = parser.mapping.get('52:54:00:77:72:01')
+        octets = bytes.fromhex(fake.replace(':', ''))
+        duid = b'\x00\x01\x00\x01*\xbb\xcc\xdd'
+        for line, before in (
+                ('ia-na "\\000wr\\001\\000\\001\\000\\001*\\273\\314\\335'
+                 'RT\\000wr\\001";', b''),
+                ('uid "\\377\\000wr\\001\\000\\001\\000\\001*\\273\\314\\335'
+                 'RT\\000wr\\001";', b'\xff')):
+            with self.subTest(line=line):
+                start = line.index('"') + 1
+                self.assertEqual(self._in(parser, leases, line)[1],
+                                 line[:start] + quoted(
+                                     before + octets[2:] + duid + octets) +
+                                 '";')
+        # and in the colon form, with its separators
+        iaid = fake.split(':', 2)[2]
+        line = ('dhcp-client-identifier ff:00:77:72:01:00:01:00:01:'
+                '2a:bb:cc:dd:52:54:00:77:72:01;')
+        self.assertEqual(parser.parse_line(line)[0],
+                         f'dhcp-client-identifier ff:{iaid}:00:01:00:01:'
+                         f'2a:bb:cc:dd:{fake};')
+        line = 'client-id FF-00-77-72-01-00-03-00-01-52-54-00-77-72-01'
+        self.assertTrue(parser.parse_line(line)[0].startswith(
+            f"client-id FF-{iaid.replace(':', '-').upper()}-00-03-00-01-"))
+        # an IAID of other octets is left as written
+        line = ('dhcp-client-identifier ff:00:77:72:02:00:01:00:01:'
+                '2a:bb:cc:dd:52:54:00:77:72:01;')
+        self.assertEqual(parser.parse_line(line)[0],
+                         line.replace('52:54:00:77:72:01', fake))
+        # a quote and a backslash are escaped, and unprintable bytes octal
+        self.assertEqual(quoted(b'"\\\x01A'), '\\"\\\\\\001A')
 
 
 class KnownFormTests(unittest.TestCase):
@@ -349,6 +868,23 @@ class KnownFormTests(unittest.TestCase):
             ('v 2.10.20.30.71', 'v 2.10.20.30.71'),
         ))
 
+    def test_a_bridges_datapath_id_holds_its_mac(self):
+        mac = self._frozen(SoSMacParser(config={}), 'addr:52:54:00:12:34:56',
+                           'addr:52:54:00:ab:cd:ef')
+        bridge, port = (mac.mapping.known(item).replace(':', '') for item in
+                        ('52:54:00:12:34:56', '52:54:00:ab:cd:ef'))
+        self._assert_cleaned(mac, (
+            ('OFPT_FEATURES_REPLY (xid=0x2): dpid:0000525400123456',
+             f"OFPT_FEATURES_REPLY (xid=0x2): dpid:0000{bridge}"),
+            ('datapath_id         : "0000525400123456"',
+             f'datapath_id         : "0000{bridge}"'),
+            ('DPID:00005254 00ABCDEF and dpid:0000525400ABCDEF',
+             f"DPID:00005254 00ABCDEF and dpid:0000{port.upper()}"),
+            # a MAC the map does not know, or no '0000' before it
+            ('dpid:0000525400654321 and 1111525400123456',
+             'dpid:0000525400654321 and 1111525400123456'),
+        ))
+
     def test_addresses_an_ovs_flow_writes_as_numbers(self):
         ip = self._frozen(SoSIPParser(config={}), 'inet 10.128.2.15/23',
                           'via 10.128.2.1', 'vip 172.30.0.10')
@@ -389,6 +925,44 @@ class KnownFormTests(unittest.TestCase):
             ('load:0x163e112233->NXM_NX_REG0[]',
              'load:0x163e112233->NXM_NX_REG0[]'),
         ))
+
+    def test_addresses_a_u32_filter_matches_in_hex(self):
+        ip = self._frozen(SoSIPParser(config={}), 'inet 10.77.13.21/24')
+        host, net = (''.join(f"{int(octet):02x}" for octet in
+                             ip.mapping.known(item).split('/')[0].split('.'))
+                     for item in ('10.77.13.21', '10.77.13.0/24'))
+        self._assert_cleaned(ip, (
+            ('  match 0a4d0d15/ffffffff at 12',
+             f"  match {host}/ffffffff at 12"),
+            ('  match 0a4d0d00/ffffff00 at 16',
+             f"  match {net}/ffffff00 at 16"),
+            # one the map does not know, and another field's 32 bits
+            ('  match 0a4d0d16/ffffffff at 12',
+             '  match 0a4d0d16/ffffffff at 12'),
+            ('  match 0a4d0d15/ffffffff at 20',
+             '  match 0a4d0d15/ffffffff at 20'),
+        ))
+
+    def test_a_mac_mask_and_an_oui_under_one_are_kept(self):
+        mac = SoSMacParser(config={})
+        # as OpenFlow and ebtables match groups, a vendor's MACs and VRRP's
+        for line in ('dl_dst=01:00:00:00:00:00/01:00:00:00:00:00 actions=1',
+                     'dl_dst=00:00:00:00:00:00/01:00:00:00:00:00',
+                     'dl_dst=00:00:00:00:00:00/fe:ff:ff:ff:ff:ff',
+                     'dl_src=fa:16:3e:00:00:00/ff:ff:ff:00:00:00 actions=drop',
+                     '-s fa:16:3e:00:00:00/ff:ff:ff:00:00:00 -j DROP',
+                     'dl_dst=00:00:5e:00:01:33 actions=NORMAL',
+                     'vrrp6 00:00:5e:00:02:07 up'):
+            with self.subTest(line=line):
+                self.assertEqual(mac.scan_line(line), [])
+                self.assertEqual(mac.parse_line(line)[0], line)
+        # a host's under a mask is replaced, and the mask kept
+        cleaned = mac.parse_line(
+            'dl_src=fa:16:3e:12:34:56/ff:ff:ff:ff:ff:00')[0]
+        self.assertEqual(
+            cleaned, f"dl_src={mac.mapping.known('fa:16:3e:12:34:56')}"
+                     f"/ff:ff:ff:ff:ff:00")
+        self.assertEqual(list(mac.mapping.dataset), ['fa:16:3e:12:34:56'])
 
     def test_addresses_the_kernel_writes_in_hex(self):
         parser = self._frozen(SoSIPParser(config={}),
@@ -455,14 +1029,17 @@ class KnownFormTests(unittest.TestCase):
         anycast = '2    eth0            2a021234567800010000000000000000     1'
         self.assertEqual(parser.scan_line(anycast),
                          [('2a02:1234:5678:1::', 21)])
+        # pass one finds the address of the socket address, too
+        saddr = ('saddr=0A0001BB00000000'
+                 '2A02123456780001000000000000000500000000')
         parser = self._frozen(parser, 'inet6 2a02:1234:5678:1::5/64',
-                              'anycast 2a02:1234:5678:1::')
+                              'anycast 2a02:1234:5678:1::', saddr)
         net = parser.mapping.known('2a02:1234:5678:1::')
         host = parser.mapping.known('2a02:1234:5678:1::5')
         self._assert_cleaned(parser, (
             (anycast, anycast.replace('2a021234567800010000000000000000',
                                       compact_form(net))),
-            ('saddr=0A0001BB000000002A02123456780001000000000000000500000000',
+            (saddr,
              f"saddr=0A0001BB00000000{compact_form(host).upper()}"
              '00000000'),
         ))
@@ -701,7 +1278,10 @@ class AuditHexTests(_ArchiveFixture, unittest.TestCase):
 
 
 class CodecLayerTests(unittest.TestCase):
-    """``sos.cleaner.codecs`` is a leaf package."""
+    """``sos.cleaner.codecs`` is a leaf package and ``sos.cleaner.finders``
+    depends only downward (``codecs`` <- ``finders`` <- ``parsers``), never
+    importing ``sos.cleaner.parsers`` or ``sos.cleaner.engine``.
+    """
 
     @staticmethod
     def _package_imports(package):
@@ -720,6 +1300,18 @@ class CodecLayerTests(unittest.TestCase):
                         yield name, alias.name
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     yield name, node.module
+
+    def test_finders_do_not_import_parsers_or_engine(self):
+        forbidden = (
+            'sos.cleaner.archives',
+            'sos.cleaner.engine',
+            'sos.cleaner.parsers',
+            'sos.cleaner.preppers',
+        )
+        for name, target in self._package_imports('finders'):
+            self.assertFalse(
+                target.startswith(forbidden),
+                f"finders/{name} must not import {target}")
 
     def test_codecs_is_a_leaf_package(self):
         acid_burn = (

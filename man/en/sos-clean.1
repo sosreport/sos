@@ -131,12 +131,23 @@ Provide a comma-delimited list of keywords to scrub in addition to the default p
 
 Keywords provided by this option will be obfuscated as "obfuscatedwordX" where X is an
 integer based on the keyword's index in the parser. Note that a keyword is replaced, in any case,
-only where it stands as a whole word, with no letter or digit next to it: "gibson" is replaced in
-"gibson.log" and "GIBSON_01", but not in "gibsons".
+only where it stands as a whole word, with no letter or digit next to it, or right after the \-D
+of a Java system property: "gibson" is replaced in "gibson.log", "GIBSON_01" and
+"\-Dgibson.port=8080", but not in "gibsons".
+
+A keyword of more than one word is also found with any run of spaces, dots, underscores or
+hyphens between its words: "Dade Murphy" is replaced in "dade.murphy@example.com" and
+"Dade_Murphy" too.
 
 The full name of a person in the GECOS field of an account with an id from 1000 to 60000, two
 words or more as "Dade Murphy", is found on its own and replaced as a keyword, as a whole phrase.
-The room, phone and other parts of the field are not, nor is a name of one word.
+Its words are found joined by dots or underscores too, as in "dade.murphy@example.com" and
+"Dade_Murphy", but not by hyphens, so that a service account named "Kafka Broker" leaves
+"kafka-broker.service" as it is: give the name with \fB\-\-keywords\fR to have "dade-murphy"
+obfuscated as well.
+The room, phone and other parts of the field are not, nor is a name of one word, nor a word of
+the name alone, as the surname "Murphy", nor the words in another order, as "Murphy, Dade": give
+those with \fB\-\-keywords\fR to have them obfuscated.
 .TP
 .B \-\-keyword-file FILE
 Provide a file that contains a list of keywords that should be obfuscated. Each word must

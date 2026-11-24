@@ -48,7 +48,18 @@ class SoSUsernameMap(SoSMap):
         self._cut_short = {}
         # the regex each of those forms is found by, see cut_forms_on()
         self._cut_regexes = {}
+        # the short names a mapping file holds, see too_short()
+        self._named_before = set()
         super().__init__(*args, **kwargs)
+
+    def too_short(self, item):
+        """As ``SoSMap.too_short()``, but a name the mapping file holds
+        that is that short was named with --usernames by the run that
+        wrote it, as no other is given a value: it is replaced wherever it
+        stands in every later run too, named again or not.
+        """
+        return super().too_short(item) and \
+            item.lower() not in self._named_before
 
     def ignore_item(self, item):
         return item.lower() in self.kept_names or super().ignore_item(item)
@@ -60,8 +71,11 @@ class SoSUsernameMap(SoSMap):
         self.kept_names = self.kept_names | (frozenset(items) - self.named)
 
     def load_config(self, entries, section=None):
-        """Continue the counter past the highest loaded value."""
+        """Continue the counter past the highest loaded value, and hold
+        the short names loaded as named, see ``too_short()``."""
         super().load_config(entries, section)
+        self._named_before.update(item.lower() for item in entries
+                                  if 1 < len(item) <= 3)
         for value in entries.values():
             match = self._value_re.match(value)
             if match:
@@ -99,18 +113,31 @@ class SoSUsernameMap(SoSMap):
                         self._regex_source.get(form) != form:
                     self._regex_source.pop(form, None)
 
-    def cut_forms_on(self, line):
+    def _cut_form(self, form, plus_only):
+        """Whether ``form``, a form a name is cut short to, is one where
+        ``cut_forms_on()`` may give it: not a name of its own, nor a kept
+        name, and with a '+' where only those are given."""
+        return form not in self._regexes_made and \
+            form not in self.kept_names and \
+            (form.endswith('+') or not plus_only)
+
+    def cut_forms_on(self, line, plus_only=False):
         """The forms long names are cut short to, see ``add_regex_item()``,
         that ``line`` may hold, each with its regex: a form is a name only
         in the output of the commands that cut names so, see the
         CutUserNames finder, and a name of its own, as 'security' is,
-        keeps its own value.
+        keeps its own value. A form that is a kept name, as 'opensuse' of
+        'opensuse-adm' is, is none.
+
+        :param plus_only:   Whether to give only the forms ps writes, the
+                            first seven characters and a '+'
+        :type plus_only:    ``bool``
         """
         lowered = line.lower()
         found = []
         for form, source in self._cut_short.items():
             if source is None or form not in lowered or \
-                    form in self._regexes_made:
+                    not self._cut_form(form, plus_only):
                 continue
             if form not in self._cut_regexes:
                 self._cut_regexes[form] = re.compile(

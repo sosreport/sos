@@ -11,7 +11,7 @@
 import re
 
 from sos.cleaner.finders import Finder
-from sos.cleaner.parsers.mac_parser import colons
+from sos.cleaner.codecs.mac import colons
 
 # one the line names a GUID, as ibstat's 'Port GUID: 0x0002c90300a1b2c5'
 NAMED_GUID = re.compile(

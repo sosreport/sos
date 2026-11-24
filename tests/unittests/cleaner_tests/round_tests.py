@@ -37,6 +37,7 @@ from sos.cleaner.preppers.ip import IPPrepper
 from sos.cleaner.archives.sos import SoSReportArchive
 from sos.cleaner.engine.rounds import AllocationRounds
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
+                                                         _commit,
                                                          _deny_creating,
                                                          _in_place_cleaner,
                                                          _write_tree)
@@ -358,6 +359,76 @@ class LockedRoundTests(unittest.TestCase):
         cleaner.rounds.close()
         with open(path, encoding='utf-8') as mf:
             self.assertEqual(mf.read(), written)
+
+    def test_a_domain_another_run_commits_meanwhile_names_no_host(self):
+        cleaner, parsers = _in_place_cleaner(self, self._workdir())
+        names = parsers['hostname_map']
+        mapping = names.mapping
+        with cleaner.rounds.locked():
+            for domain in ('ellingson.com', 'hackers'):
+                mapping.add_domain(domain)
+        # another run, which cleaned a report configuring these, commits
+        # after this one's pass one
+        other = SoSHostnameMap()
+        for domain in ('initech.com', 'ellingson.net', 'lan'):
+            other.add_domain(domain)
+        alpha = other.add('alpha.initech.com')
+        _commit(MapFile(cleaner.opts.map_file),
+                {'hostname_map': other.export_section()})
+        with cleaner.rounds.locked():
+            pass
+        self.assertEqual(mapping.known('alpha.initech.com'), alpha)
+        cases = (('srv.initech.com', False), ('srv.ellingson.net', False),
+                 ('razor.lan', False), ('initech', False),
+                 ('srv.ellingson.com', True), ('razor.hackers', True),
+                 ('ellingson', True))
+        mapping.freeze()
+        names.prepare_lookups()
+        try:
+            for name, host in cases:
+                self.assertEqual(mapping.domain_name_in_loaded_domains(name),
+                                 host, name)
+            self.assertEqual(mapping.domains_after('ellingson.'),
+                             ['ellingson.com'])
+            line = names.parse_line('to srv.initech.com, alpha.initech.com')
+        finally:
+            misses = mapping.thaw()
+        # pass two takes no more than pass one took, as when the other run
+        # commits after this one: a name under the domain stays as written
+        self.assertEqual(line[0], f"to srv.initech.com, {alpha}")
+        self.assertEqual(misses, {})
+        # a later pass one, and allocation, take them
+        for name, _ in cases:
+            self.assertTrue(mapping.domain_name_in_loaded_domains(name), name)
+        self.assertEqual(len(mapping.domains_after('ellingson.')), 2)
+
+    def test_a_domain_committed_before_pass_one_names_hosts(self):
+        cleaner, parsers = _in_place_cleaner(self, self._workdir())
+        mapping = parsers['hostname_map'].mapping
+        other = SoSHostnameMap()
+        other.add_domain('initech.com')
+        _commit(MapFile(cleaner.opts.map_file),
+                {'hostname_map': other.export_section()})
+        with cleaner.rounds.locked():
+            pass
+        # the pass one starting now runs with the domain, and so takes
+        # names under it; so does its pass two
+        cleaner.context.scan_starts()
+        garbage_file = SoSHostnameMap()
+        garbage_file.add_domain('ellingson.net')
+        _commit(MapFile(cleaner.opts.map_file),
+                {'hostname_map': garbage_file.export_section()})
+        with cleaner.rounds.locked():
+            pass
+        mapping.freeze()
+        try:
+            self.assertTrue(
+                mapping.domain_name_in_loaded_domains('srv.initech.com'))
+            # one committed after it started is not
+            self.assertFalse(
+                mapping.domain_name_in_loaded_domains('srv.ellingson.net'))
+        finally:
+            mapping.thaw()
 
     def test_a_section_another_release_rewrote_meanwhile_is_backed_up(self):
         workdir = self._workdir()

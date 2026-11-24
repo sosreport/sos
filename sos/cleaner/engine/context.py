@@ -19,7 +19,7 @@ its ``RunResults`` once they are done.
 from collections import namedtuple
 
 from sos.cleaner.exceptions import CleanerFatalError
-from sos.cleaner.engine.scan import plugins_in
+from sos.cleaner.engine.scan import module_words_in, plugins_in
 
 
 def cleaner_message(msg, caller=None):
@@ -152,29 +152,47 @@ class RunContext():
     def log_info(self, msg, caller=None):
         self.soslog.info(cleaner_message(msg, caller))
 
+    def scan_starts(self):
+        """Tell each map that a pass one starts, see
+        ``SoSMap.scan_starts()``."""
+        for parser in self.parsers:
+            parser.mapping.scan_starts()
+
     def leave_plugin_words(self, plugins, paths):
         """Have each map keep as words the words of the names of the
         plugins that ran for the archive, or for any report of a collect:
         ``plugins`` as pass one read them from a report's manifest, and the
         directories right under sos_commands/ of ``paths``, see
-        ``SoSMap.leave_plugin_words()``. The console says how many names
-        are kept as words, or as common words, and the log, at info level,
-        which: they are left as written in the logs too, which ship in the
-        archive, but are no more than such words.
+        ``SoSMap.leave_plugin_words()``. The console and the log say how
+        many names are kept as words, and the console alone which, as the
+        short names are given, see ``Prepping.warn_of_short_names()``: the
+        logs ship in the archive, sos_logs/ui.log too, and a name that is
+        one of a report's host names, though met only under a domain of
+        one label, would stay there as written.
         """
+        paths = list(paths)
         plugins = set(plugins) | plugins_in(paths)
+        modules = module_words_in(paths)
         cereal = set()
         for parser in self.parsers:
+            parser.mapping.leave_module_words(modules)
             cereal.update(parser.mapping.leave_plugin_words(plugins))
+        # a user name or keyword is replaced wherever it stands, see
+        # prepare_lookups()
+        cereal.difference_update(self._whole_words())
         if not cereal:
             return
-        msg = (f"Host names that are common words, or words sos itself "
-               f"writes in a report's paths, are obfuscated only where they "
+        msg = (f"Host names that are common words, words sos itself "
+               f"writes in a report's paths, or names met only under a "
+               f"domain of one label, are obfuscated only where they "
                f"stand with more than the word, as in a full host name: "
                f"{len(cereal)} of them. Name any with --keywords to have it "
                f"obfuscated wherever it stands.")
         self.ui_log.warning(f"WARNING: {msg}")
-        self.log_info(f"{msg} The names: {', '.join(sorted(cereal))}")
+        self.log_info(msg)
+        if not self.options.quiet:
+            print(f"The names, which no log holds: "
+                  f"{', '.join(sorted(cereal))}")
 
     def obfuscate_string(self, string_data):
         """The obfuscated form of a name: an archive's, a map's, or one
@@ -206,8 +224,24 @@ class RunContext():
         the workers of pass two are started, see
         ``SoSCleanerParser.prepare_lookups()``.
         """
+        words = self._whole_words()
+        keywords = {item.lower() for parser in self.parsers
+                    if parser.map_file_key == 'keyword_map'
+                    for item in parser.mapping.dataset}
         for parser in self.parsers:
+            parser.mapping.heed_whole_words(words, keywords)
             parser.prepare_lookups()
+
+    def _whole_words(self):
+        """The items, in lower case, of the maps that replace them whole,
+        see ``SoSMap.heed_whole_words()``, each with the pattern its map
+        finds it with, see ``SoSMap.get_regex_escape()``.
+
+        :rtype:     ``dict``
+        """
+        return {item.lower(): parser.mapping.get_regex_escape(item)
+                for parser in self.parsers if parser.whole_words
+                for item in parser.mapping.dataset}
 
     def owner_name(self, name):
         """An owner or group name of an archive member as the maps write it

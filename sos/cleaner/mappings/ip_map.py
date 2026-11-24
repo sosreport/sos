@@ -96,6 +96,9 @@ class SoSIPMap(OccupiedRanges, SoSMap):
         r'1\.0\.0\.1(/|$)',
         r'8\.8\.8\.8(/|$)',
         r'8\.8\.4\.4(/|$)',
+        # the example the stock openssl.cnf and dnsmasq.conf give, which
+        # the OIDs of openssl.cnf's tsa_policy settings start with
+        r'1\.2\.3\.4(/|$)',
         r'169\.254\.',
         r'2(2[4-9]|3[0-9])\.',   # 224.x.x.x – 239.x.x.x (RFC 5771 multicast)
         r'255\.',
@@ -242,6 +245,26 @@ class SoSIPMap(OccupiedRanges, SoSMap):
             little.setdefault(real_bytes[::-1].hex().upper(),
                               fake_bytes[::-1].hex().upper())
         return big, little
+
+    def ignore_item(self, item):
+        """Also a netmask, as OpenVPN's 'route 0.0.0.0 128.0.0.0' writes
+        one, and a network of fewer than 8 bits, as '128.0.0.0/1': neither
+        names a host or a site. A mask that starts with 255 is one of
+        ``ignore_matches``.
+        """
+        if super().ignore_item(item):
+            return True
+        try:
+            address = ipaddress.IPv4Interface(item)
+        except ValueError:
+            return False
+        if '/' in item:
+            return address.ip == address.network.network_address and \
+                address.network.prefixlen < 8
+        # the bits a mask clears are its last ones: one more than them is a
+        # power of two, which shares no bit with them
+        zeros = ~int(address.ip) & 0xffffffff
+        return zeros & (zeros + 1) == 0
 
     def reserve(self, items):
         super().reserve(items)

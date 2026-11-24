@@ -8,20 +8,27 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
-import ipaddress
 import re
 
 from sos.cleaner.codecs.ipv6 import socket_addresses, socket_form
+from sos.cleaner.codecs.mac import (as_written, colons,
+                                    eui64_mac, held_spans,
+                                    with_eui64)
 from sos.cleaner.parsers import SoSCleanerParser
 from sos.cleaner.mappings.mac_map import SoSMacMap
 
 
 # not inside a longer run of hex groups, such as a time stamp written
 # 2021-04-23-10-53-02-00: not right after a hex digit, nor after a whole
-# group of one to four hex digits and a separator
-RUN_START = (
-    r'(?<![0-9a-fA-F])(?<!\b[0-9a-fA-F][:\-_])(?<!\b[0-9a-fA-F]{2}[:\-_])'
-    r'(?<!\b[0-9a-fA-F]{3}[:\-_])(?<!\b[0-9a-fA-F]{4}[:\-_])'
+# group of one to four hex digits and a separator. A group after a digit
+# and '.' ends an IPv4 address or a version, and one after ':' that '-' or
+# '_' follows ends an IPv6 address, glued to what follows as in
+# '10.0.0.5-52:54:00:...': neither is part of such a run. The lookbehinds
+# are tried only where an octet and a separator follow
+RUN_START = r'(?=[0-9a-fA-F]{2}[:\-_])(?<![0-9a-fA-F])' + ''.join(
+    rf'(?<!(?<![0-9]\.)\b[0-9a-fA-F]{{{width}}}:)'
+    rf'(?<!(?<![0-9]\.)(?<!:)\b[0-9a-fA-F]{{{width}}}[\-_])'
+    for width in range(1, 5)
 )
 # aa:bb:cc:fe:ff:dd:ee:ff
 IPV6_REG_8HEX = (
@@ -66,32 +73,6 @@ LONG_RUN = re.compile(
 TYPED_MAC = re.compile(
     r'01[:\-_]((?:[0-9a-fA-F]{2}[:\-_]){5}[0-9a-fA-F]{2})'
 )
-# the layouts of a long run that hold an address, by the run's length in
-# octets: the octets it must have and where (ANY for one that may be
-# anything), then where the address is and how long. A DUID of type 1
-# (link-layer address plus time) or 3 (link-layer address) for hardware
-# type 1, Ethernet, ends in the MAC address; the last eight octets of an
-# IPoIB address, after its link-local prefix, are the port GUID. A DHCP
-# client identifier is 'ff', four octets of IAID and a DUID: one of those
-# two, or for IPoIB the one that ends in the port GUID
-ANY = None
-CLIENT_ID = ['ff', ANY, ANY, ANY, ANY]
-LONG_RUN_LAYOUTS = {
-    14: [(0, ['00', '01', '00', '01'], 8, 6)],
-    10: [(0, ['00', '03', '00', '01'], 4, 6)],
-    20: [(4, ['fe', '80', '00', '00', '00', '00', '00', '00'], 12, 8),
-         (0, CLIENT_ID + ['00', '02', '00', '00', '02', 'c9', '00'], 12, 8)],
-    19: [(0, CLIENT_ID + ['00', '01', '00', '01'], 13, 6)],
-    15: [(0, CLIENT_ID + ['00', '03', '00', '01'], 9, 6)],
-}
-# the link-layer header netfilter's LOG target writes after 'MAC=': the
-# destination and source addresses, an 802.1Q tag if the frame has one,
-# then the ethertype, which is kept
-FRAME_LAYOUTS = {
-    14: [ANY] * 12,
-    18: [ANY] * 12 + ['81', '00'],
-}
-FRAME_ADDRESSES = (range(0, 6), range(6, 12))
 # how many octets an address the map holds may have, longest first: a
 # 64-bit address, a 48-bit one with an octet before it, a 48-bit one
 KEY_OCTETS = (8, 7, 6)
@@ -122,6 +103,18 @@ AFTER_HEX_WORD = re.compile(
 )
 # seven octets and their separators, as the pattern may match
 SEVEN_OCTETS = 20
+# the rest of an IPv4 address whose first octet ends such a run
+IPV4_REST = re.compile(r'\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?![0-9])')
+# a range of addresses, as oVirt's MacPoolRanges writes one, which is no
+# long run: 52:54:00:77:bb:00-52:54:00:77:bb:ff; and its end, the hyphen
+# and the second address
+RANGE = re.compile(
+    r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}-(?:[0-9a-fA-F]{2}:){5}'
+    r'[0-9a-fA-F]{2}'
+)
+RANGE_END = re.compile(
+    r'-((?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})(?![0-9a-fA-F]|:[0-9a-fA-F])'
+)
 HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
 # a run of what a key is written with, in a name
 NAME_RUN = re.compile(r'(?<![0-9a-zA-Z:])[0-9a-fA-F:]+(?![0-9a-zA-Z:])')
@@ -134,23 +127,33 @@ GUID_DIGITS = re.compile(
     r'(?<![0-9a-zA-Z])(?:0x)?([0-9a-fA-F]{16})(?![0-9a-zA-Z])')
 
 
-def eui64_mac(address):
-    """The MAC address the link-local IPv6 ``address`` was formed from
-    by modified EUI-64, as the kernel forms one: the interface ID is the
-    MAC with ff:fe between its halves and the universal/local bit of its
-    first octet flipped. None for any other address.
-    """
-    try:
-        addr = ipaddress.IPv6Address(address)
-    except ValueError:
-        return None
-    iid = addr.packed[8:]
-    if not addr.is_link_local or iid[3:5] != b'\xff\xfe':
-        return None
-    # ^ 0x02 flips the universal/local bit, the second lowest of the first
-    # octet, back; the ff:fe between the halves is left out
-    octets = bytes([iid[0] ^ 0x02]) + iid[1:3] + iid[5:]
-    return ':'.join(f"{octet:02x}" for octet in octets)
+# six octets, as a mask is written after a MAC
+MASK_OCTETS = re.compile(r'[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}')
+
+
+def _is_mask(text):
+    """Whether ``text`` is six octets that a field is matched with as a
+    mask: contiguous ones, or every bit but the group bit, as OpenFlow
+    writes 'fe:ff:ff:ff:ff:ff'."""
+    if not MASK_OCTETS.fullmatch(text):
+        return False
+    bits = int(text.replace(':', ''), 16)
+    # the bits a mask of contiguous ones clears are its last ones: one more
+    # than them is a power of two, which shares no bit with them
+    zeros = ~bits & 0xffffffffffff
+    return bits == 0xfeffffffffff or zeros & (zeros + 1) == 0
+
+
+def _masked(line, text, start):
+    """Whether ``text``, a MAC at ``start`` of ``line``, is a mask after a
+    '/', see _is_mask(), or a value of an OUI alone, as OpenFlow and
+    ebtables write 'fa:16:3e:00:00:00/ff:ff:ff:00:00:00', before one:
+    neither names a host."""
+    if line[start - 1:start] == '/' and _is_mask(text):
+        return True
+    end = start + len(text)
+    return text.endswith(':00:00:00') and line[end:end + 1] == '/' and \
+        _is_mask(line[end + 1:end + 18])
 
 
 def bare_macs(line):
@@ -175,13 +178,6 @@ def bare_macs(line):
     return found
 
 
-def colons(digits):
-    """12 or 16 hex ``digits`` as the map stores an address: in lower
-    case, in pairs joined by colons."""
-    digits = digits.lower()
-    return ':'.join(digits[at:at + 2] for at in range(0, len(digits), 2))
-
-
 def _quads(value, sep):
     """The eight octets of ``value`` as four groups of four digits, joined
     by ``sep``."""
@@ -189,25 +185,36 @@ def _quads(value, sep):
     return sep.join(digits[at:at + 4] for at in range(0, 16, 4))
 
 
-def as_written(value, written):
-    """``value``, in upper case where ``written`` is."""
-    return value.upper() if written.isupper() else value
-
-
-def with_eui64(address, mac, flip=True):
-    """``address`` with its interface ID formed from ``mac`` instead,
-    written compressed if ``address`` was: from a 48-bit address by
-    modified EUI-64, and from a 64-bit one as it is, with its universal/
-    local bit flipped if ``flip``.
+def _iaid_write(line, start, value):
+    """Where the MAC address at ``start`` in ``line`` ends a client
+    identifier, see codecs.mac.CLIENT_ID, whose IAID is made of its last
+    four octets, as dhclient makes one: ``(start, end, text)`` of the
+    IAID, written from the last four octets of ``value``, the address's
+    value, with the separators as written. Else None.
     """
-    addr = ipaddress.IPv6Address(address)
-    octets = bytes.fromhex(mac.replace(':', ''))
-    # as eui64_mac() reads it: ^ 0x02 flips the universal/local bit of the
-    # first octet, and ff:fe goes between the halves
-    iid = bytes([octets[0] ^ (0x02 if flip else 0)]) + octets[1:3]
-    iid += octets[3:] if len(octets) == 8 else b'\xff\xfe' + octets[3:]
-    formed = ipaddress.IPv6Address(addr.packed[:8] + iid)
-    return formed.compressed if '::' in address else formed.exploded
+    for before in (13, 9):
+        begin = start - 3 * before
+        run = LONG_RUN.match(line, begin) if begin >= 0 else None
+        if run is None:
+            continue
+        octets = run.group().lower().replace('-', ':').replace('_', ':') \
+            .split(':')
+        if held_spans(octets) != (range(before, before + 6),) or \
+                octets[1:5] != octets[-4:]:
+            continue
+        written = line[begin + 3:begin + 14]
+        fake = value.split(':')[2:]
+        iaid = ''.join(octet + written[3 * at + 2:3 * at + 3]
+                       for at, octet in enumerate(fake))
+        return begin + 3, begin + 14, as_written(iaid, written)
+    return None
+
+
+def _mixed(text):
+    """Whether the octets of ``text`` are parted by more than one
+    separator, as no address writes them.
+    """
+    return text[2] in ':-_' and len(set(text[2::3])) > 1
 
 
 class SoSMacParser(SoSCleanerParser):
@@ -249,22 +256,6 @@ class SoSMacParser(SoSCleanerParser):
         # just to be safe, call strip() to remove any padding
         return match.strip()
 
-    @staticmethod
-    def _held(octets, frame):
-        """The octets of each address a long run's layout says it holds:
-        a frame header's two, or the one of a DUID or client identifier.
-        """
-        marks = FRAME_LAYOUTS.get(len(octets)) if frame else None
-        if marks and all(mark in (ANY, octet)
-                         for mark, octet in zip(marks, octets)):
-            return FRAME_ADDRESSES
-        for where, marks, first, size in LONG_RUN_LAYOUTS.get(len(octets),
-                                                              ()):
-            if all(mark in (ANY, octet)
-                   for mark, octet in zip(marks, octets[where:])):
-                return (range(first, first + size),)
-        return ()
-
     def _long_run_items(self, run, offset, frame=False):
         """The addresses inside ``run``, a match of ``LONG_RUN``: those
         its layout says it holds, if it has a known layout, and any address
@@ -288,7 +279,7 @@ class SoSMacParser(SoSCleanerParser):
         # stretch of the run in this form is as the map stores an address
         normal = run.lower().replace('-', ':')
         octets = normal.replace('_', ':').split(':')
-        held = self._held(octets, frame)
+        held = held_spans(octets, frame)
         found = [(run[3 * span.start:3 * span.stop - 1],
                   offset + 3 * span.start) for span in held]
         count = len(octets)
@@ -338,7 +329,7 @@ class SoSMacParser(SoSCleanerParser):
             text = self.reduce_mac_match(match.group(1))
             start = line.index(text, match.start(1))
             run = LONG_RUN.match(line, start)
-            if run:
+            if run and not RANGE.fullmatch(run.group()):
                 found.extend(self._long_run_items(
                     run.group(), start, line.endswith('MAC=', 0, start)))
                 # the rest of the run is dealt with
@@ -348,11 +339,27 @@ class SoSMacParser(SoSCleanerParser):
             if typed:
                 start += typed.start(1)
                 text = typed.group(1)
-            elif len(text) == SEVEN_OCTETS and line[start - 1:start].isalpha():
-                # the end of a word, as 'ed' of 'Wired_', is no octet
+            elif len(text) == SEVEN_OCTETS and not _mixed(text[3:]) and (
+                    line[start - 1:start].isalpha() or
+                    line[start - 1:start] == '.' and
+                    line[start - 2:start - 1].isdigit()):
+                # the end of a word, as 'ed' of 'Wired_', or of an address,
+                # as '21' of '10.0.0.21-', is no octet
                 start += 3
                 text = text[3:]
+            elif len(text) == SEVEN_OCTETS and (
+                    text[17] != text[14] or text[18:].isdigit() and
+                    IPV4_REST.match(line, start + SEVEN_OCTETS)):
+                # the first octet of a range's second address, or of an
+                # IPv4 address
+                text = text[:17]
+            if _mixed(text):
+                continue
             found.append((text, start))
+            end = RANGE_END.match(line, start + len(text))
+            if text[2] == ':' and end:
+                found.append((end.group(1), end.start(1)))
+                at = max(at, end.end())
         return found
 
     def _key(self, text):
@@ -391,6 +398,7 @@ class SoSMacParser(SoSCleanerParser):
                 continue
             found.append((match.start(1), match.end(1),
                           as_written(fake, digits)))
+        found.extend(self._datapath_ids(line, guids))
         for start, end, forms in socket_addresses(line):
             for address, swapped in forms:
                 mac = eui64_mac(address.compressed)
@@ -403,6 +411,30 @@ class SoSMacParser(SoSCleanerParser):
         found.extend(self._flow_macs(line))
         found.extend(self._after_hex_words(line))
         return self._put_values(line, found)
+
+    def _datapath_ids(self, line, guids):
+        """The ``(start, end, value)`` of the address of each Open vSwitch
+        datapath ID the map knows, 16 digits that are '0000' and the MAC of
+        the bridge, as 'dpid:0000525400123456' of ovs-ofctl show and the
+        datapath_id of ovs-vsctl list bridge: a bridge such as br-ex takes
+        the MAC of its port, a NIC's. A run of 16 digits may be no MAC, so
+        one is looked up, never given a value.
+        """
+        if '0000' not in line:
+            return []
+        bare = self.mapping.bare_values()
+        found = []
+        for match in GUID_DIGITS.finditer(line) if bare else ():
+            digits = match.group(1)
+            if not digits.startswith('0000') or digits.lower() in guids:
+                continue
+            fake = bare.get(digits[4:].lower())
+            if fake is None or \
+                    self.mapping.taken_as_fake(colons(digits[4:])):
+                continue
+            found.append((match.start(1) + 4, match.end(1),
+                          as_written(fake, digits[4:])))
+        return found
 
     def _flow_macs(self, line):
         """The ``(start, end, value)`` of each address the map knows that
@@ -462,7 +494,13 @@ class SoSMacParser(SoSCleanerParser):
         """The text and start of each MAC address the pattern finds in
         ``line``, for both passes"""
         first = self._first_start(line)
-        return [] if first is None else self._mac_items(line, first)
+        if first is None:
+            return []
+        found = self._mac_items(line, first)
+        if '/' in line:
+            found = [(text, start) for text, start in found
+                     if not _masked(line, text, start)]
+        return found
 
     def _scan_pattern(self, line):
         found = []
@@ -494,6 +532,10 @@ class SoSMacParser(SoSCleanerParser):
                 new_match = _quads(new_match, sep)
             # replaced where it stands, and nowhere else in the line
             found.append((start, end, new_match))
+            iaid = _iaid_write(line, start, new_match) \
+                if start >= 27 and line[start - 1] in ':-_' else None
+            if iaid is not None:
+                found.append(iaid)
         return self._put_values(line, found)[0], count
 
     def _taken_as_fake(self, text):

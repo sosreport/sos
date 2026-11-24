@@ -627,6 +627,18 @@ def without_identities(entries):
     return kept, dropped
 
 
+def _missing(items, present):
+    """The ``items`` not in ``present``, in their order: found with a set,
+    as the hostname map's list of names under a one-label domain may be
+    long, unless an item is a list or a dict, as a file may hold."""
+    try:
+        dragon_book = set(present)
+        missing = [item for item in items if item not in dragon_book]
+    except TypeError:
+        missing = [item for item in items if item not in present]
+    return missing
+
+
 def merge_section(theirs, ours, merge_entry=None):
     """Merge two copies of one map's section without overwriting any key
     ``theirs`` holds. Entries ``ours`` alone has are added; an entry both
@@ -655,7 +667,7 @@ def merge_section(theirs, ours, merge_entry=None):
         if key in ('version', 'entries'):
             continue
         if isinstance(value, list) and isinstance(ours.get(key), list):
-            merged[key] = value + [v for v in ours[key] if v not in value]
+            merged[key] = value + _missing(ours[key], value)
         else:
             merged[key] = value
     entries = without_identities(ours['entries'])[0]

@@ -8,8 +8,11 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import ipaddress
 import re
 from sos.cleaner.parsers import SoSCleanerParser
+from sos.cleaner.codecs.ip import (dotted, reverse_items,
+                                   reverse_value)
 from sos.cleaner.mappings.ip_map import SoSIPMap
 
 # /proc/net/route: the interface, then the destination and the gateway,
@@ -34,31 +37,19 @@ _IPVS = re.compile(r'^(?:(?:TCP|UDP|SCTP)  |  -> )([0-9A-F]{8}):[0-9A-F]{4} ')
 _IPVS_CONN = re.compile(
     r'^(?:TCP|UDP|SCTP) +([0-9A-F]{8}) [0-9A-F]{4} ([0-9A-F]{8}) [0-9A-F]{4} '
     r'([0-9A-F]{8}) [0-9A-F]{4} ')
-# the socket address of an audit record, the bytes of a sockaddr in hex: an
-# AF_INET one, and an AF_INET6 one of an IPv4 client, ::ffff: and then the
-# address, in network byte order after the family and the port
-_SADDR = re.compile(
-    r'\bsaddr=(?:0200[0-9A-F]{4}|0A00[0-9A-F]{12}00000000000000000000FFFF)'
-    r'([0-9A-F]{8})')
 # an Open vSwitch flow's register, matched or loaded, as 'reg1=0xac1e000a'
 # and 'load:0xa80020f->NXM_NX_XXREG0[96..127]': a number in hex without its
 # leading zeros, which from 1.0.0.0 up is seven or eight digits
 _FLOW_HEX = re.compile(
     r'(?:\breg[0-9]+=|\b(?:load|set_field):)0x([0-9a-f]{7,8})(?![0-9a-zA-Z])')
-# a name for reverse DNS: an address's octets in reverse order, or, for a
-# zone, the first one, two or three of a network's, as
-# 'zone "12.11.10.in-addr.arpa"' for 10.11.12.0/24, and after a '/', as in
-# dnsmasq's 'server=/12.11.10.in-addr.arpa/', but not after the prefix
-# length of an RFC 2317 zone, '0/26.12.11.10.in-addr.arpa'
-_REVERSE = re.compile(
-    r'(?<![\w-])(?<![0-9]/)'
-    r'((?:[0-9]{1,3}\.){0,3}[0-9]{1,3})\.in-addr\.arpa(?![\w-])',
-    re.IGNORECASE)
+# a tc u32 filter's match on the source or destination of an IPv4 packet,
+# the 32 bits at offset 12 or 16 of its header, as 'match 0a4d2830/ffffffff
+# at 12': in hex, in network byte order, with the mask after it
+_U32_MATCH = re.compile(r'\bmatch ([0-9a-f]{8})/[0-9a-f]{8} at 1[26]\b')
 # the end of a name for reverse DNS, this one or SoSIPv6Parser's, after an
 # address the pattern took: it is no address there
 _REVERSE_END = re.compile(r'(?:\.[0-9a-f])*\.(?:in-addr|ip6)\.arpa(?![\w-])',
                           re.IGNORECASE)
-_ARPA = re.compile(r'\.arpa', re.IGNORECASE)
 # a run of numbers joined by dots
 _RUN = re.compile(r'[0-9]+(?:\.[0-9]+)*')
 # what _run_kind() finds an address that starts a longer run to be
@@ -96,36 +87,6 @@ def _run_kind(line, start):
     return SKIP
 
 
-def dotted(digits):
-    """The address of 8 hex ``digits`` in network byte order."""
-    return '.'.join(str(int(digits[at:at + 2], 16)) for at in (0, 2, 4, 6))
-
-
-def reverse_items(line):
-    """The ``(start, end, item)`` of the address or network each name for
-    reverse DNS in ``line`` holds, see _REVERSE, with the span of its
-    octets."""
-    if not _ARPA.search(line):
-        return []
-    found = []
-    for match in _REVERSE.finditer(line):
-        octets = [int(octet) for octet in match.group(1).split('.')]
-        if max(octets) > 255:
-            continue
-        item = '.'.join(str(octet) for octet in reversed(octets))
-        if len(octets) < 4:
-            item += '.0' * (4 - len(octets)) + f"/{8 * len(octets)}"
-        found.append((match.start(1), match.end(1), item))
-    return found
-
-
-def reverse_value(value, written):
-    """What pass two writes in place of the octets of a name for reverse
-    DNS: as many of the value's, in reverse order."""
-    count = written.count('.') + 1
-    return '.'.join(reversed(value.split('/')[0].split('.')[:count]))
-
-
 def _hex_items(line):
     """The ``(start, digits, order)`` of each address ``line`` writes as 8
     hex digits, in a table or record that writes one so: ``order`` is
@@ -136,9 +97,6 @@ def _hex_items(line):
         if table is not None:
             return [(table.start(group), table.group(group), 'big')
                     for group in range(1, table.re.groups + 1)]
-    if 'saddr=' in line:
-        return [(match.start(1), match.group(1), 'big')
-                for match in _SADDR.finditer(line)]
     if '\t' not in line and ': ' not in line[:12]:
         return []
     acid_burn = _ROUTE.match(line) or _SOCKET.match(line)
@@ -163,11 +121,12 @@ class SoSIPParser(SoSCleanerParser):
     """Handles parsing for IP addresses"""
 
     name = 'IP Parser'
-    # IPv4 with or without CIDR. A prefix length is 0 to 32 and ends there:
-    # in '10.0.0.1/8080', '10.0.0.1/99' or '10.0.0.0/255.0.0.0' the slash
+    # IPv4 with or without CIDR. The last octet ends where the digits do,
+    # and a prefix length is 0 to 32 and ends there too: in '10.0.0.1/8080',
+    # '10.0.0.1/99', '10.0.0.0/255.0.0.0' or '10.0.0.1/10.0.0.2' the slash
     # starts something else, and the address is taken on its own
-    _address = (r'(?:[0-9]{1,3}\.){3}[0-9]{1,3}'
-                r'(?:\/(?:3[0-2]|[12]?[0-9])(?!\d))?')
+    _address = (r'(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?!\d)'
+                r'(?:\/(3[0-2]|[12]?[0-9])(?!\d|\.\d))?')
     regex_pattern = re.compile(
         # not after a digit or a dot, which would make it the tail of
         # something longer, nor after a hyphen, as in a package version
@@ -184,6 +143,32 @@ class SoSIPParser(SoSCleanerParser):
         r'(?:/([0-9]{1,2}))?(?![0-9])(?!\.[0-9])(?!-[0-9])'
     )
     _release = re.compile(r'-[0-9]')
+    # a match written as a version: after a word that names one, as in
+    # ethtool's 'version: 1.7.0.0-k-NAPI', 'firmware-version: 1.2.3.4' or
+    # fwupd's '"Version" : "1.0.0.12"', or one a driver writes, as qede's
+    # 'Storm FW 8.37.7.0' and 'mfw 8.37.7.0', bnxt_en's 'FW ver
+    # 218.0.219.13' and '/pkg 21.85.21.92', mpt3sas's 'FWVersion(16.17.1.0)'
+    # or dmidecode's 'Firmware Revision: 3.4.0.0', after a 'v', or before a
+    # suffix a driver's version has. There an address is looked up, never
+    # given a value, unless it is in a private network, see _never_versions
+    _version_before = re.compile(
+        r'(?:(?<![a-zA-Z])(?:version|driver|firmware|revision|rev|ver|fw|'
+        r'mfw|storm)["\']?\s*[:=]?\s*["\']?|[a-zA-Z]*version\(|/pkg\s+|'
+        r'(?<![\w.-])[vV])$', re.IGNORECASE)
+    _version_after = re.compile(r'-(?:k|rc[0-9]*|NAPI)(?!\w)')
+    # the networks of hosts, which no vendor numbers a version in
+    _never_versions = tuple(ipaddress.IPv4Network(net) for net in (
+        '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10',
+        '169.254.0.0/16'))
+    # the networks of a /8 or /16 zone for reverse DNS that stays as it is
+    # written, however the map knows the network, see _known_zones():
+    # private and special-use ranges, whose zones resolvers name on every
+    # host, as systemd-resolved's negative trust anchors '10.in-addr.arpa'
+    # and '168.192.in-addr.arpa' do
+    _kept_zones = tuple(ipaddress.IPv4Network(net) for net in (
+        '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8',
+        '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16',
+        '198.18.0.0/15'))
     # the address that ends an SNMP OID under internet, 1.3.6.1, as one
     # that indexes a table by address does: iso.3.6.1.2.1.4.20.1.1.10.0.0.1,
     # or with the name a MIB gives it, as snmpwalk writes it with the MIBs
@@ -233,7 +218,8 @@ class SoSIPParser(SoSCleanerParser):
     def _matches(self, line):
         matches = (match for match in
                    self._matches_with_range_ends(line, self._range_end)
-                   if self._is_address(line, match))
+                   if self._is_address(line, match)
+                   and not self._is_version(line, match))
         if not self.in_skipped_file:
             return matches
         # the files skipped list packages: there, what a hyphen and a digit
@@ -254,6 +240,20 @@ class SoSIPParser(SoSCleanerParser):
             return False
         return _run_kind(line, match.start(1)) in (None, ADDRESS)
 
+    def _is_version(self, line, match):
+        """Whether ``match`` is written as a version, see _version_before
+        and _version_after, and may be one, see _never_versions."""
+        if self._version_after.match(line, match.end(1)) is None and \
+                self._version_before.search(
+                    line, max(0, match.start(1) - 64),
+                    match.start(1)) is None:
+            return False
+        try:
+            address = ipaddress.IPv4Address(match.group(1).split('/')[0])
+        except ValueError:
+            return True
+        return not any(address in net for net in self._never_versions)
+
     def _may_match(self, line):
         return self._quick_check.search(line) is not None
 
@@ -262,7 +262,7 @@ class SoSIPParser(SoSCleanerParser):
 
     def _parse_known_forms(self, line):
         found = (self._known_hex(line) + self._flow_hex(line) +
-                 self._known_zones(line))
+                 self._u32_hex(line) + self._known_zones(line))
         if self._may_match(line):
             for match in self._known_after.finditer(line):
                 found.extend(self._known_address(match))
@@ -270,6 +270,9 @@ class SoSIPParser(SoSCleanerParser):
                 for match in self._oid_end.finditer(line):
                     found.extend(self._known_address(match))
             found.extend(self._known_with_port(line))
+            for cereal in self.regex_pattern.finditer(line):
+                if self._is_version(line, cereal):
+                    found.extend(self._known_address(cereal))
         return self._put_values(line, found)
 
     def _known_with_port(self, line):
@@ -289,10 +292,10 @@ class SoSIPParser(SoSCleanerParser):
         return found
 
     def _known_address(self, match):
-        """The ``(start, end, value)`` of an address ``_known_after``
-        matched, with its prefix length where the map knows it so, if the
-        map knows it."""
-        bare, plen = match.group(1), match.group(2)
+        """The ``(start, end, value)`` of an address ``_known_after``, the
+        OID's or the pattern matched, with its prefix length where the map
+        knows it so, if the map knows it."""
+        bare, plen = match.group(1).split('/')[0], match.group(2)
         if self.mapping.taken_as_fake(bare):
             return []
         if plen is not None:
@@ -302,15 +305,16 @@ class SoSIPParser(SoSCleanerParser):
         value = self.mapping.known(bare)
         if value is None:
             return []
-        return [(match.start(1), match.end(1), value)]
+        return [(match.start(1), match.start(1) + len(bare), value)]
 
     def _known_hex(self, line):
         """The ``(start, end, value)`` of each address the kernel's route,
-        socket and IPVS tables, and an audit record's socket address, write
-        in hex that the map knows. The byte order of the route and socket
-        tables is the host's, which a line does not tell, so an address is
-        taken in reverse byte order, as little endian hosts write it, and
-        else as it stands; it is never given a value here.
+        socket and IPVS tables write in hex that the map knows; an audit
+        record's socket address is the SockaddrIPv4 finder's. The byte
+        order of the route and socket tables is the host's, which a line
+        does not tell, so an address is taken in reverse byte order, as
+        little endian hosts write it, and else as it stands; it is never
+        given a value here.
         """
         items = _hex_items(line)
         if not items:
@@ -347,13 +351,33 @@ class SoSIPParser(SoSCleanerParser):
                               f"{int(fake, 16):x}"))
         return found
 
+    def _u32_hex(self, line):
+        """The ``(start, end, value)`` of each address or network address
+        a tc u32 filter matches, see _U32_MATCH, that the map knows,
+        written as the filter writes it. The filter matches other fields
+        in the same form, so such an address is never given a value here.
+        """
+        if 'match ' not in line:
+            return []
+        found = []
+        for belford in _U32_MATCH.finditer(line):
+            digits = belford.group(1).upper()
+            fake = self.mapping.hex_values()[0].get(digits)
+            if fake is not None and \
+                    not self.mapping.taken_as_fake(dotted(digits)):
+                found.append((belford.start(1), belford.end(1), fake.lower()))
+        return found
+
     def _known_zones(self, line):
         """The ``(start, end, value)`` of the octets of each name for
         reverse DNS of a /16 or /8 zone, see IPv4ReverseDNS, if the map
-        knows its network."""
+        knows its network and it is in no range of _kept_zones."""
         found = []
         for start, end, item in reverse_items(line):
             if item.endswith(('/8', '/16')):
+                network = ipaddress.IPv4Network(item)
+                if any(network.subnet_of(kept) for kept in self._kept_zones):
+                    continue
                 value = self.mapping.known(item)
                 if value is not None:
                     found.append((start, end,

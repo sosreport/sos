@@ -353,8 +353,9 @@ class CleanerMapTests(unittest.TestCase):
         }
         self.host_map.set_initial_counts()
         self.assertEqual(self.host_map.domain_count, 13)
-        self.assertEqual(self.host_map._new_obfuscated_domain('gibson'),
-                         'obfuscateddomain13')
+        self.assertEqual(
+            self.host_map._new_obfuscated_domain('gibson', 'com'),
+            'obfuscateddomain13')
 
     def test_keyword_single(self):
         _test = self.kw_map.get('foobar')
@@ -667,6 +668,31 @@ class MapLoadConfigTests(unittest.TestCase):
         self.assertEqual(host_map.get('zerocool.gibson.example.com'),
                          'host0.obfuscateddomain0.com')
 
+    def test_a_held_host_under_a_hosts_name_is_loaded_with_its_value(self):
+        # in a domain, and in a domain of one label, whose value writes it
+        # as it is: 'host1.host0.lan'
+        for domain in ('ellingson.com', 'lan'):
+            with self.subTest(domain=domain):
+                self._held_host_loaded(domain)
+
+    def _held_host_loaded(self, domain):
+        fresh = SoSHostnameMap()
+        with fresh.values_as_real(True):
+            fresh.add_item(domain, 'domain')
+            fresh.get(f'gibson.{domain}')
+            # an audit record's name, whose short name is held back
+            fresh.add_item(f'zeuss.gibson.{domain}', 'audit')
+            loaded = SoSHostnameMap(config=fresh.export_section())
+            self.assertEqual(loaded.hosts, fresh.hosts)
+            self.assertEqual(loaded.host_count, fresh.host_count)
+            for names in (fresh, loaded):
+                names.get(f'zeuss.gibson.{domain}')
+                # the next host takes a value of its own
+                plague = names.get(f'plague.{domain}').split('.')[0]
+                self.assertNotEqual(names.known('zeuss'), plague)
+                self.assertEqual(names.known('zeuss'),
+                                 fresh.known('zeuss'))
+
     def test_mac_load_config_continues_counter(self):
         entries = {
             '52:54:00:00:00:01': '53:4f:53:00:00:01',
@@ -756,6 +782,19 @@ class MapBadItemTests(unittest.TestCase):
         self.assertEqual(merge_section(disk, ours)['entries'],
                          {'cereal': 'obfuscatedword1',
                           'joey': 'obfuscatedword2'})
+
+    def test_a_merge_keeps_each_item_of_a_list_once_in_order(self):
+        disk = {'version': 1, 'entries': {},
+                'named_under_label': ['joey', 'cereal']}
+        ours = {'version': 1, 'entries': {},
+                'named_under_label': ['nikon', 'cereal', 'phreak']}
+        self.assertEqual(merge_section(disk, ours)['named_under_label'],
+                         ['joey', 'cereal', 'nikon', 'phreak'])
+        # a list in the list, as a file may hold
+        for section in (disk, ours):
+            section['named_under_label'].append(['plague'])
+        self.assertEqual(merge_section(disk, ours)['named_under_label'],
+                         ['joey', 'cereal', ['plague'], 'nikon', 'phreak'])
 
 
 class AllocationFailureTests(unittest.TestCase):
@@ -946,8 +985,10 @@ class MapHookTests(unittest.TestCase):
         self.assertNotIn('example.com', words.dataset)
         hosts = SoSHostnameMap()
         hosts.add_item('corp.example.com', 'domain')
+        # and the label of its organization, kept as a word
         self.assertEqual(hosts.dataset, {
-            'corp.example.com': 'obfuscateddomain0.com'})
+            'corp.example.com': 'obfuscateddomain0.com',
+            'example': 'obfuscateddomain0'})
         self.assertRegex(hosts.add_item('gibson.corp.example.com'),
                          r'^host0\.obfuscateddomain0\.com$')
 
@@ -1017,6 +1058,43 @@ class MapRuleTests(unittest.TestCase):
         serials.reserve(['serial0'])
         self.assertEqual(serials.get('SN-7G4K2Q9X'), 'SN-7G4K2Q9X')
         self.assertIn('a real item', serials.unallocated['SN-7G4K2Q9X'])
+
+    def test_a_real_domain_shaped_as_a_value_is_given_a_free_one(self):
+        for real in (['obfuscateddomain0.com'],
+                     ['example.com', 'obfuscateddomain1.net',
+                      'obfuscateddomain0.com'],
+                     ['obfuscateddomain1.com', 'obfuscateddomain0.com']):
+            with self.subTest(real=real):
+                names = SoSHostnameMap()
+                with names.values_as_real(True):
+                    names.reserve(real)
+                    for domain in real:
+                        names.add_domain(domain)
+                    names.get(f"cereal.{real[0]}")
+                values = [names.dataset[domain] for domain in real]
+                self.assertEqual(len(set(values)), len(values))
+                for domain, value in zip(real, values):
+                    self.assertNotIn(value, real, domain)
+                self.assertNotIn(real[0], names.dataset[f"cereal.{real[0]}"])
+                self.assertEqual(names.unallocated, {})
+        # as a round reserves the name it finds, the domain the name makes a
+        # key of with it
+        names = SoSHostnameMap()
+        with names.values_as_real(True):
+            names.reserve(['host0.obfuscateddomain0.com'])
+            virus = names.add('host0.obfuscateddomain0.com')
+        self.assertNotIn('obfuscateddomain0.com', virus)
+        self.assertNotEqual(virus.split('.')[0], 'host0')
+        self.assertEqual(names.unallocated, {})
+        # where a known domain's value under another top-level domain is a
+        # real one, the domain is left as written, and stored with none
+        names = SoSHostnameMap()
+        with names.values_as_real(True):
+            names.add_domain('ellingson.com')
+            names.reserve(['obfuscateddomain0.net'])
+            names.add_domain('ellingson.net')
+        self.assertNotIn('ellingson.net', names.dataset)
+        self.assertIn('it is a real item', names.unallocated['ellingson.net'])
 
     def test_names_cut_short_share_the_domains_unknown_value(self):
         names = SoSHostnameMap()

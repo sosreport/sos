@@ -26,6 +26,7 @@ class SoSUsernameParser(SoSCleanerParser):
     map_file_key = 'username_map'
     map_class = SoSUsernameMap
     cleans_owner_names = True
+    whole_words = True
 
     def take_options(self, opts):
         """The names given with --usernames: each is replaced wherever it

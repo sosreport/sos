@@ -17,8 +17,10 @@ from os.path import join
 from unittest import mock
 
 from sos.cleaner.archives.members import FIRST_USER_ID, MemberLedger
+from sos.cleaner.engine.context import RunContext
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
+from sos.cleaner.parsers.keyword_parser import SoSKeywordParser
 from sos.cleaner.parsers.username_parser import SoSUsernameParser
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings.username_map import SoSUsernameMap
@@ -237,7 +239,7 @@ class ReportWordTests(_ArchiveFixture, unittest.TestCase):
         self.assertEqual(parser.parse_line('mail.example.org mail')[0],
                          'mail.example.org mail')
 
-    def test_a_report_keeps_the_words_and_logs_which(self):
+    def test_a_report_keeps_the_words_and_says_which_on_the_console(self):
         manifest = json.dumps(
             {'components': {'report': {'plugins': {'samba': {}}}}})
         workdir, root = self._fixture({
@@ -251,17 +253,22 @@ class ReportWordTests(_ArchiveFixture, unittest.TestCase):
         cleaner = self._cleaner(workdir, start=True)
         self.addCleanup(cleaner.finalize)
         cleaner.generate_parser_item_regexes()
+        cleaner.context.options.quiet = False
         with self.assertLogs('sos_ui', level='WARNING') as console, \
-                self.assertLogs('sos', level='INFO') as logs:
+                self.assertLogs('sos', level='INFO') as logs, \
+                mock.patch('sys.stdout', new_callable=io.StringIO) as out:
             _ArchiveFixture._clean_with(cleaner, root)
         self.assertTrue([line for line in console.output
                          if 'words sos itself writes' in line and
                          ': 2 of them' in line])
-        self.assertFalse([line for line in console.output
-                          if 'samba' in line or 'system' in line])
         self.assertTrue([line for line in logs.output
                          if line.startswith('INFO:') and
-                         line.endswith('The names: samba, system')])
+                         line.endswith('obfuscated wherever it stands.')])
+        # the logs ship in the archive, so the names are printed alone
+        for line in console.output + logs.output:
+            self.assertNotIn('samba,', line)
+        self.assertIn('The names, which no log holds: samba, system\n',
+                      out.getvalue())
         read = _ArchiveFixture._read
         hosts = read(join(root, 'etc/hosts')).splitlines()
         self.assertRegex(hosts[0], r'^\S+ (host\d+)\.obfuscateddomain0\.com '
@@ -429,7 +436,8 @@ class CutShortNameTests(_ArchiveFixture, unittest.TestCase):
             'etc/security/limits.conf': '# Security policy for this host\n',
             'etc/passwd': 'operator:x:11:0:operator:/root:/sbin/nologin\n',
             'sos_commands/process/ps_auxwwwm':
-                'security 812 0.0 sshd\noperator 9 0.0 cron\n',
+                'securit+ 812 0.0 sshd\noperato+ 9 0.0 cron\n'
+                'operator 10 0.0 cron\n',
             'var/log/secure': 'session opened for user security01\n'})
         cleaner = self._cleaner(workdir, start=True,
                                 known=(('username_map', 'security01'),
@@ -444,7 +452,8 @@ class CutShortNameTests(_ArchiveFixture, unittest.TestCase):
                          'operator:x:11:0:operator:/root:/sbin/nologin\n')
         self.assertRegex(read(join(root, 'sos_commands/process/ps_auxwwwm')),
                          r'^obfuscateduser(\d+) 812 0\.0 sshd\n'
-                         r'obfuscateduser(?!\1)\d+ 9 0\.0 cron\n$')
+                         r'obfuscateduser(?!\1)\d+ 9 0\.0 cron\n'
+                         r'operator 10 0\.0 cron\n$')
         self.assertRegex(read(join(root, 'var/log/secure')),
                          r'^session opened for user obfuscateduser\d+\n$')
 
@@ -577,7 +586,7 @@ class ShortNameTests(unittest.TestCase):
         self.assertEqual(_map.add('joe'), 'obfuscateduser0')
         self.assertEqual(_map.add('amy'), 'amy')
 
-    def test_short_name_from_the_mapping_file_is_replaced_when_given(self):
+    def test_short_name_from_the_mapping_file_is_replaced_given_or_not(self):
         # the pair is loaded before the cleaner tells the map what the
         # user named; the name still gets its regex
         section = {'version': 1, 'entries': {'joe': 'obfuscateduser4'}}
@@ -586,9 +595,150 @@ class ShortNameTests(unittest.TestCase):
         parser.generate_item_regexes()
         self.assertEqual(parser.parse_line('user joe')[0],
                          'user obfuscateduser4')
+        # only --usernames gives a name that short a value, so a later run
+        # that names it no more replaces it too, as when another run's
+        # section is folded in
         again = SoSUsernameParser(config={'username_map': section})
         again.generate_item_regexes()
-        self.assertEqual(again.parse_line('user joe')[0], 'user joe')
+        folded = SoSUsernameParser(config={})
+        folded.mapping.fold_in(section)
+        folded.generate_item_regexes()
+        for parser in (again, folded):
+            self.assertEqual(parser.parse_line('user joe, JOE and amy')[0],
+                             'user obfuscateduser4, obfuscateduser4 and amy')
+            self.assertTrue(parser.mapping.too_short('amy'))
+
+
+class WholeWordTests(unittest.TestCase):
+    """A host's short name inside a user name or a keyword is left to the
+    map that holds the longer word, whose parser runs after the hostname
+    parser's and replaces it whole."""
+
+    @staticmethod
+    def _context(parsers):
+        context = mock.Mock(parsers=parsers)
+        context._whole_words = lambda: RunContext._whole_words(context)
+        return context
+
+    @staticmethod
+    def _clean(parsers, line):
+        for parser in parsers:
+            line = parser.parse_line(line)[0]
+        return line
+
+    def test_a_short_name_inside_a_user_name_or_keyword_is_left(self):
+        hosts, users, words = (SoSHostnameParser(config={}),
+                               SoSUsernameParser(config={}),
+                               SoSKeywordParser(config={}))
+        hosts.mapping.add_domain('ellingson.com')
+        for name in ('cereal.ellingson.com', 'nikon.ellingson.com',
+                     'libby.ellingson.com'):
+            hosts.mapping.get(name)
+        for name in ('cereal_killer', 'lord.nikon'):
+            users.mapping.get(name)
+        for word in ('Kate Libby', 'Project Cereal'):
+            words.mapping.get(word)
+        parsers = (hosts, users, words)
+        for parser in parsers:
+            parser.generate_item_regexes()
+        RunContext.prepare_lookups(self._context(parsers))
+        host, user, gecos = (hosts.mapping.get('cereal'),
+                             users.mapping.get('cereal_killer'),
+                             words.mapping.get('Kate Libby'))
+        for line, cleaned in (
+                ('home /home/cereal_killer', f"home /home/{user}"),
+                ('ELLINGSON\\cereal_killer on cereal',
+                 f"{hosts.mapping.get('ellingson')}\\{user} on {host}"),
+                ('login lord.nikon',
+                 f"login {users.mapping.get('lord.nikon')}"),
+                ('gecos Kate Libby', f"gecos {gecos}"),
+                ('mail kate.libby@x and Kate_Libby',
+                 f"mail {gecos}@x and {gecos}"),
+                ('Project Cereal ships',
+                 f"{words.mapping.get('Project Cereal')} ships")):
+            with self.subTest(line=line):
+                self.assertEqual(self._clean(parsers, line), cleaned)
+        # and in a name
+        self.assertEqual(hosts.parse_string_for_keys('home_cereal_killer'),
+                         'home_cereal_killer')
+
+    def test_a_short_name_is_left_only_where_the_longer_word_is_found(
+            self):
+        unit = 'Started kafka-broker.service, Kafka Broker, kafka.broker'
+        path = 'etc/systemd/system/kafka-broker.service'
+        ellingson_mineral = 'ellingson.com'
+        for named in (('libby',), ('libby', 'broker')):
+            hosts, words = (SoSHostnameParser(config={}),
+                            SoSKeywordParser(config={}))
+            hosts.mapping.add_domain(ellingson_mineral)
+            for name in named:
+                hosts.mapping.get(f"{name}.{ellingson_mineral}")
+            # full names from GECOS, which are found joined by '.' or '_'
+            # but not by '-', as a service account's unit is named
+            kate = words.mapping.add_item('Kate Libby', 'person')
+            kafka = words.mapping.add_item('Kafka Broker', 'person')
+            parsers = (hosts, words)
+            for parser in parsers:
+                parser.generate_item_regexes()
+            RunContext.prepare_lookups(self._context(parsers))
+            libby = hosts.mapping.get('libby')
+            broker = hosts.mapping.get('broker') if 'broker' in named \
+                else 'broker'
+            for line, cleaned in (
+                    ('backup to kate-libby:/srv and libby:/srv',
+                     f"backup to kate-{libby}:/srv and {libby}:/srv"),
+                    ('mail kate.libby@x, Kate_Libby, Kate Libby',
+                     f"mail {kate}@x, {kate}, {kate}"),
+                    (unit, f"Started kafka-{broker}.service, {kafka}, "
+                           f"{kafka}")):
+                with self.subTest(line=line, named=named):
+                    self.assertEqual(self._clean(parsers, line), cleaned)
+            self.assertEqual(hosts.parse_string_for_keys(path),
+                             path.replace('broker', broker))
+
+    def test_a_word_kept_for_a_host_and_given_as_a_keyword_has_one_value(
+            self):
+        hosts, words = (SoSHostnameParser(config={}),
+                        SoSKeywordParser(config={}))
+        hosts.mapping.add_domain('ellingson.com')
+        hosts.mapping.get('backup.ellingson.com')
+        words.mapping.get('backup')
+        parsers = (hosts, words)
+        for parser in parsers:
+            parser.generate_item_regexes()
+        context = self._context(parsers)
+        RunContext.leave_plugin_words(context, [], [])
+        # not counted among the words left as written
+        context.ui_log.warning.assert_not_called()
+        RunContext.prepare_lookups(context)
+        host = hosts.mapping.get('backup')
+        for line, cleaned in (
+                ('backup.ellingson.com backup',
+                 f"{hosts.mapping.get('backup.ellingson.com')} {host}"),
+                ('root@backup', f"root@{host}"),
+                ('nightly backup ran', f"nightly {host} ran")):
+            with self.subTest(line=line):
+                self.assertEqual(self._clean(parsers, line), cleaned)
+
+    def test_a_word_kept_for_a_host_and_a_user_name_is_the_users(self):
+        hosts, users = (SoSHostnameParser(config={}),
+                        SoSUsernameParser(config={}))
+        hosts.mapping.add_domain('ellingson.com')
+        hosts.mapping.get('jenkins.ellingson.com')
+        user = users.mapping.get('jenkins')
+        parsers = (hosts, users)
+        for parser in parsers:
+            parser.generate_item_regexes()
+        RunContext.prepare_lookups(self._context(parsers))
+        for line, cleaned in (
+                ('Accepted publickey for jenkins',
+                 f"Accepted publickey for {user}"),
+                ('jenkins:x:1003:1003::/var/lib/jenkins:/bin/bash',
+                 f"{user}:x:1003:1003::/var/lib/{user}:/bin/bash"),
+                ('jenkins.ellingson.com',
+                 hosts.mapping.get('jenkins.ellingson.com'))):
+            with self.subTest(line=line):
+                self.assertEqual(self._clean(parsers, line), cleaned)
 
 
 class GecosNameTests(_ArchiveFixture, unittest.TestCase):
@@ -642,6 +792,69 @@ class GecosNameTests(_ArchiveFixture, unittest.TestCase):
         self.assertEqual(prepper.regex_items['keyword'],
                          {'Dade Murphy', "Kate O'Brien-Libby",
                           'joey pardella'})
+        # people's names, which the keyword map joins by dots or '_' only
+        self.assertEqual(prepper.item_kinds('keyword'),
+                         {'Dade Murphy': 'person',
+                          "Kate O'Brien-Libby": 'person',
+                          'joey pardella': 'person'})
+        self.assertEqual(prepper.item_kinds('username'), {})
+
+    def test_a_full_name_is_found_however_its_words_are_joined(self):
+        for strict in (False, True):
+            words = SoSKeywordParser(config={}, strict_tokenisation=strict)
+            dade = words.mapping.get('Dade Murphy')
+            kate = words.mapping.get("Kate O'Brien-Libby")
+            eugene = words.mapping.add_item('Eugene Belford', 'person')
+            words.generate_item_regexes()
+            escaped = 'mailto%3Adade.murphy%40ellingson.com'
+            for line, cleaned in (
+                    ('Dade Murphy', dade),
+                    ('to dade.murphy@ellingson.com',
+                     f"to {dade}@ellingson.com"),
+                    ('Dade_Murphy dade-murphy', f"{dade} {dade}"),
+                    ('DADE  MURPHY\tand Dade\tMurphy', f"{dade}\tand {dade}"),
+                    ("kate.o'brien-libby", kate),
+                    # a person's is not joined by a '-'
+                    ('eugene_belford eugene-belford',
+                     f"{eugene} eugene-belford"),
+                    (escaped, escaped.replace('dade.murphy', dade)
+                     if strict else escaped),
+                    # no other text, and the words in another order
+                    ('dademurphy xdade murphy', 'dademurphy xdade murphy'),
+                    ('Murphy, Dade', 'Murphy, Dade')):
+                with self.subTest(line=line, strict=strict):
+                    self.assertEqual(words.parse_line(line)[0], cleaned)
+            self.assertEqual(
+                words.parse_string_for_keys('home/dade_murphy/x'),
+                f"home/{dade}/x")
+
+    def test_a_persons_name_is_found_joined_by_dots_or_underscores(self):
+        words = SoSKeywordParser(config={})
+        # a regex made before the name is known to be a person's is made
+        # again
+        dade = words.mapping.add_item('Dade Murphy')
+        words.generate_item_regexes()
+        self.assertEqual(words.parse_line('dade-murphy')[0], dade)
+        words = SoSKeywordParser(config={})
+        dade = words.mapping.add_item('Dade Murphy', 'person')
+        kafka = words.mapping.add_item('Kafka Broker', 'person')
+        words.generate_item_regexes()
+        for line, cleaned in (
+                ('to dade.murphy@ellingson.com', f"to {dade}@ellingson.com"),
+                ('Dade_Murphy and DADE  MURPHY', f"{dade} and {dade}"),
+                # a service account's name, as a unit file writes it
+                ('dade-murphy', 'dade-murphy'),
+                ('Started kafka-broker.service, Kafka Broker',
+                 f"Started kafka-broker.service, {kafka}")):
+            with self.subTest(line=line):
+                self.assertEqual(words.parse_line(line)[0], cleaned)
+        self.assertEqual(
+            words.parse_string_for_keys('etc/systemd/kafka-broker.service'),
+            'etc/systemd/kafka-broker.service')
+        # asked for as well, it is found as a keyword is
+        words.mapping.add_item('Kafka Broker')
+        self.assertEqual(words.parse_line('kafka-broker.service')[0],
+                         f"{kafka}.service")
 
     def test_full_name_is_replaced_and_room_and_phone_stay(self):
         files = dict(self.GECOS)

@@ -14,7 +14,7 @@ import re
 from sos.cleaner.finders import Finder
 from sos.cleaner.codecs.ipv6 import (compact_addresses, compact_form,
                                      netstat_addresses)
-from sos.cleaner.parsers.mac_parser import colons, eui64_mac, with_eui64
+from sos.cleaner.codecs.mac import colons, eui64_mac, with_eui64
 
 # a link-local IPv6 address, which may end in an interface ID formed from a
 # MAC address by modified EUI-64

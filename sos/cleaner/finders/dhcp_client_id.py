@@ -11,7 +11,7 @@
 import re
 
 from sos.cleaner.finders import Finder
-from sos.cleaner.parsers.mac_parser import as_written
+from sos.cleaner.codecs.mac import as_written, unpadded
 
 # a DHCP client identifier for an Ethernet address as dhclient writes one:
 # the hardware type 1, then each octet with no leading zero, as in
@@ -42,8 +42,7 @@ class DHCPClientID(Finder):
         """The value, with no leading zeros where the address was written
         without them."""
         if len(written) < 17:
-            value = ':'.join(f"{int(octet, 16):x}"
-                             for octet in value.split(':'))
+            value = unpadded(value)
         return as_written(value, written)
 
 # vim: set et ts=4 sw=4 :

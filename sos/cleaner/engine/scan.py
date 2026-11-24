@@ -14,6 +14,7 @@ place it is first seen.
 """
 
 import json
+import re
 
 from collections import namedtuple
 
@@ -52,10 +53,27 @@ def plugins_in(paths):
             if path.startswith('sos_commands/') and path.count('/') >= 2}
 
 
+def module_words_in(paths):
+    """The words of the names of the kernel modules sos collected under
+    sys/module/ in ``paths``, in lower case and split at '_' and '-', of
+    more than three characters: 'snd_hda_intel' gives 'intel'.
+    """
+    words = set()
+    for path in paths:
+        if path.startswith('sys/module/') and path.count('/') >= 3:
+            words.update(word for word in
+                         re.split(r'[_-]', path.split('/')[2].lower())
+                         if len(word) > 3)
+    return words
+
+
 # the kinds an item has only for where it was met, which a match of it as
 # a plain item anywhere else takes away: a name met where a line names the
 # client of a login, see SoSHostnameParser.match_kind()
 YIELDING_KINDS = ('audit',)
+# the kinds any other but a yielding one outranks: a name met after '://'
+# or 'user@' is a host's, but one a wildcard stands under is a domain
+LESSER_KINDS = ('host',)
 
 FileAction = namedtuple('FileAction', ('action', 'parsers', 'lookups'),
                         defaults=((),))
@@ -108,7 +126,10 @@ class ScanResult():
             if not seen or item in zero_cool:
                 zero_cool.setdefault(item, kind)
         else:
-            self.kinds.setdefault(key, {})[item] = kind
+            kinds = self.kinds.setdefault(key, {})
+            if kind not in LESSER_KINDS or kinds.get(item) in \
+                    (None,) + LESSER_KINDS + YIELDING_KINDS:
+                kinds[item] = kind
 
     def kind(self, key, item):
         """The kind of ``item`` of map ``key``, None for a plain one"""
