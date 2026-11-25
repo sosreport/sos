@@ -43,9 +43,14 @@ from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.mappings.username_map import SoSUsernameMap
 from sos.cleaner.engine.pipeline import ArchiveRun
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
-                                                         _big_log, _commit,
+                                                         _as_sos_clean,
+                                                         _big_log,
+                                                         _certificate_to_text,
+                                                         _commit, _content,
                                                          _in_place_cleaner,
-                                                         _run_cleaner)
+                                                         _leaving, _pack,
+                                                         _stop_after, _workdir,
+                                                         _write_tree)
 
 
 class NoteCleanedTests(unittest.TestCase):
@@ -53,8 +58,7 @@ class NoteCleanedTests(unittest.TestCase):
     how a later run knows to take the values in it for values."""
 
     def _archive(self, manifest=None, link=False):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
+        workdir = _workdir(self)
         root = join(workdir, 'sosreport-fixture')
         os.makedirs(join(root, 'sos_reports'))
         if manifest is not None:
@@ -68,16 +72,11 @@ class NoteCleanedTests(unittest.TestCase):
         archive.extract()
         return archive, join(root, MANIFEST)
 
-    @staticmethod
-    def _read(path):
-        with open(path, encoding='utf-8') as f:
-            return f.read()
-
     def test_a_cleaning_is_noted_once(self):
         archive, path = self._archive('{"components": {"report": {}}}')
         self.assertFalse(archive.cleaned_before)
         archive.note_cleaned()
-        noted = json.loads(self._read(path))
+        noted = json.loads(_content(path))
         self.assertEqual(noted['components']['report'], {})
         self.assertEqual(noted['components']['cleaner']['cleaned_by'],
                          'sos clean')
@@ -85,9 +84,9 @@ class NoteCleanedTests(unittest.TestCase):
                                'obfuscate')
         again.extract()
         self.assertTrue(again.cleaned_before)
-        written = self._read(path)
+        written = _content(path)
         again.note_cleaned()
-        self.assertEqual(self._read(path), written)
+        self.assertEqual(_content(path), written)
 
     def test_what_is_no_manifest_is_left_alone(self):
         for manifest, link in (('{"components": {"report": {}}}', True),
@@ -100,7 +99,7 @@ class NoteCleanedTests(unittest.TestCase):
                 if manifest is None:
                     self.assertFalse(os.path.exists(path))
                 else:
-                    self.assertEqual(self._read(path), manifest)
+                    self.assertEqual(_content(path), manifest)
 
 
 def _uncleaned_target():
@@ -122,7 +121,31 @@ class DryRunTests(_ArchiveFixture, unittest.TestCase):
 
     FILES = dict(_ArchiveFixture.FILES, **{'boot/blob.bin': 'x\x00\x01'})
 
-    _run = _run_cleaner
+    def _run(self, workdir, target, dry, **opts):
+        """Run a cleaner on ``target`` as sos clean would, ``dry`` or not;
+        return the cleaner and the proposed or private map's path. A
+        stand-in for openssl converts certificates, whether this host has
+        it or not.
+        """
+        patcher = mock.patch.object(SoSCleaner, 'dry_run', return_value=dry,
+                                    new_callable=mock.PropertyMock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        opts.setdefault('domains', ['example.com'])
+        cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                       quiet=True, **opts)
+        cleaner.set_target_path(target)
+        with mock.patch.object(FileEngine, 'certificate_text',
+                               return_value=self.CERT_TEXT), \
+                mock.patch.object(FileEngine, 'certificate_to_text',
+                                  _certificate_to_text), \
+                mock.patch('sos.cleaner.is_executable', return_value=True):
+            path = cleaner.execute()
+            if not dry:
+                path = path[0]
+                cleaner.finalize()
+        patcher.stop()
+        return cleaner, path
 
     @staticmethod
     def _load(path):
@@ -288,33 +311,21 @@ class DryRunTests(_ArchiveFixture, unittest.TestCase):
                             for line in logs.output))
         self.assertEqual(sorted(os.listdir(workdir)),
                          ['mapping', 'run', 'sosreport-fixture'])
-        with open(mapping, encoding='utf-8') as f:
-            self.assertEqual(f.read(), content)
-
-    @staticmethod
-    def _tar(source, dest):
-        with tarfile.open(dest, 'w:xz') as tar:
-            tar.add(source, arcname=os.path.basename(source))
-        shutil.rmtree(source)
+        self.assertEqual(_content(mapping), content)
 
     def test_dry_run_of_a_collect_names_where_values_were_found(self):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
+        workdir = _workdir(self)
         outer = join(workdir, 'sos-collector-gibson')
         for node, line in (('acidburn', '10.0.0.2 acidburn.example.com'),
                            ('zerocool', '10.0.0.3 zerocool.example.com')):
             root = join(workdir, f"sosreport-{node}")
-            os.makedirs(join(root, 'etc'))
-            with open(join(root, 'etc/hosts'), 'w', encoding='utf-8') as f:
-                f.write(f"{line}\n")
+            _write_tree(root, {'etc/hosts': f"{line}\n"})
             os.makedirs(outer, exist_ok=True)
-            self._tar(root, join(outer, f"sosreport-{node}.tar.xz"))
-        os.makedirs(join(outer, 'sos_logs'))
-        with open(join(outer, 'sos_logs/sos.log'), 'w',
-                  encoding='utf-8') as f:
-            f.write('collected from the-plague.example.com\n')
+            _pack(root, join(outer, f"sosreport-{node}.tar.xz"))
+        _write_tree(outer, {
+            'sos_logs/sos.log': 'collected from the-plague.example.com\n'})
         target = f"{outer}.tar.xz"
-        self._tar(outer, target)
+        _pack(outer, target)
         with open(target, 'rb') as f:
             before = f.read()
 
@@ -520,8 +531,7 @@ class CleanerLifetimeTests(unittest.TestCase):
     def _target(workdir):
         target = join(workdir, 'target')
         os.makedirs(target)
-        with open(join(target, 'ifcfg-eth0'), 'w', encoding='utf-8') as f:
-            f.write('IPADDR=10.20.30.40\n')
+        _write_tree(target, {'ifcfg-eth0': 'IPADDR=10.20.30.40\n'})
         return target
 
     def _archive(self, cleaner, target):
@@ -578,20 +588,13 @@ class CleanerLifetimeTests(unittest.TestCase):
             result.add('ip_map', 'garbage' * 100000, (filename, 1, 0))
             time.sleep(1)
 
-        def blocked(*_):
-            raise AssertionError('the pool is waiting on a blocked worker')
-
         with tempfile.TemporaryDirectory() as workdir:
             target = self._target(workdir)
-            with open(join(target, 'davinci'), 'w', encoding='utf-8') as f:
-                f.write('virus\n')
+            _write_tree(target, {'davinci': 'virus\n'})
             cleaner, _ = self._cleaner(workdir, jobs=2, quiet=True)
             archive = self._archive(cleaner, target)
             self.addCleanup(cleaner.stop_workers)
-            self.addCleanup(signal.signal, signal.SIGALRM,
-                            signal.signal(signal.SIGALRM, blocked))
-            self.addCleanup(signal.alarm, 0)
-            signal.alarm(30)
+            _stop_after(self, 30, 'the pool is waiting on a blocked worker')
             # the larger file is taken first, and its worker is still busy
             # when the other takes the file it dies on
             with mock.patch.object(FileEngine, 'scan_arc_file',
@@ -604,8 +607,7 @@ class CleanerLifetimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as workdir:
             target = self._target(workdir)
             # a second file, for a second worker
-            with open(join(target, 'davinci'), 'w', encoding='utf-8') as f:
-                f.write('virus\n')
+            _write_tree(target, {'davinci': 'virus\n'})
             cleaner, _ = self._cleaner(workdir, jobs=2, quiet=True)
             archive = self._archive(cleaner, target)
             started = []
@@ -645,8 +647,7 @@ class CleanerLifetimeTests(unittest.TestCase):
             cleaner.finalize()
             self.assertEqual(os.path.exists(cleaner.opts.map_file), written)
             if written:
-                with open(cleaner.opts.map_file, encoding='utf-8') as mf:
-                    self.assertNotIn('10.13.37.1', mf.read())
+                self.assertNotIn('10.13.37.1', _content(cleaner.opts.map_file))
 
     def _cancel_during(self, cleaner, workers, signum=signal.SIGINT):
         """Run obfuscate_report_paths() with clean_archives() interrupted
@@ -700,9 +701,7 @@ class CleanerLifetimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as workdir:
             cleaner, _ = self._cleaner(workdir, start=False, quiet=True)
             top = join(workdir, 'sosreport-zerocool')
-            os.makedirs(join(top, 'etc'))
-            with open(join(top, 'etc', 'hosts'), 'w', encoding='utf-8') as f:
-                f.write('10.20.30.40 gibson\n')
+            _write_tree(top, {'etc/hosts': '10.20.30.40 gibson\n'})
             with tarfile.open(f'{top}.tar.xz', 'w:xz') as tar:
                 tar.add(top, arcname='sosreport-zerocool')
             cleaner.set_target_path(f'{top}.tar.xz')
@@ -719,15 +718,6 @@ class CleanerLifetimeTests(unittest.TestCase):
                           "in place", logs.output[-1])
 
     def test_a_directory_target_stopped_part_way_is_given_back(self):
-        this_process = os.getpid()
-        # pylint: disable=protected-access
-        really_exit = os._exit
-
-        def leave(status):
-            # a worker forked with this patch in place exits for real
-            if os.getpid() != this_process:
-                really_exit(status)
-            raise SystemExit(status)
 
         for stop, status in ((CleanerFatalError('disk full'), EXIT_FAILED),
                              (KeyboardInterrupt(), 130)):
@@ -738,10 +728,7 @@ class CleanerLifetimeTests(unittest.TestCase):
                 # as sos clean runs, not report or collect
                 cleaner.in_place = False
                 target = join(workdir, 'sosreport-zerocool')
-                os.makedirs(join(target, 'etc'))
-                with open(join(target, 'etc', 'hosts'), 'w',
-                          encoding='utf-8') as f:
-                    f.write('10.20.30.40 gibson\n')
+                _write_tree(target, {'etc/hosts': '10.20.30.40 gibson\n'})
                 os.chmod(join(target, 'etc', 'hosts'), 0o400)
                 os.makedirs(join(target, 'sos_reports'))
                 with open(join(target, MANIFEST), 'w',
@@ -751,8 +738,7 @@ class CleanerLifetimeTests(unittest.TestCase):
                 # once pass two has rewritten its files where they are
                 with mock.patch.object(ArchiveRun, 'rename',
                                        side_effect=stop), \
-                        mock.patch('sos.cleaner.os._exit',
-                                   side_effect=leave) as _exit, \
+                        _leaving() as _exit, \
                         mock.patch.object(cleaner, '_exit',
                                           side_effect=SystemExit) as fail, \
                         self.assertLogs('sos_ui', level='ERROR') as logs:
@@ -776,10 +762,7 @@ class CleanerLifetimeTests(unittest.TestCase):
                                        quiet=True)
             cleaner.in_place = False
             target = join(workdir, 'sosreport-zerocool')
-            os.makedirs(join(target, 'etc'))
-            with open(join(target, 'etc', 'hosts'), 'w',
-                      encoding='utf-8') as f:
-                f.write('10.20.30.40 gibson\n')
+            _write_tree(target, {'etc/hosts': '10.20.30.40 gibson\n'})
             cleaner.set_target_path(target)
             move = sos.cleaner.move_out
 
@@ -809,12 +792,7 @@ class CleanerLifetimeTests(unittest.TestCase):
 
     @staticmethod
     def _as_sos_clean(cleaner, target):
-        cleaner.in_place = False
-        cleaner.from_cmdline = False
-        cleaner.opts.encrypt = False
-        cleaner.opts.encrypt_pass = cleaner.opts.encrypt_key = None
-        cleaner.opts.threads = 1
-        cleaner.sysroot = '/'
+        _as_sos_clean(cleaner, target)
         cleaner.sos_log_file = io.StringIO('cleaned\n')
         # as the cleaner sos clean makes has, which cleanup() takes
         cleaner.archive = cleaner.tempfile_util = None
@@ -830,10 +808,7 @@ class CleanerLifetimeTests(unittest.TestCase):
                 cleaner, _ = self._cleaner(workdir, start=False, jobs=1,
                                            quiet=True)
                 source = join(workdir, 'src', 'sosreport-zerocool')
-                os.makedirs(join(source, 'etc'))
-                with open(join(source, 'etc', 'hosts'), 'w',
-                          encoding='utf-8') as f:
-                    f.write('10.20.30.40 gibson\n')
+                _write_tree(source, {'etc/hosts': '10.20.30.40 gibson\n'})
                 target = join(workdir, 'sosreport-zerocool.tar.xz')
                 with tarfile.open(target, 'w:xz') as tar:
                     tar.add(source, arcname='sosreport-zerocool')
@@ -872,10 +847,7 @@ class CleanerLifetimeTests(unittest.TestCase):
             cleaner, _ = self._cleaner(workdir, start=False, jobs=1,
                                        quiet=True)
             target = join(workdir, 'sosreport-zerocool')
-            os.makedirs(join(target, 'etc'))
-            with open(join(target, 'etc', 'hosts'), 'w',
-                      encoding='utf-8') as f:
-                f.write('10.20.30.40 gibson\n')
+            _write_tree(target, {'etc/hosts': '10.20.30.40 gibson\n'})
             self._as_sos_clean(cleaner, target)
 
             def full(path, data):
@@ -905,10 +877,7 @@ class CleanerLifetimeTests(unittest.TestCase):
             cleaner, _ = self._cleaner(workdir, start=False, jobs=1,
                                        quiet=True)
             target = join(workdir, 'sosreport-zerocool')
-            os.makedirs(join(target, 'etc'))
-            with open(join(target, 'etc', 'hosts'), 'w',
-                      encoding='utf-8') as f:
-                f.write('10.20.30.40 gibson\n')
+            _write_tree(target, {'etc/hosts': '10.20.30.40 gibson\n'})
             self._as_sos_clean(cleaner, target)
             denied = OSError(errno.EACCES, os.strerror(errno.EACCES))
             with mock.patch.object(cleaner, 'write_map_to_file',
@@ -1039,10 +1008,7 @@ class MoveOutTests(unittest.TestCase):
 
     def _tree(self):
         tree = join(self.workdir, 'sosreport-zerocool')
-        os.makedirs(join(tree, 'run', 'systemd', 'sessions'))
-        with open(join(tree, 'run', 'systemd', 'sessions', '1'), 'w',
-                  encoding='utf-8') as f:
-            f.write('UID=1000\n')
+        _write_tree(tree, {'run/systemd/sessions/1': 'UID=1000\n'})
         os.chmod(join(tree, 'run', 'systemd', 'sessions', '1'), 0o640)
         os.mkfifo(join(tree, 'run', 'systemd', 'sessions', '1.ref'))
         os.symlink('sessions/1', join(tree, 'run', 'systemd', 'last'))
@@ -1138,8 +1104,7 @@ class MoveOutTests(unittest.TestCase):
     def test_a_file_is_written_whole_or_not_at_all(self):
         dest = join(self.out, 'host0-obfuscated.tar.xz.sha256')
         write_whole(dest, 'abc\n')
-        with open(dest, encoding='utf-8') as f:
-            self.assertEqual(f.read(), 'abc\n')
+        self.assertEqual(_content(dest), 'abc\n')
         # fails once the file is open, as a full disk does
         with self.assertRaises(UnicodeEncodeError):
             write_whole(dest, 'abc\udcff\n')

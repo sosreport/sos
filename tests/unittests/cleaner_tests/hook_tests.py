@@ -6,10 +6,10 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import contextlib
 import json
 import logging
 import os
-import shutil
 import stat
 import tarfile
 import tempfile
@@ -27,7 +27,9 @@ from sos.collector import SoSCollector
 from sos.report import SoSReport
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.engine.pipeline import ArchiveRun
-from tests.unittests.cleaner_tests.cleaner_utils import _in_place_cleaner
+from tests.unittests.cleaner_tests.cleaner_utils import (_as_sos_clean,
+                                                         _in_place_cleaner,
+                                                         _pack, _write_tree)
 
 
 class CleanConfigSectionTests(unittest.TestCase):
@@ -167,8 +169,7 @@ class CleanerHookFatalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as workdir:
             target = join(workdir, 'sosreport-zerocool')
             os.makedirs(join(target, 'sos_logs'))
-            with open(join(target, 'hosts'), 'w', encoding='utf-8') as f:
-                f.write('10.20.30.40 gibson\n')
+            _write_tree(target, {'hosts': '10.20.30.40 gibson\n'})
             cleaner, _ = _in_place_cleaner(self, workdir, start=False,
                                            jobs=1, quiet=True)
             cleaner.set_target_path(target)
@@ -206,12 +207,9 @@ class CleanerHookFatalTests(unittest.TestCase):
         target = join(workdir, 'sosreport-zerocool')
         os.makedirs(join(target, 'sos_logs'))
         os.makedirs(join(target, 'etc', 'davinci'))
-        with open(join(target, 'etc', 'hosts'), 'w', encoding='utf-8') as f:
-            f.write('10.20.30.40 gibson\n')
+        _write_tree(target, {'etc/hosts': '10.20.30.40 gibson\n'})
         if secret:
-            with open(join(target, 'etc', 'davinci', 'secret'), 'w',
-                      encoding='utf-8') as f:
-                f.write('10.20.30.40 gibson\n')
+            _write_tree(target, {'etc/davinci/secret': '10.20.30.40 gibson\n'})
         cleaner, _ = _in_place_cleaner(self, workdir, start=False, jobs=1,
                                        quiet=True)
         cleaner.set_target_path(target)
@@ -294,12 +292,8 @@ class CleanerHookFatalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as workdir:
             target = join(workdir, 'sosreport-zerocool')
             os.makedirs(join(target, 'sos_logs'))
-            cleaner, _ = _in_place_cleaner(self, workdir, start=False,
-                                           jobs=1, quiet=True)
-            # as sos clean runs it
-            cleaner.in_place = False
-            cleaner.from_cmdline = False
-            cleaner.opts.target = target
+            cleaner = _as_sos_clean(_in_place_cleaner(
+                self, workdir, start=False, jobs=1, quiet=True)[0], target)
             with mock.patch.object(ArchiveRun, 'rename',
                                    side_effect=RuntimeError('garbage')), \
                     mock.patch.object(SoSCleaner, 'cleanup'), \
@@ -394,19 +388,12 @@ class CleanerHookFatalTests(unittest.TestCase):
                     tempfile.TemporaryDirectory() as workdir:
                 root = join(workdir, 'sosreport-zerocool')
                 os.makedirs(join(root, 'sos_logs'))
-                with open(join(root, 'ifcfg-eth0'), 'w',
-                          encoding='utf-8') as f:
-                    f.write('IPADDR=10.20.30.40\n')
+                _write_tree(root, {'ifcfg-eth0': 'IPADDR=10.20.30.40\n'})
                 tarball = join(workdir, 'sosreport-zerocool.tar')
-                with tarfile.open(tarball, 'w') as tar:
-                    tar.add(root, arcname='sosreport-zerocool')
-                shutil.rmtree(root)
+                _pack(root, tarball, 'w')
                 cleaner, _ = _in_place_cleaner(self, workdir, start=False,
                                                jobs=1, quiet=True)
-                # as sos clean runs it
-                cleaner.in_place = False
-                cleaner.from_cmdline = False
-                cleaner.opts.target = tarball
+                _as_sos_clean(cleaner, tarball)
                 scan = SoSIPParser.scan_line
                 with mock.patch.object(SoSIPParser, 'scan_line',
                                        (lambda *args: []) if virus
@@ -441,23 +428,15 @@ class CleanerHookFatalTests(unittest.TestCase):
         # each file left with an item at info
         with tempfile.TemporaryDirectory() as workdir:
             root = join(workdir, 'sosreport-cereal')
-            for name, content in (
-                    ('sos_commands/host/hostname_-f', 'cereal.ellingson.com'),
-                    ('etc/sysconfig/network-scripts/ifcfg-eth0',
-                     'IPADDR=10.20.30.40\n'),
-                    ('etc/hosts', '10.20.30.40 cereal\n')):
-                os.makedirs(os.path.dirname(join(root, name)), exist_ok=True)
-                with open(join(root, name), 'w', encoding='utf-8') as f:
-                    f.write(content)
+            _write_tree(root, {
+                'sos_commands/host/hostname_-f': 'cereal.ellingson.com',
+                'etc/sysconfig/network-scripts/ifcfg-eth0':
+                    'IPADDR=10.20.30.40\n',
+                'etc/hosts': '10.20.30.40 cereal\n'})
             tarball = join(workdir, 'sosreport-cereal.tar.gz')
-            with tarfile.open(tarball, 'w:gz') as tar:
-                tar.add(root, arcname='sosreport-cereal')
-            shutil.rmtree(root)
-            cleaner, _ = _in_place_cleaner(self, workdir, start=False,
-                                           jobs=1, quiet=True)
-            cleaner.in_place = False
-            cleaner.from_cmdline = False
-            cleaner.opts.target = tarball
+            _pack(root, tarball, 'w:gz')
+            cleaner = _as_sos_clean(_in_place_cleaner(
+                self, workdir, start=False, jobs=1, quiet=True)[0], tarball)
             # as the sos log of a run from the command line is kept
             cleaner.sos_log_file = tempfile.TemporaryFile(mode='w+')
             self.addCleanup(cleaner.sos_log_file.close)
@@ -499,21 +478,13 @@ class CleanerHookFatalTests(unittest.TestCase):
         # a real host named as a value the prepper round gave another
         with tempfile.TemporaryDirectory() as workdir:
             root = join(workdir, 'sosreport-cereal')
-            for name, content in (
-                    ('sos_commands/host/hostname_-f', 'cereal.ellingson.com'),
-                    ('var/log/messages', 'from host0.ellingson.com\n')):
-                os.makedirs(os.path.dirname(join(root, name)), exist_ok=True)
-                with open(join(root, name), 'w', encoding='utf-8') as f:
-                    f.write(content)
+            _write_tree(root, {
+                'sos_commands/host/hostname_-f': 'cereal.ellingson.com',
+                'var/log/messages': 'from host0.ellingson.com\n'})
             tarball = join(workdir, 'sosreport-cereal.tar.gz')
-            with tarfile.open(tarball, 'w:gz') as tar:
-                tar.add(root, arcname='sosreport-cereal')
-            shutil.rmtree(root)
-            cleaner, _ = _in_place_cleaner(self, workdir, start=False,
-                                           jobs=1, quiet=True)
-            cleaner.in_place = False
-            cleaner.from_cmdline = False
-            cleaner.opts.target = tarball
+            _pack(root, tarball, 'w:gz')
+            cleaner = _as_sos_clean(_in_place_cleaner(
+                self, workdir, start=False, jobs=1, quiet=True)[0], tarball)
             with mock.patch.object(SoSCleaner, 'cleanup'), \
                     mock.patch.object(SoSCleaner, 'write_cleaner_log'), \
                     self.assertLogs('sos_ui', level='INFO'):
@@ -544,22 +515,16 @@ class CleanerHookFatalTests(unittest.TestCase):
             root = join(workdir, 'sosreport-zerocool')
             os.makedirs(join(root, 'sos_logs'))
             os.makedirs(join(root, 'sos_reports'))
-            with open(join(root, 'ifcfg-eth0'), 'w', encoding='utf-8') as f:
-                f.write('IPADDR=10.20.30.40\n')
+            _write_tree(root, {'ifcfg-eth0': 'IPADDR=10.20.30.40\n'})
             with open(join(root, 'sos_reports/manifest.json'), 'w',
                       encoding='utf-8') as f:
                 json.dump({'components': {'report': {}, 'cleaner': {
                     'cleaned_by': 'sos clean'}}}, f)
             os.chmod(join(root, 'ifcfg-eth0'), 0o640)
             tarball = join(workdir, 'sosreport-zerocool-obfuscated.tar.gz')
-            with tarfile.open(tarball, 'w:gz') as tar:
-                tar.add(root, arcname='sosreport-zerocool')
-            shutil.rmtree(root)
-            cleaner, _ = _in_place_cleaner(self, workdir, start=False,
-                                           jobs=1, quiet=True)
-            cleaner.in_place = False
-            cleaner.from_cmdline = False
-            cleaner.opts.target = tarball
+            _pack(root, tarball, 'w:gz')
+            cleaner = _as_sos_clean(_in_place_cleaner(
+                self, workdir, start=False, jobs=1, quiet=True)[0], tarball)
             with mock.patch.object(SoSCleaner, 'cleanup'), \
                     mock.patch.object(SoSCleaner, 'write_cleaner_log'), \
                     self.assertLogs('sos_ui', level='INFO'):
@@ -603,33 +568,49 @@ class CleanerHookFatalTests(unittest.TestCase):
                     self.assertIn('hack the planet',
                                   cleaner.soslog.error.call_args[0][0])
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _packaged(name='sosreport-x', incomplete=False, **opts):
+        """A report for final_work() to clean and package as ``name``, the
+        cleaner it makes, and what it renames with."""
+        report = mock.Mock(tmpdir='/gibson/tmp', sys_tmp='/gibson')
+        report.opts = mock.Mock(**{
+            'clean': True, 'build': False, 'pack_dir': [], 'quiet': True,
+            'estimate_only': False, 'encrypt_pass': None,
+            'encrypt_key': None, 'upload': False, 'upload_url': None,
+            'upload_s3_endpoint': None, 'debug': False, **opts})
+        report.archive._name = name
+        report.archive.get_archive_path.return_value = f"/gibson/tmp/{name}"
+        report.archive.finalize.return_value = f"/gibson/tmp/{name}.tar.xz"
+        report.policy.get_preferred_hash_name.return_value = 'sha256'
+        report._exit.side_effect = SystemExit
+        with mock.patch('sos.report.SoSCleaner') as made, \
+                mock.patch('sos.report.os.rename') as rename, \
+                mock.patch('sos.report.os.stat',
+                           return_value=os.stat(__file__)), \
+                mock.patch('sos.report.os.umask'), \
+                mock.patch('sos.report.logging'):
+            cleaner = made.return_value
+            cleaner.execute.return_value = ('map', [])
+            cleaner.incomplete = incomplete
+            cleaner.obfuscate_string.side_effect = str
+            yield report, cleaner, rename
+
     def test_report_exits_non_zero_after_packaging_with_misses(self):
-        for missed in (0, 3):
-            report = mock.Mock(tmpdir='/gibson/tmp', sys_tmp='/gibson')
-            report.opts = mock.Mock(
-                clean=True, build=True, pack_dir=[], quiet=False,
-                estimate_only=False, encrypt_pass=None, encrypt_key=None,
-                upload=False, upload_url=None, upload_s3_endpoint=None)
-            report.archive.get_archive_path.return_value = '/gibson/tmp/x'
-            report.archive._name = 'x'
-            report._exit.side_effect = SystemExit
-            with mock.patch('sos.report.SoSCleaner') as cleaner, \
-                    mock.patch('sos.report.os.rename'), \
-                    mock.patch('sos.report.logging'):
-                cleaner.return_value.execute.return_value = ('map', [])
-                cleaner.return_value.incomplete = bool(missed)
-                cleaner.return_value.obfuscate_string.side_effect = str
-                with self.subTest(missed=missed):
-                    if missed:
-                        with self.assertRaises(SystemExit):
-                            SoSReport.final_work(report)
-                        self.assertEqual(report._exit.call_args[0][0],
-                                         EXIT_INCOMPLETE)
-                    else:
-                        self.assertTrue(SoSReport.final_work(report))
-                        report._exit.assert_not_called()
-                    # the report was put in place and shown first
-                    report.policy.display_results.assert_called_once()
+        for missed in (False, True):
+            with self.subTest(missed=missed), self._packaged(
+                    incomplete=missed, build=True,
+                    quiet=False) as (report, _, _):
+                if missed:
+                    with self.assertRaises(SystemExit):
+                        SoSReport.final_work(report)
+                    self.assertEqual(report._exit.call_args[0][0],
+                                     EXIT_INCOMPLETE)
+                else:
+                    self.assertTrue(SoSReport.final_work(report))
+                    report._exit.assert_not_called()
+                # the report was put in place and shown first
+                report.policy.display_results.assert_called_once()
 
     @staticmethod
     def _collector(missed, nodes):
@@ -696,43 +677,24 @@ class CleanerHookFatalTests(unittest.TestCase):
                               "/gibson/sos-collector-gibson.tar.xz'", said)
 
     def test_report_does_not_upload_an_incomplete_archive(self):
-        for missed in (0, 3):
-            report = mock.Mock(tmpdir='/gibson/tmp', sys_tmp='/gibson')
-            report.opts = mock.Mock(
-                clean=True, build=False, pack_dir=[], quiet=True,
-                estimate_only=False, encrypt_pass=None, encrypt_key=None,
-                upload=True, upload_url=None, upload_s3_endpoint=None,
-                debug=False)
-            report.archive._name = 'sosreport-x'
-            report.archive.finalize.return_value = \
-                '/gibson/tmp/sosreport-x.tar.xz'
-            report.policy.get_preferred_hash_name.return_value = 'sha256'
-            report._exit.side_effect = SystemExit
-            with mock.patch('sos.report.SoSCleaner') as cleaner, \
+        for missed in (False, True):
+            with self.subTest(missed=missed), \
                     mock.patch('sos.report.SoSUpload') as upload, \
-                    mock.patch('sos.report.os.rename'), \
-                    mock.patch('sos.report.os.stat',
-                               return_value=os.stat(__file__)), \
-                    mock.patch('sos.report.os.umask'), \
-                    mock.patch('sos.report.logging'):
-                cleaner.return_value.execute.return_value = ('map', [])
-                cleaner.return_value.incomplete = bool(missed)
-                cleaner.return_value.obfuscate_string.side_effect = str
-                with self.subTest(missed=missed):
-                    if not missed:
-                        self.assertTrue(SoSReport.final_work(report))
-                        upload.return_value.execute.assert_called_once()
-                        continue
-                    with self.assertRaises(SystemExit):
-                        SoSReport.final_work(report)
-                    upload.assert_not_called()
-                    self.assertEqual(report._exit.call_args[0][0],
-                                     EXIT_INCOMPLETE)
-                    said = report.ui_log.warning.call_args[0][0]
-                    self.assertIn('not uploaded', said)
-                    self.assertIn("'sos upload "
-                                  "/gibson/sosreport-x-obfuscated.tar.xz'",
-                                  said)
+                    self._packaged(incomplete=missed,
+                                   upload=True) as (report, _, _):
+                if not missed:
+                    self.assertTrue(SoSReport.final_work(report))
+                    upload.return_value.execute.assert_called_once()
+                    continue
+                with self.assertRaises(SystemExit):
+                    SoSReport.final_work(report)
+                upload.assert_not_called()
+                self.assertEqual(report._exit.call_args[0][0],
+                                 EXIT_INCOMPLETE)
+                said = report.ui_log.warning.call_args[0][0]
+                self.assertIn('not uploaded', said)
+                self.assertIn("'sos upload "
+                              "/gibson/sosreport-x-obfuscated.tar.xz'", said)
 
     @staticmethod
     def _again(text):
@@ -741,26 +703,10 @@ class CleanerHookFatalTests(unittest.TestCase):
         return text.replace('host0', 'host7')
 
     def test_report_names_its_cleaned_archive_once(self):
-        report = mock.Mock(tmpdir='/gibson/tmp', sys_tmp='/gibson')
-        report.opts = mock.Mock(
-            clean=True, build=False, pack_dir=[], quiet=True,
-            estimate_only=False, encrypt_pass=None, encrypt_key=None,
-            upload=False, upload_url=None, upload_s3_endpoint=None,
-            debug=False)
         # its root was renamed as obfuscated, see rename_archive_root()
-        report.archive._name = 'sosreport-host0-2026'
-        report.archive.finalize.return_value = \
-            '/gibson/tmp/sosreport-host0-2026.tar.xz'
-        report.policy.get_preferred_hash_name.return_value = 'sha256'
-        with mock.patch('sos.report.SoSCleaner') as cleaner, \
-                mock.patch('sos.report.os.rename') as rename, \
-                mock.patch('sos.report.os.stat',
-                           return_value=os.stat(__file__)), \
-                mock.patch('sos.report.os.umask'), \
-                mock.patch('sos.report.logging'):
-            cleaner.return_value.execute.return_value = ('map', [])
-            cleaner.return_value.incomplete = False
-            cleaner.return_value.obfuscate_string.side_effect = self._again
+        with self._packaged('sosreport-host0-2026') as packaged:
+            report, cleaner, rename = packaged
+            cleaner.obfuscate_string.side_effect = self._again
             self.assertTrue(SoSReport.final_work(report))
         self.assertEqual(
             rename.call_args_list[:2],
@@ -769,7 +715,7 @@ class CleanerHookFatalTests(unittest.TestCase):
              mock.call('/gibson/tmp/sosreport-host0-2026.tar.xz.sha256',
                        '/gibson/sosreport-host0-2026-obfuscated.tar.xz.'
                        'sha256')])
-        cleaner.return_value.finalize.assert_called_once()
+        cleaner.finalize.assert_called_once()
 
     def test_collector_names_its_cleaned_reports_once(self):
         collector = mock.Mock(tmpdir='/gibson/tmp', sys_tmp='/gibson',

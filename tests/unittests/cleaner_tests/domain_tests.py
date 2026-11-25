@@ -6,8 +6,6 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
-import shutil
-import tempfile
 import unittest
 from os.path import join
 from unittest import mock
@@ -20,8 +18,10 @@ from sos.cleaner.preppers.hostname import HostnamePrepper
 from sos.cleaner.engine.rounds import AllocationRounds
 from sos.options import SoSOptions
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
-                                                         _in_place_cleaner,
-                                                         _write_tree)
+                                                         _clean_in_place,
+                                                         _content, _frozen,
+                                                         _pass_two,
+                                                         _stub_report)
 
 
 class WildcardDomainTests(_ArchiveFixture, unittest.TestCase):
@@ -47,8 +47,7 @@ class WildcardDomainTests(_ArchiveFixture, unittest.TestCase):
         self.assertEqual(cleaner.results.report_errors, [])
         names = {p.map_file_key: p.mapping
                  for p in cleaner.parsers}['hostname_map']
-        with open(join(root, 'etc/ingress.yaml'), encoding='utf-8') as f:
-            return f.read().splitlines(), names
+        return _content(join(root, 'etc/ingress.yaml')).splitlines(), names
 
     def test_a_wildcard_makes_a_domain_of_its_name(self):
         # the wildcard after the bare name, and before it
@@ -163,19 +162,11 @@ class DomainPathTests(unittest.TestCase):
         # cleaned once, with the cleanups of a case of its own
         case = unittest.TestCase()
         cls.addClassCleanup(case.doCleanups)
-        workdir = tempfile.mkdtemp()
-        case.addCleanup(shutil.rmtree, workdir)
-        cleaner, parsers = _in_place_cleaner(
-            case, workdir, start=False, quiet=True,
+        _, parsers, cleaned = _clean_in_place(
+            case, cls.FILES,
             domains=['internal.ellingson.com', 'ellingson.co.uk'])
-        target = join(workdir, 'target')
-        _write_tree(target, cls.FILES)
-        cleaner.set_target_path(target)
-        cleaner.execute()
-        cleaner.finalize()
-        with open(join(target, 'var/log/messages'), encoding='utf-8') as f:
-            lines = f.read().splitlines()
-        cls.cleaned = lines, parsers['hostname_map'].mapping
+        cls.cleaned = (cleaned['var/log/messages'].splitlines(),
+                       parsers['hostname_map'].mapping)
 
     def test_configured_domains_are_loaded_whole_in_any_case(self):
         lines, names = self.cleaned
@@ -392,18 +383,14 @@ class OrganizationLabelTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(parser.parse_string_for_keys(name), name)
         # where a mapping file gives it, and in pass two
-        again = SoSHostnameParser(config={})
-        again.mapping = SoSHostnameMap(
-            config=parser.mapping.export_section())
+        again = SoSHostnameParser(config={
+            'hostname_map': parser.mapping.export_section()})
         again.generate_item_regexes()
-        again.mapping.freeze()
-        again.prepare_lookups()
-        try:
+        with _pass_two(self, again):
+            again.prepare_lookups()
             for line, cleaned in cases:
                 with self.subTest(line=line, loaded=True):
                     self.assertEqual(again.parse_line(line)[0], cleaned)
-        finally:
-            self.assertEqual(again.mapping.thaw(), {})
 
     def test_the_label_is_replaced_in_the_forms_that_name_its_domain(self):
         parser = SoSHostnameParser(config={})
@@ -481,17 +468,14 @@ class OrganizationLabelTests(unittest.TestCase):
             'quintarra.co.uk': 'obfuscateddomain0.co.uk',
             'Quintarra': 'obfuscateddomain0'}})
         parser.generate_item_regexes()
-        parser.mapping.freeze()
-        parser.prepare_lookups()
-        try:
+        with _pass_two(self, parser):
+            parser.prepare_lookups()
             for line in ('workgroup = QUINTARRA', 'Quintarra\\dade'):
                 with self.subTest(line=line):
                     self.assertEqual(
                         parser.parse_line(line)[0],
                         line.replace(line.split()[-1].split('\\')[0],
                                      'obfuscateddomain0'))
-        finally:
-            self.assertEqual(parser.mapping.thaw(), {})
 
     def test_a_label_in_a_case_outside_ascii_is_left_as_written(self):
         parser = SoSHostnameParser(config={})
@@ -578,9 +562,8 @@ class OrganizationLabelTests(unittest.TestCase):
         self.assertEqual(parser.parse_line('a.lab.nightjar.net')[0].count(
             'nightjar'), 0)
         # and from a mapping file
-        again = SoSHostnameParser(config={})
-        again.mapping = SoSHostnameMap(
-            config=parser.mapping.export_section())
+        again = SoSHostnameParser(config={
+            'hostname_map': parser.mapping.export_section()})
         again.generate_item_regexes()
         self.assertEqual(again.parse_line('Microsoft Corporation')[0],
                          'Microsoft Corporation')
@@ -595,9 +578,8 @@ class OrganizationLabelTests(unittest.TestCase):
         self.assertEqual(parser.parse_line(line)[0],
                          line.replace('devel', host))
         # where the label is one, it stays; and so from a mapping file
-        again = SoSHostnameParser(config={})
-        again.mapping = SoSHostnameMap(
-            config=parser.mapping.export_section())
+        again = SoSHostnameParser(config={
+            'hostname_map': parser.mapping.export_section()})
         again.generate_item_regexes()
         for each in (parser, again):
             self.assertEqual(each.parse_line(line)[0],
@@ -637,16 +619,12 @@ class OrganizationLabelTests(unittest.TestCase):
         self.assertNotEqual(parser.mapping.get('ellingson'), lab)
         self.assertEqual(parser.mapping.unallocated, {})
         # and so in pass two, from a mapping file
-        nikon = SoSHostnameParser(config={})
-        nikon.mapping = SoSHostnameMap(
-            config=parser.mapping.export_section())
+        nikon = SoSHostnameParser(config={
+            'hostname_map': parser.mapping.export_section()})
         nikon.generate_item_regexes()
-        nikon.mapping.freeze()
-        nikon.prepare_lookups()
-        try:
+        with _pass_two(self, nikon):
+            nikon.prepare_lookups()
             self.assertEqual(nikon.parse_line(line)[0], cleaned)
-        finally:
-            self.assertEqual(nikon.mapping.thaw(), {})
 
     def test_a_subdomain_loaded_first_shares_no_value_with_its_label(self):
         # which no run does: the label takes the subdomain's value, which
@@ -728,8 +706,7 @@ class SingleLabelDomainTests(unittest.TestCase):
         # as a file written without the key has it, from its hosts
         for loaded in (section, dict(section, single_labels=[])):
             with self.subTest(single_labels=loaded['single_labels']):
-                again = SoSHostnameParser(config={})
-                again.mapping = SoSHostnameMap(config=loaded)
+                again = SoSHostnameParser(config={'hostname_map': loaded})
                 self.assertFalse(again.mapping.section_discarded)
                 # as the cleaner does once every map is loaded
                 again.generate_item_regexes()
@@ -821,8 +798,7 @@ class SingleLabelDomainTests(unittest.TestCase):
                 self.assertEqual(parser.parse_line(f"at {word}")[0],
                                  f"at {word}")
         # nor is one given so while the map is frozen
-        parser.mapping.freeze()
-        self.addCleanup(parser.mapping.thaw)
+        _frozen(self, parser)
         parser.mapping.mark_known(['phreak'])
         self.assertEqual(parser.parse_line('at phreak')[0], 'at phreak')
 
@@ -831,10 +807,7 @@ class SingleLabelDomainTests(unittest.TestCase):
             'sos_commands/host/hostname_-f': 'gibson.lan\n',
             'etc/hosts': '10.1.1.2 razor.lan razor\n',
         }
-        archive = mock.Mock(
-            spec_set=('is_sos', 'is_insights', 'get_file_content'),
-            is_sos=True, is_insights=False,
-            get_file_content=lambda name: files.get(name, ''))
+        archive = _stub_report(files)
         prepper = HostnamePrepper(SoSOptions(domains=[]))
         items = prepper.sort_items(
             'hostname', prepper.get_items_for_map('hostname', archive))

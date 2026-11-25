@@ -6,13 +6,9 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
-import os
 import random
 import re
-import shutil
-import tempfile
 import unittest
-from os.path import join
 
 from sos.cleaner.mapfile import FORMAT
 from sos.cleaner.parsers.ip_parser import SoSIPParser
@@ -25,10 +21,9 @@ from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings import LineTokens
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
-                                                         _fold_in,
-                                                         _in_place_cleaner,
-                                                         _run_cleaner,
-                                                         _write_tree)
+                                                         _clean_in_place,
+                                                         _fold_in, _frozen,
+                                                         _pass_two, _workdir)
 
 
 class CleanerParserTests(unittest.TestCase):
@@ -636,8 +631,7 @@ class MatchSubstitutionTests(unittest.TestCase):
         # an address the map knows is replaced there, and none is missed
         known = parser.mapping.get('198.51.100.15')
         net = parser.mapping.get('198.51.100.0/24')
-        parser.mapping.freeze()
-        try:
+        with _pass_two(self, parser):
             for line in lines:
                 with self.subTest(line=line):
                     self.assertEqual(parser.parse_line(line), (line, 0))
@@ -651,8 +645,6 @@ class MatchSubstitutionTests(unittest.TestCase):
                 with self.subTest(line=line):
                     self.assertEqual(parser.parse_line(line),
                                      (f"version {value}", 1))
-        finally:
-            self.assertEqual(parser.mapping.thaw(), {})
         # the word is one of its own
         for line in ('subversion 10.0.2.16 x', 'dev 10.0.2.17 up'):
             with self.subTest(line=line):
@@ -1209,26 +1201,8 @@ class SkippedFileTests(unittest.TestCase):
         'etc/myapp/10.20.30.40.conf': 'peer 10.20.30.40\n',
     }
 
-    def _clean(self, **opts):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
-        cleaner, parsers = _in_place_cleaner(self, workdir, start=False,
-                                             quiet=True, **opts)
-        target = join(workdir, 'target')
-        _write_tree(target, self.FILES)
-        cleaner.set_target_path(target)
-        cleaner.execute()
-        cleaner.finalize()
-        cleaned = {}
-        for dirname, _, files in os.walk(target):
-            for name in files:
-                with open(join(dirname, name), encoding='utf-8') as f:
-                    cleaned[os.path.relpath(join(dirname, name),
-                                            target)] = f.read()
-        return cleaned, parsers
-
     def test_known_items_are_replaced_in_files_skipped_by_a_parser(self):
-        cleaned, parsers = self._clean()
+        _, parsers, cleaned = _clean_in_place(self, self.FILES)
         ips = parsers['ip_map'].mapping
         ipv6 = parsers['ipv6_map'].mapping
         repo, proxy = ips.get('10.20.30.40'), ips.get('10.20.30.41')
@@ -1258,7 +1232,8 @@ class SkippedFileTests(unittest.TestCase):
         self.assertNotIn('fd12:3456:789a::10', ipv6.dataset)
 
     def test_a_file_the_user_names_is_left_as_it_is(self):
-        cleaned, parsers = self._clean(
+        _, parsers, cleaned = _clean_in_place(
+            self, self.FILES,
             skip_cleaning_files=['etc/myapp/*', 'installed-rpms'])
         fake = parsers['ip_map'].mapping.get('10.20.30.40')
         self.assertEqual(cleaned['etc/myapp/10.20.30.40.conf'],
@@ -1271,8 +1246,7 @@ class SkippedFileTests(unittest.TestCase):
     def test_no_miss_and_no_remembered_answer_from_a_skipped_file(self):
         parser = SoSIPParser(config={})
         parser.parse_line('inet 10.20.30.40/24')
-        parser.mapping.freeze()
-        self.addCleanup(parser.mapping.thaw)
+        _frozen(self, parser)
         parser.remember()
         with parser.looking_up_only():
             self.assertEqual(
@@ -1320,8 +1294,7 @@ class SkippedFileTests(unittest.TestCase):
         parser.mapping.add('ellingson.com')
         fqdn = parser.parse_line('gibson.ellingson.com')[0]
         domain = parser.mapping.get('ellingson.com')
-        parser.mapping.freeze()
-        self.addCleanup(parser.mapping.thaw)
+        _frozen(self, parser)
         for line, cleaned in (
                 ('cert gibson_ellingson_com.pem',
                  f"cert {fqdn.replace('.', '_')}.pem"),
@@ -1349,8 +1322,7 @@ class SkippedFileTests(unittest.TestCase):
         fqdn = parser.parse_line('razor-blade.ellingson.com')[0]
         domain = parser.mapping.get('ellingson.com')
         plague = parser.mapping.get('plaguecorp.net')
-        parser.mapping.freeze()
-        self.addCleanup(parser.mapping.thaw)
+        _frozen(self, parser)
         org, tld = domain.split('.')
         for line, cleaned in (
                 # Kubernetes and OpenShift resource names
@@ -1389,8 +1361,7 @@ class SkippedFileTests(unittest.TestCase):
         for domain in ('core.net', 'ipv4.net', 'raid.dev'):
             parser.mapping.add_item(domain, 'domain')
         core = parser.mapping.get('core.net')
-        parser.mapping.freeze()
-        self.addCleanup(parser.mapping.thaw)
+        _frozen(self, parser)
         # as sysctl -a writes them and a file of /etc/sysctl.d sets them
         for line in ('net.core.somaxconn = 4096', 'net.ipv4.ip_forward=1',
                      '-net.core.netdev_max_backlog = 5000',
@@ -1438,8 +1409,7 @@ class SkippedFileTests(unittest.TestCase):
         line = 'up cereal_01.ellingson.com, as CEREAL_01.ELLINGSON.COM'
         # pass one finds nothing to give a value to
         self.assertEqual(parser.scan_line(line), [])
-        parser.mapping.freeze()
-        self.addCleanup(parser.mapping.thaw)
+        _frozen(self, parser)
         fqdn = parser.mapping.get('cereal_01.ellingson.com')
         self.assertEqual(parser.parse_line(line)[0],
                          f"up {fqdn}, as {fqdn.upper()}")
@@ -1453,8 +1423,7 @@ class SkippedFileTests(unittest.TestCase):
         # an RPM epoch, as a log has it, makes a version look like one
         parser.parse_line('Installed: fw-1:39.31.5.1-119.fc34.noarch')
         parser.parse_line('inet 10.20.30.40/24')
-        parser.mapping.freeze()
-        self.addCleanup(parser.mapping.thaw)
+        _frozen(self, parser)
         fake = parser.mapping.get('10.20.30.40')
         self.assertEqual(parser.parse_line('fw-39.31.5.1-119.fc34')[0],
                          'fw-39.31.5.1-119.fc34')
@@ -1478,8 +1447,7 @@ class SkippedFileTests(unittest.TestCase):
     def test_an_unknown_mac_keeps_its_case(self):
         parser = SoSMacParser(config={})
         parser.parse_line('link/ether 52:54:00:12:34:56 brd')
-        parser.mapping.freeze()
-        self.addCleanup(parser.mapping.thaw)
+        _frozen(self, parser)
         line = 'link/ether 52:54:00:12:34:56 brd FF:FF:FF:FF:FF:FF'
         self.assertTrue(parser.parse_line(line)[0].endswith(
             ' brd FF:FF:FF:FF:FF:FF'))
@@ -1596,8 +1564,7 @@ class MustStayTests(_ArchiveFixture, unittest.TestCase):
         return [line for lines in self.STAY.values() for line in lines]
 
     def test_no_parser_finds_an_item_in_a_line(self):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
+        workdir = _workdir(self)
         cleaner = self._cleaner(workdir, known=self.KNOWN)
         cleaner.generate_parser_item_regexes()
         lines = self._lines()
@@ -1605,36 +1572,25 @@ class MustStayTests(_ArchiveFixture, unittest.TestCase):
             for line in lines:
                 with self.subTest(parser=parser.name, line=line):
                     self.assertEqual(parser.scan_line(line), [])
-            parser.mapping.freeze()
-            try:
+            with _pass_two(self, parser):
                 for line in lines:
                     with self.subTest(parser=parser.name, line=line):
                         self.assertEqual(parser.parse_line(line)[0], line)
-            finally:
-                self.assertFalse(parser.mapping.thaw())
 
     def test_a_cleaned_report_keeps_every_line(self):
         files = {name: ''.join(f"{line}\n" for line in lines)
                  for name, lines in self.STAY.items()}
         for name, content in self.POSITIVE.items():
             files[name] = files.get(name, '') + content
-        workdir, root = self._fixture(files)
-        cleaner, _ = _run_cleaner(self, join(workdir, 'run'), root,
-                                  False)
+        cleaner, _, cleaned = _clean_in_place(self, files,
+                                              domains=['example.com'])
         self.assertFalse(cleaner.incomplete)
-        cleaned = ''
         for name, lines in self.STAY.items():
-            out = self._read(join(root, name)).splitlines()
+            out = cleaned[name].splitlines()
             for line in lines:
                 with self.subTest(name=name, line=line):
                     self.assertIn(line, out)
-        for name in self.POSITIVE:
-            cleaned += self._read(join(root, name))
+        replaced = ''.join(cleaned[name] for name in self.POSITIVE)
         for item in ('10.0.0.5', '2a02:1234', '52:54:00:12', 'zerocool',
                      'crash-override'):
-            self.assertNotIn(item, cleaned)
-
-    @staticmethod
-    def _read(path):
-        with open(path, encoding='utf-8') as f:
-            return f.read()
+            self.assertNotIn(item, replaced)

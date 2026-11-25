@@ -22,7 +22,9 @@ from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.finders.ipv6_with_port import IPv6WithPort
 from sos.cleaner.finders.octal_client_ids import OctalClientIDs
 from sos.cleaner.engine.scan import ScanResult, allocation_order
-from tests.unittests.cleaner_tests.cleaner_utils import _ArchiveFixture
+from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
+                                                         _content, _frozen,
+                                                         _pass_two)
 
 
 class AddressPatternTests(unittest.TestCase):
@@ -403,8 +405,7 @@ class AddressPatternTests(unittest.TestCase):
         parser = SoSIPv6Parser(config={})
         peer = parser.mapping.get('2001:db8:77:63::96')
         host = parser.mapping.get('2001:db8:77:1::5')
-        parser.mapping.freeze()
-        try:
+        with _pass_two(self, parser):
             # the group glued to the label is the address's first, where
             # the map knows it so, and else the label's
             for line, cleaned in (
@@ -421,8 +422,6 @@ class AddressPatternTests(unittest.TestCase):
             for line in ('vip_2001:db8:77:99::1', 'node-01:2001:db8:77:1::6'):
                 with self.subTest(line=line):
                     self.assertEqual(parser.parse_line(line), (line, 0))
-        finally:
-            self.assertEqual(parser.mapping.thaw(), {})
 
 
 class PrefilterTests(unittest.TestCase):
@@ -951,8 +950,7 @@ class MacLongRunTests(unittest.TestCase):
         for line in lines:
             for item, _ in scanner.scan_line(line):
                 scanner.mapping.add(item)
-        scanner.mapping.freeze()
-        self.addCleanup(scanner.mapping.thaw)
+        _frozen(self, scanner)
         cleaned = [scanner.parse_line(line)[0] for line in lines]
         self.assertEqual(cleaned, [
             f'duid 00:01:00:01:2b:9f:1c:7d:{self.FAKE};',
@@ -1019,19 +1017,14 @@ class LinkLocalMacTests(_ArchiveFixture, unittest.TestCase):
             'sos_commands/networking/ip_-o_addr':
                 f'2: eth0 inet6 {self.LINK_LOCAL}/64 scope link\n',
         })
-        cleaner = self._cleaner(workdir, start=True)
-        cleaner.generate_parser_item_regexes()
-        _ArchiveFixture._clean_with(cleaner, root)
-        macs = {p.map_file_key: p for p in cleaner.parsers}['mac_map']
-        fake = macs.mapping.dataset[self.MAC]
+        cleaner, maps = self._clean_root(workdir, root)
+        fake = maps['mac_map'].dataset[self.MAC]
         cleaned = with_eui64(self.LINK_LOCAL, fake)
         for name in ('ip_-6_neigh', 'ip_-o_addr'):
-            with open(join(root, 'sos_commands/networking', name),
-                      encoding='utf-8') as f:
-                content = f.read()
+            content = _content(join(root, 'sos_commands/networking', name))
             self.assertNotIn(self.LINK_LOCAL, content)
             self.assertIn(cleaned, content)
-        self.assertEqual(_ArchiveFixture._misses(cleaner), [{}])
+        self.assertEqual(self._misses(cleaner), [{}])
         cleaner.finalize()
 
     def test_netstat_link_local_sockets_without_a_zone(self):
@@ -1174,9 +1167,7 @@ class InfinibandGuidTests(_ArchiveFixture, unittest.TestCase):
                 f'{self.FORMS[4]}\n',
             'proc/net/if_inet6': f'{self.FORMS[5]}\n',
         })
-        cleaner = self._cleaner(workdir, start=True)
-        cleaner.generate_parser_item_regexes()
-        _ArchiveFixture._clean_with(cleaner, root)
+        cleaner, _ = self._clean_root(workdir, root)
         for dirname, _, files in os.walk(root):
             for name in files:
                 with open(join(dirname, name), encoding='utf-8') as f:
@@ -1184,7 +1175,7 @@ class InfinibandGuidTests(_ArchiveFixture, unittest.TestCase):
                 for guid in ('0002c90300a1b2c4', '0002c90300a1b2c5',
                              '0202c90300a1b2c5', '202c903a1b2c5'):
                     self.assertNotIn(guid, content, name)
-        self.assertEqual(_ArchiveFixture._misses(cleaner), [{}])
+        self.assertEqual(self._misses(cleaner), [{}])
         cleaner.finalize()
 
 
@@ -1244,10 +1235,7 @@ class MulticastTests(_ArchiveFixture, unittest.TestCase):
             'sos_commands/networking/ip_neigh':
                 '2001:db8:1::5 dev eth0 lladdr 52:54:00:12:34:56 STALE\n',
         })
-        cleaner = self._cleaner(workdir, start=True)
-        cleaner.generate_parser_item_regexes()
-        _ArchiveFixture._clean_with(cleaner, root)
-        maps = {p.map_file_key: p.mapping for p in cleaner.parsers}
+        cleaner, maps = self._clean_root(workdir, root)
         mac = maps['mac_map'].dataset['52:54:00:12:34:56']
         host = maps['ipv6_map'].known('2001:db8:1::5')
         low = int(ipaddress.IPv6Address(host)) & 0xffffff
@@ -1261,7 +1249,7 @@ class MulticastTests(_ArchiveFixture, unittest.TestCase):
         # one of no host it knows has a value of its own, a group too
         self.assertNotIn('0d:ad:e0', lines[2])
         self.assertEqual(lines[4], '    inet6 ff02::1:ffff:ffff')
-        self.assertEqual(_ArchiveFixture._misses(cleaner), [{}])
+        self.assertEqual(self._misses(cleaner), [{}])
         cleaner.finalize()
 
     @staticmethod
@@ -1400,18 +1388,14 @@ class CompactIPv6Tests(_ArchiveFixture, unittest.TestCase):
             'sos_commands/networking/ip_-o_addr':
                 '2: eth0 inet6 fd12::1:5054:0:12:3456/64 scope global\n',
         })
-        cleaner = self._cleaner(workdir, start=True)
-        cleaner.generate_parser_item_regexes()
-        _ArchiveFixture._clean_with(cleaner, root)
-        with open(join(root, 'proc/988/net/if_inet6'),
-                  encoding='utf-8') as f:
-            content = f.read()
+        cleaner, _ = self._clean_root(workdir, root)
+        content = _content(join(root, 'proc/988/net/if_inet6'))
         for real in ('fd12000000000001', '505400fffe123456'):
             self.assertNotIn(real, content)
         with open(join(root, 'proc/988/net/ipv6_route'),
                   encoding='utf-8') as f:
             self.assertNotIn('fd12', f.read())
-        self.assertEqual(_ArchiveFixture._misses(cleaner), [{}])
+        self.assertEqual(self._misses(cleaner), [{}])
         cleaner.finalize()
 
 
@@ -1456,8 +1440,7 @@ class OIDRunTests(unittest.TestCase):
         self.parser.parse_line('inet 2.3.4.5 and 2.3.4.6')
         get = self.parser.mapping.get
         fakes = (get('2.3.4.5'), get('2.3.4.6'))
-        self.parser.mapping.freeze()
-        self.addCleanup(self.parser.mapping.thaw)
+        _frozen(self, self.parser)
         self.parser.mapping.miss_context = 'var/log/messages'
         self.assertEqual(self.parser.parse_line(lines[0])[0],
                          f"IP {fakes[0]}.22 > x")

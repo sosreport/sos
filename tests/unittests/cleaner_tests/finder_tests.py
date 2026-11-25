@@ -35,8 +35,12 @@ from sos.cleaner.finders.octal_client_ids import quoted
 from sos.cleaner.engine.scan import SCAN, FileAction, ScanResult
 from sos.cleaner.preppers.mac import MacPrepper
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
+                                                         _clean_in_place,
+                                                         _content, _frozen,
                                                          _in_place_cleaner,
-                                                         _run_cleaner)
+                                                         _pass_two,
+                                                         _stub_report,
+                                                         _workdir)
 
 
 class CleanedLineTests(_ArchiveFixture, unittest.TestCase):
@@ -61,8 +65,7 @@ class CleanedLineTests(_ArchiveFixture, unittest.TestCase):
     def _clean(self, **limits):
         """Each file's content, the counts given the archive, the misses by
         map and the lines cleaned, with the engine's ``limits``"""
-        root = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, root)
+        root = _workdir(self)
         for rel_name in self.FILES:
             path = join(root, rel_name)
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -108,8 +111,7 @@ class CleanedLineTests(_ArchiveFixture, unittest.TestCase):
         self.assertEqual(engine.failed_files, [])
         contents = {}
         for rel_name in self.FILES:
-            with open(join(root, rel_name), encoding='utf-8') as content:
-                contents[rel_name] = content.read()
+            contents[rel_name] = _content(join(root, rel_name))
         return (contents, archive.update_sub_count.call_args_list, misses,
                 cleaned, users.mapping.get('crashoverride'),
                 addresses.mapping.missed_in,
@@ -236,13 +238,9 @@ class FinderTests(unittest.TestCase):
                 self.assertEqual(parser.scan_line(line), [(item, 2)])
                 value = parser.mapping.get(item)
                 self.assertNotEqual(value, item)
-                parser.mapping.freeze()
-                try:
+                with _pass_two(self, parser):
                     cleaned = parser.parse_line(line)
-                finally:
-                    misses = parser.mapping.thaw()
                 self.assertEqual(cleaned, (f"x {value} y", 1))
-                self.assertEqual(misses, {})
 
     def test_an_nfs_clients_servers_are_replaced_in_hex(self):
         rows = (
@@ -262,8 +260,7 @@ class FinderTests(unittest.TestCase):
                 # the server of a share mounted by its name is given a
                 # value from the hex alone
                 self.assertIn(server, parser.mapping.dataset)
-                parser.mapping.freeze()
-                try:
+                with _pass_two(self, parser):
                     for name, line in rows:
                         with parser.cleaning_file(f"proc/fs/nfsfs/{name}"):
                             cleaned = parser.parse_line(line)[0]
@@ -273,8 +270,6 @@ class FinderTests(unittest.TestCase):
                         # elsewhere such a row is no NFS client's
                         with parser.cleaning_file('var/log/messages'):
                             self.assertIn(digits, parser.parse_line(line)[0])
-                finally:
-                    self.assertEqual(parser.mapping.thaw(), {})
         parser = SoSIPParser(config={})
         with parser.cleaning_file('proc/fs/nfsfs/servers'):
             line = rows[0][1]
@@ -340,14 +335,11 @@ class FinderTests(unittest.TestCase):
                     with parser.cleaning_file(rel_name):
                         for item, _ in parser.scan_line(line):
                             parser.mapping.get(item)
-                parser.mapping.freeze()
-                try:
+                with _pass_two(self, parser):
                     for rel_name, line in cls_lines:
                         with parser.cleaning_file(rel_name):
                             self.assertNotEqual(parser.parse_line(line)[0],
                                                 line)
-                finally:
-                    self.assertEqual(parser.mapping.thaw(), {})
 
     def test_every_finder_is_run_by_its_parser_and_none_tie(self):
         # every finder is a parser's, which runs it, and no two of a map tie
@@ -376,8 +368,7 @@ class FinderTests(unittest.TestCase):
         # only its own files give values, in pass one
         self.assertEqual(found, {tags: [('10.20.30.5', 3)], log: []})
         value = parser.mapping.get('10.20.30.5')
-        parser.mapping.freeze()
-        try:
+        with _pass_two(self, parser):
             with parser.cleaning_file(tags):
                 self.assertEqual(
                     parser.parse_line('v4=10-20-30-5 up'),
@@ -391,8 +382,6 @@ class FinderTests(unittest.TestCase):
             self.assertEqual(
                 parser.parse_string_for_keys('host-v4=10-20-30-5'),
                 f"host-v4={value.replace('.', '-')}")
-        finally:
-            self.assertEqual(parser.mapping.thaw(), {})
 
     def test_pass_one_runs_the_finders_of_the_file_pass_two_cleans(self):
         parser = self.DashedIPv4Parser(config={})
@@ -467,12 +456,7 @@ class FinderFormTests(_ArchiveFixture, unittest.TestCase):
                  '    bridge forward_delay 1500 '
                  'bridge_id 8000.c:c4:7a:9e:31:62 '
                  'designated_root 8000.2:0:0:0:0:9 root_port 1\n'}
-        archive = mock.Mock(
-            spec_set=('is_sos', 'is_insights', 'get_file_content',
-                      'engine', 'ui_name', 'archive_name'),
-            is_sos=True, is_insights=False, ui_name='sosreport-gibson',
-            archive_name='sosreport-gibson',
-            get_file_content=lambda name: files.get(name, ''))
+        archive = _stub_report(files)
         cleaner = self._cleaner(tempfile.mkdtemp(), start=True)
         self.addCleanup(shutil.rmtree, os.path.dirname(cleaner.tmpdir))
         self.addCleanup(cleaner.finalize)
@@ -859,15 +843,6 @@ class KnownFormTests(unittest.TestCase):
 
     MAC = '52:54:00:12:34:56'
 
-    def _frozen(self, parser, *known):
-        """``parser`` holding the items of the lines ``known``, as pass
-        two runs it."""
-        for line in known:
-            parser.parse_line(line)
-        parser.mapping.freeze()
-        self.addCleanup(parser.mapping.thaw)
-        return parser
-
     def _assert_cleaned(self, parser, cases):
         for line, cleaned in cases:
             with self.subTest(line=line):
@@ -875,9 +850,9 @@ class KnownFormTests(unittest.TestCase):
         self.assertEqual(parser.mapping.misses, {})
 
     def test_mac_address_forms(self):
-        parser = self._frozen(SoSMacParser(config={}),
-                              f"link/ether {self.MAC} brd",
-                              'link/ether 52:54:00:ab:cd:ef brd')
+        parser = _frozen(self, SoSMacParser(config={}),
+                         f"link/ether {self.MAC} brd",
+                         'link/ether 52:54:00:ab:cd:ef brd')
         fake = parser.mapping.dataset[self.MAC].replace(':', '')
         lettered = parser.mapping.dataset['52:54:00:ab:cd:ef'].replace(':', '')
         self._assert_cleaned(parser, (
@@ -906,8 +881,7 @@ class KnownFormTests(unittest.TestCase):
             [('52:54:00:ab:cd:ef', 22)])
         # the bare digits alone could be anything
         self.assertEqual(parser.scan_line('HWaddr 525400abcdef'), [])
-        parser.mapping.freeze()
-        self.addCleanup(parser.mapping.thaw)
+        _frozen(self, parser)
         parser.mapping.miss_context = 'udev'
         parser.parse_line('E: ID_NET_NAME_MAC=enx525400abcdef')
         self.assertEqual(parser.mapping.misses, {'52:54:00:ab:cd:ef': 'udev'})
@@ -948,8 +922,8 @@ class KnownFormTests(unittest.TestCase):
                 self.assertEqual(parser.parse_line(line), (line, 0))
 
     def test_eui64_address_in_a_socket_table(self):
-        parser = self._frozen(SoSMacParser(config={}),
-                              f"link/ether {self.MAC} brd")
+        parser = _frozen(self, SoSMacParser(config={}),
+                         f"link/ether {self.MAC} brd")
         fake = parser.mapping.dataset[self.MAC]
         address = ipaddress.IPv6Address('fe80::5054:ff:fe12:3456')
         faked = ipaddress.IPv6Address(with_eui64(str(address), fake))
@@ -967,9 +941,9 @@ class KnownFormTests(unittest.TestCase):
         ))
 
     def test_known_addresses_after_a_hyphen(self):
-        parser = self._frozen(SoSIPParser(config={}),
-                              'inet 10.20.30.71/24 brd 10.20.30.255',
-                              'peer 172.17.1.10')
+        parser = _frozen(self, SoSIPParser(config={}),
+                         'inet 10.20.30.71/24 brd 10.20.30.255',
+                         'peer 172.17.1.10')
         fake = parser.mapping.known('10.20.30.71')
         other = parser.mapping.known('172.17.1.10')
         self._assert_cleaned(parser, (
@@ -985,8 +959,8 @@ class KnownFormTests(unittest.TestCase):
         ))
 
     def test_a_known_address_that_ends_an_snmp_oid(self):
-        parser = self._frozen(SoSIPParser(config={}),
-                              'inet 10.20.30.71/24 brd 10.20.30.255')
+        parser = _frozen(self, SoSIPParser(config={}),
+                         'inet 10.20.30.71/24 brd 10.20.30.255')
         fake = parser.mapping.known('10.20.30.71')
         self._assert_cleaned(parser, (
             ('iso.3.6.1.2.1.4.20.1.1.10.20.30.71 = IpAddress: 10.20.30.71',
@@ -1007,8 +981,8 @@ class KnownFormTests(unittest.TestCase):
         ))
 
     def test_a_bridges_datapath_id_holds_its_mac(self):
-        mac = self._frozen(SoSMacParser(config={}), 'addr:52:54:00:12:34:56',
-                           'addr:52:54:00:ab:cd:ef')
+        mac = _frozen(self, SoSMacParser(config={}), 'addr:52:54:00:12:34:56',
+                      'addr:52:54:00:ab:cd:ef')
         bridge, port = (mac.mapping.known(item).replace(':', '') for item in
                         ('52:54:00:12:34:56', '52:54:00:ab:cd:ef'))
         self._assert_cleaned(mac, (
@@ -1024,10 +998,10 @@ class KnownFormTests(unittest.TestCase):
         ))
 
     def test_addresses_an_ovs_flow_writes_as_numbers(self):
-        ip = self._frozen(SoSIPParser(config={}), 'inet 10.128.2.15/23',
-                          'via 10.128.2.1', 'vip 172.30.0.10')
-        mac = self._frozen(SoSMacParser(config={}), 'ether 52:54:00:11:12:13',
-                           'ether 00:16:3e:11:22:33')
+        ip = _frozen(self, SoSIPParser(config={}), 'inet 10.128.2.15/23',
+                     'via 10.128.2.1', 'vip 172.30.0.10')
+        mac = _frozen(self, SoSMacParser(config={}), 'ether 52:54:00:11:12:13',
+                      'ether 00:16:3e:11:22:33')
 
         def number(item):
             fake = ip.mapping.known(item)
@@ -1065,7 +1039,7 @@ class KnownFormTests(unittest.TestCase):
         ))
 
     def test_addresses_a_u32_filter_matches_in_hex(self):
-        ip = self._frozen(SoSIPParser(config={}), 'inet 10.77.13.21/24')
+        ip = _frozen(self, SoSIPParser(config={}), 'inet 10.77.13.21/24')
         host, net = (''.join(f"{int(octet):02x}" for octet in
                              ip.mapping.known(item).split('/')[0].split('.'))
                      for item in ('10.77.13.21', '10.77.13.0/24'))
@@ -1103,9 +1077,9 @@ class KnownFormTests(unittest.TestCase):
         self.assertEqual(list(mac.mapping.dataset), ['fa:16:3e:12:34:56'])
 
     def test_addresses_the_kernel_writes_in_hex(self):
-        parser = self._frozen(SoSIPParser(config={}),
-                              '10.0.2.0/24 dev enp1s0', 'via 10.0.2.2',
-                              'inet 10.0.2.15/24', 'peer 64.250.112.70')
+        parser = _frozen(self, SoSIPParser(config={}),
+                         '10.0.2.0/24 dev enp1s0', 'via 10.0.2.2',
+                         'inet 10.0.2.15/24', 'peer 64.250.112.70')
         net, gateway, host, peer = (
             bytes(int(p) for p in parser.mapping.known(a).split('/')[0]
                   .split('.'))
@@ -1136,9 +1110,9 @@ class KnownFormTests(unittest.TestCase):
         ))
 
     def test_ipvs_tables_and_audit_socket_addresses(self):
-        parser = self._frozen(SoSIPParser(config={}),
-                              'vip 10.0.2.100 real 10.0.2.15 client '
-                              '64.250.112.70')
+        parser = _frozen(self, SoSIPParser(config={}),
+                         'vip 10.0.2.100 real 10.0.2.15 client '
+                         '64.250.112.70')
         vip, real, client = (
             bytes(int(p) for p in parser.mapping.known(a).split('.'))
             .hex().upper()
@@ -1170,8 +1144,8 @@ class KnownFormTests(unittest.TestCase):
         # pass one finds the address of the socket address, too
         saddr = ('saddr=0A0001BB00000000'
                  '2A02123456780001000000000000000500000000')
-        parser = self._frozen(parser, 'inet6 2a02:1234:5678:1::5/64',
-                              'anycast 2a02:1234:5678:1::', saddr)
+        parser = _frozen(self, parser, 'inet6 2a02:1234:5678:1::5/64',
+                         'anycast 2a02:1234:5678:1::', saddr)
         net = parser.mapping.known('2a02:1234:5678:1::')
         host = parser.mapping.known('2a02:1234:5678:1::5')
         self._assert_cleaned(parser, (
@@ -1201,7 +1175,7 @@ class KnownFormTests(unittest.TestCase):
         clock = 'Reference ID    : 47505300 (GPS)'
         self.assertEqual(parser.scan_line(tracking), [('86.59.80.170', 18)])
         self.assertEqual(parser.scan_line(clock), [])
-        parser = self._frozen(parser, tracking, 'inet 10.0.2.15/24')
+        parser = _frozen(self, parser, tracking, 'inet 10.0.2.15/24')
         refid = bytes(int(p) for p in
                       parser.mapping.known('86.59.80.170').split('.'))
         local = parser.mapping.known('10.0.2.15')
@@ -1215,10 +1189,10 @@ class KnownFormTests(unittest.TestCase):
         ))
 
     def test_known_items_in_names_are_looked_up(self):
-        ipv4 = self._frozen(SoSIPParser(config={}), 'inet 10.20.30.71/24')
-        ipv6 = self._frozen(SoSIPv6Parser(config={}),
-                            'addr fd12:3456:789a::5/64')
-        mac = self._frozen(SoSMacParser(config={}), f"ether {self.MAC}")
+        ipv4 = _frozen(self, SoSIPParser(config={}), 'inet 10.20.30.71/24')
+        ipv6 = _frozen(self, SoSIPv6Parser(config={}),
+                       'addr fd12:3456:789a::5/64')
+        mac = _frozen(self, SoSMacParser(config={}), f"ether {self.MAC}")
         fake = mac.mapping.dataset[self.MAC]
         for parser, name, expected in (
                 (ipv4, 'ping-10.20.30.71',
@@ -1250,7 +1224,7 @@ def _hex(text):
     return text.encode('utf-8').hex().upper()
 
 
-class AuditHexTests(_ArchiveFixture, unittest.TestCase):
+class AuditHexTests(unittest.TestCase):
     """auditd writes a field's value as hex when it holds a space, a quote
     or a byte it would not print: such text is scanned and cleaned as any
     other, and written back as hex."""
@@ -1277,16 +1251,13 @@ class AuditHexTests(_ArchiveFixture, unittest.TestCase):
     )
 
     def _clean(self, name='var/log/audit/audit.log'):
-        workdir, root = self._fixture({
+        cleaner, _, cleaned = _clean_in_place(self, {
             name: ''.join(f"{line}\n" for line in self.RECORDS),
             'sos_commands/login/lastlog_-u_1000-60000':
                 'Username Port From Latest\nzerocool pts/0 - Mon\n',
-            'sos_logs/sos.log': 'quiet\n'})
-        cleaner, _ = _run_cleaner(self, join(workdir, 'run'), root,
-                                  False)
-        parsers = {p.map_file_key: p.mapping for p in cleaner.parsers}
-        with open(join(root, name), encoding='utf-8') as f:
-            return f.read().splitlines(), parsers
+            'sos_logs/sos.log': 'quiet\n'}, domains=['example.com'])
+        return cleaned[name].splitlines(), {
+            p.map_file_key: p.mapping for p in cleaner.parsers}
 
     @staticmethod
     def _text(line):
@@ -1324,7 +1295,7 @@ class AuditHexTests(_ArchiveFixture, unittest.TestCase):
         # an address only the hex holds is found before values are given
         self.assertNotIn('10.44.13.', self._text(lines[3]))
         title = _hex('sshd: zerocool [priv]')
-        workdir, root = self._fixture({
+        _, _, cleaned = _clean_in_place(self, {
             'var/log/messages':
                 f"Nov 18 12:00:01 kernel: audit: type=1327 "
                 f"audit(1700000000.123:456): proctitle={title}\n"
@@ -1332,9 +1303,7 @@ class AuditHexTests(_ArchiveFixture, unittest.TestCase):
             'sos_commands/login/lastlog_-u_1000-60000':
                 'Username Port From Latest\nzerocool pts/0 - Mon\n',
             'sos_logs/sos.log': 'quiet\n'})
-        _run_cleaner(self, join(workdir, 'run'), root, False)
-        with open(join(root, 'var/log/messages'), encoding='utf-8') as f:
-            lines = f.read().splitlines()
+        lines = cleaned['var/log/messages'].splitlines()
         self.assertNotIn(title, lines[0])
         self.assertEqual(self._text(lines[0]), f"sshd: {user} [priv]")
         # and no field of a line that is no audit record
@@ -1399,19 +1368,14 @@ class AuditHexTests(_ArchiveFixture, unittest.TestCase):
         line = f"type=PROCTITLE {self.HEAD} proctitle={_hex(text)}"
         self.assertEqual([parts for _, _, parts in hex_fields(line)], [
             ['ssh', 'nfs01.example.com', ':/x', 'ping 10.44.13.204']])
-        workdir, root = self._fixture({
+        _, parsers, cleaned = _clean_in_place(self, {
             'var/log/audit/audit.log': f"{line}\n",
-            'sos_logs/sos.log': 'quiet\n'})
-        cleaner, _ = _run_cleaner(self, join(workdir, 'run'), root,
-                                  False)
-        maps = {p.map_file_key: p.mapping for p in cleaner.parsers}
-        with open(join(root, 'var/log/audit/audit.log'),
-                  encoding='utf-8') as f:
-            cleaned = self._text(f.read())
-        host = maps['hostname_map'].get('nfs01.example.com')
-        address = maps['ip_map'].get('10.44.13.204')
+            'sos_logs/sos.log': 'quiet\n'}, domains=['example.com'])
+        host = parsers['hostname_map'].mapping.get('nfs01.example.com')
+        address = parsers['ip_map'].mapping.get('10.44.13.204')
         self.assertNotEqual(host, 'nfs01.example.com')
-        self.assertEqual(cleaned, text.replace('nfs01.example.com', host)
+        self.assertEqual(self._text(cleaned['var/log/audit/audit.log']),
+                         text.replace('nfs01.example.com', host)
                          .replace('10.44.13.204', address))
 
 
