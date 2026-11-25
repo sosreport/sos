@@ -8,10 +8,13 @@
 """Shared fixtures and helpers of the cleaner test modules: what more than
 one of them uses.
 """
+import contextlib
 import fnmatch
 import logging
 import os
 import shutil
+import signal
+import tarfile
 import tempfile
 from os.path import join
 from unittest import mock
@@ -61,12 +64,99 @@ def _commit(map_file, sections, merge_entry=None):
         pass
 
 
+def _workdir(test):
+    """A new directory, removed as ``test`` ends"""
+    workdir = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, workdir)
+    return workdir
+
+
 def _write_tree(root, files):
     """Write ``files``, text by name, under ``root``"""
     for name, content in files.items():
         os.makedirs(os.path.dirname(join(root, name)), exist_ok=True)
         with open(join(root, name), 'w', encoding='utf-8') as f:
             f.write(content)
+
+
+def _pack(source, dest, mode='w:xz', tar_filter=None):
+    """Move the directory ``source`` to a tarball, ``dest``"""
+    with tarfile.open(dest, mode) as tar:
+        tar.add(source, arcname=os.path.basename(source), filter=tar_filter)
+    shutil.rmtree(source)
+
+
+def _stub_report(files, is_sos=True, is_insights=False):
+    """A stand-in for a report archive holding ``files``"""
+    return mock.Mock(
+        spec_set=('is_sos', 'is_insights', 'get_file_content', 'glob_files',
+                  'engine', 'ui_name', 'archive_name'),
+        is_sos=is_sos, is_insights=is_insights, ui_name='sosreport-gibson',
+        archive_name='sosreport-gibson',
+        get_file_content=lambda path: files.get(path, ''),
+        glob_files=lambda pattern: _globbed(files, pattern))
+
+
+def _leaving():
+    """``os._exit()`` patched to raise SystemExit in the cleaner's process;
+    a child forked meanwhile exits for real"""
+    this_process = os.getpid()
+    # pylint: disable=protected-access
+    really_exit = os._exit
+
+    def leave(status):
+        if os.getpid() != this_process:
+            really_exit(status)
+        raise SystemExit(status)
+    return mock.patch('sos.cleaner.os._exit', side_effect=leave)
+
+
+def _stop_after(test, seconds, what):
+    """Fail ``test``, as ``what`` says, if it still waits then"""
+    def stuck(*_):
+        raise AssertionError(what)
+
+    test.addCleanup(signal.signal, signal.SIGALRM,
+                    signal.signal(signal.SIGALRM, stuck))
+    test.addCleanup(signal.alarm, 0)
+    signal.alarm(seconds)
+
+
+def _as_sos_clean(cleaner, target):
+    """``cleaner``, given ``target`` as the command line gives it"""
+    cleaner.in_place = cleaner.from_cmdline = False
+    cleaner.opts.encrypt = False
+    cleaner.opts.encrypt_pass = cleaner.opts.encrypt_key = None
+    cleaner.opts.threads = 1
+    cleaner.opts.verbosity = 0
+    cleaner.opts.target = target
+    cleaner.sysroot = '/'
+    return cleaner
+
+
+def _content(path):
+    with open(path, encoding='utf-8') as f:
+        return f.read()
+
+
+@contextlib.contextmanager
+def _pass_two(test, parser):
+    """``parser`` as pass two runs it, to miss nothing"""
+    parser.mapping.freeze()
+    try:
+        yield
+    finally:
+        test.assertEqual(parser.mapping.thaw(), {})
+
+
+def _frozen(test, parser, *known):
+    """``parser`` holding the items of the lines ``known``, as pass two
+    runs it, until ``test`` ends"""
+    for line in known:
+        parser.parse_line(line)
+    parser.mapping.freeze()
+    test.addCleanup(parser.mapping.thaw)
+    return parser
 
 
 def _in_place_cleaner(test, workdir, start=True, **opts):
@@ -99,6 +189,26 @@ def _in_place_cleaner(test, workdir, start=True, **opts):
     return cleaner, {p.map_file_key: p for p in cleaner.parsers}
 
 
+def _clean_in_place(test, files, **opts):
+    """Clean ``files``, text by name, as report and collect do; return the
+    cleaner, its parsers by map key, and the files as the run left them.
+    """
+    workdir = _workdir(test)
+    target = join(workdir, 'target')
+    _write_tree(target, files)
+    cleaner, parsers = _in_place_cleaner(test, workdir, start=False,
+                                         **{'quiet': True, **opts})
+    cleaner.set_target_path(target)
+    cleaner.execute()
+    cleaner.finalize()
+    cleaned = {}
+    for dirname, _, names in os.walk(target):
+        for name in names:
+            path = join(dirname, name)
+            cleaned[os.path.relpath(path, target)] = _content(path)
+    return cleaner, parsers, cleaned
+
+
 class _ArchiveFixture():
     """A directory archive built from a dict of files, scanned by a cleaner
     set up as report and collect run it."""
@@ -129,10 +239,7 @@ class _ArchiveFixture():
         # pylint: disable-next=no-member
         self.addCleanup(shutil.rmtree, workdir)
         root = join(workdir, 'sosreport-fixture')
-        for name, content in files.items():
-            os.makedirs(os.path.dirname(join(root, name)), exist_ok=True)
-            with open(join(root, name), 'w', encoding='utf-8') as f:
-                f.write(content)
+        _write_tree(root, files)
         return workdir, root
 
     @staticmethod
@@ -185,6 +292,17 @@ class _ArchiveFixture():
             cleaner.clean_archives([archive], 1)
         return scanned[0]
 
+    def _clean_root(self, workdir, root, jobs=1, known=(),
+                    keep_binary=False):
+        """Clean ``root`` in place as one archive of a run, in a cleaner
+        set up as report and collect run it; return the cleaner and its
+        maps by key."""
+        cleaner = self._cleaner(join(workdir, f"j{jobs}"), jobs=jobs,
+                                known=known, start=True)
+        cleaner.generate_parser_item_regexes()
+        self._clean_with(cleaner, root, keep_binary)
+        return cleaner, {p.map_file_key: p.mapping for p in cleaner.parsers}
+
     @staticmethod
     def _clean_with(cleaner, root, keep_binary=False):
         archive = DataDirArchive(root, cleaner.tmpdir, keep_binary,
@@ -207,11 +325,6 @@ class _ArchiveFixture():
                 if call.args[0] == 'pass_two_misses']
 
     @staticmethod
-    def _read(path):
-        with open(path, encoding='utf-8') as f:
-            return f.read()
-
-    @staticmethod
     def _tree_of(root):
         tree = {}
         for path, state in _ArchiveFixture._snapshot(root).items():
@@ -225,29 +338,6 @@ def _certificate_to_text(_archive, fname):
         text.write(_ArchiveFixture.CERT_TEXT)
     os.remove(fname)
     return f"{fname}.text"
-
-
-def _run_cleaner(test, workdir, target, dry, **opts):
-    """Run a cleaner on ``target`` as sos clean would, ``dry`` or not;
-    return the cleaner and the proposed or private map's path."""
-    patcher = mock.patch.object(SoSCleaner, 'dry_run', return_value=dry,
-                                new_callable=mock.PropertyMock)
-    patcher.start()
-    test.addCleanup(patcher.stop)
-    opts.setdefault('domains', ['example.com'])
-    cleaner, _ = _in_place_cleaner(test, workdir, start=False,
-                                   quiet=True, **opts)
-    cleaner.set_target_path(target)
-    with mock.patch.object(FileEngine, 'certificate_text',
-                           return_value=_ArchiveFixture.CERT_TEXT), \
-            mock.patch.object(FileEngine, 'certificate_to_text',
-                              _certificate_to_text):
-        path = cleaner.execute()
-        if not dry:
-            path = path[0]
-            cleaner.finalize()
-    patcher.stop()
-    return cleaner, path
 
 
 def _warn_then_return(text, *args):

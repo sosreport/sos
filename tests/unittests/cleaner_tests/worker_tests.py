@@ -10,11 +10,8 @@ import errno
 import logging
 import multiprocessing
 import os
-import shutil
 import signal
 import sys
-import tarfile
-import tempfile
 import time
 import unittest
 from os.path import join
@@ -25,7 +22,9 @@ from sos.cleaner.archives import extract_archive
 from sos.cleaner.archives.sos import SoSReportArchive, SoSReportDirectory
 from sos.cleaner.engine.workers import (Children, Step, StepFailed, WorkerPool,
                                         send_up, start_child)
-from tests.unittests.cleaner_tests.cleaner_utils import _warn_then_return
+from tests.unittests.cleaner_tests.cleaner_utils import (_pack, _stop_after,
+                                                         _warn_then_return,
+                                                         _workdir, _write_tree)
 
 
 def _kill(pid):
@@ -276,18 +275,12 @@ class ChildrenTests(unittest.TestCase):
         self.assertEqual(children.processes, [])
 
     def test_a_child_that_dies_part_way_through_a_send_stops_no_other(self):
-        def stuck(*_):
-            raise AssertionError('the next child was never heard')
-
         children = Children()
         self.addCleanup(children.stop)
-        self.addCleanup(signal.signal, signal.SIGALRM,
-                        signal.signal(signal.SIGALRM, stuck))
-        self.addCleanup(signal.alarm, 0)
         dying = children.start(_die_sending, (), 'dying')
         dying.join(30)
         self.assertEqual(dying.exitcode, -signal.SIGALRM)
-        signal.alarm(60)
+        _stop_after(self, 60, 'the next child was never heard')
         # a queue that every child sent to would be left with its lock
         # taken, and the next could never end; and what the dead one began
         # to send would be read as the start of the next message
@@ -380,8 +373,7 @@ class StepTests(unittest.TestCase):
 
     def test_step_sends_what_the_work_logs_and_does_not_log_it(self):
         soslog = logging.getLogger('sos')
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
+        workdir = _workdir(self)
         with open(join(workdir, 'console'), 'w+', encoding='utf-8') as out:
             console = logging.StreamHandler(out)
             soslog.addHandler(console)
@@ -396,16 +388,11 @@ class StepTests(unittest.TestCase):
             self.assertEqual(out.read(), '')
 
     def test_archive_takes_up_a_tarball_a_step_extracted(self):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
+        workdir = _workdir(self)
         root = join(workdir, 'sosreport-joey')
-        os.makedirs(join(root, 'etc'))
-        with open(join(root, 'etc/motd'), 'w', encoding='utf-8') as f:
-            f.write('hack the planet\n')
+        _write_tree(root, {'etc/motd': 'hack the planet\n'})
         tarball = f"{root}.tar.xz"
-        with tarfile.open(tarball, 'w:xz') as tar:
-            tar.add(root, arcname='sosreport-joey')
-        shutil.rmtree(root)
+        _pack(root, tarball)
         tmpdir = join(workdir, 'tmp')
         os.makedirs(tmpdir)
         archive = SoSReportArchive(tarball, tmpdir, False, 'obfuscate')

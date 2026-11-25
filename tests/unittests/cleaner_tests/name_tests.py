@@ -9,9 +9,7 @@
 import io
 import json
 import os
-import shutil
 import tarfile
-import tempfile
 import unittest
 from os.path import join
 from unittest import mock
@@ -31,9 +29,11 @@ from sos.cleaner.archives.sos import SoSReportArchive
 from sos.cleaner.engine.prep import Prepping
 from sos.options import SoSOptions
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
+                                                         _clean_in_place,
+                                                         _content,
                                                          _in_place_cleaner,
-                                                         _run_cleaner,
-                                                         _write_tree)
+                                                         _pack, _stub_report,
+                                                         _workdir, _write_tree)
 
 
 class CommonWordHostTests(unittest.TestCase):
@@ -102,20 +102,14 @@ class CommonWordHostTests(unittest.TestCase):
                          '10.1.1.3 backup\n'
                          '10.1.1.4 gibson.ellingson.com gibson\n',
         }
-        archive = mock.Mock(
-            spec_set=('is_sos', 'is_insights', 'get_file_content'),
-            is_sos=True, is_insights=False,
-            get_file_content=lambda name: files.get(name, ''))
+        archive = _stub_report(files)
         prepper = HostnamePrepper(SoSOptions(domains=[]))
         prepper.get_items_for_map('hostname', archive)
         # a hosts file's names are taken as any found in a file are
         self.assertEqual(prepper.regex_items['hostname'], {'mail'})
 
     def test_report_keeps_common_words_of_names_found_in_files(self):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir, ignore_errors=True)
-        target = join(workdir, 'sosreport-mail')
-        files = {
+        _, parsers, cleaned = _clean_in_place(self, {
             'sos_logs/sos.log': '',
             'sos_commands/host/hostname_-f': 'mail.ellingson.com\n',
             'etc/hosts': '10.1.1.2 proxy.ellingson.com\n',
@@ -124,33 +118,19 @@ class CommonWordHostTests(unittest.TestCase):
             'var/log/messages':
                 'mail chronyd: system time set from gibson\n'
                 'mail squid: proxy is up; http_proxy unset\n',
-        }
-        for name, content in files.items():
-            os.makedirs(os.path.dirname(join(target, name)), exist_ok=True)
-            with open(join(target, name), 'w', encoding='utf-8') as f:
-                f.write(content)
-        cleaner, parsers = _in_place_cleaner(self, workdir, start=False,
-                                             jobs=1, quiet=True)
-        cleaner.set_target_path(target)
-        cleaner.execute()
-        cleaner.finalize()
+        }, jobs=1)
         hosts = parsers['hostname_map'].mapping.hosts
-        with open(join(target, 'var/log/messages'), encoding='utf-8') as f:
-            self.assertEqual(f.read(), (
-                f"{hosts['mail']} chronyd: system time set from "
-                f"{hosts['gibson']}\n"
-                # a hosts file's name is no reason to replace the word
-                f"{hosts['mail']} squid: proxy is up; http_proxy unset\n"))
-        with open(join(target, 'etc/chrony.conf'), encoding='utf-8') as f:
-            self.assertNotIn('ellingson', f.read())
+        self.assertEqual(cleaned['var/log/messages'], (
+            f"{hosts['mail']} chronyd: system time set from "
+            f"{hosts['gibson']}\n"
+            # a hosts file's name is no reason to replace the word
+            f"{hosts['mail']} squid: proxy is up; http_proxy unset\n"))
+        self.assertNotIn('ellingson', cleaned['etc/chrony.conf'])
 
     def test_a_cloud_metadata_server_is_no_host(self):
         files = {'etc/hosts': '169.254.169.254 metadata.google.internal '
                               'metadata  # Added by Google\n'}
-        archive = mock.Mock(
-            spec_set=('is_sos', 'is_insights', 'get_file_content'),
-            is_sos=True, is_insights=False,
-            get_file_content=lambda name: files.get(name, ''))
+        archive = _stub_report(files)
         prepper = HostnamePrepper(SoSOptions(domains=[]))
         self.assertEqual(prepper.get_items_for_map('hostname', archive), [])
         # nor is Google's domain, which a GCE instance searches, the site's
@@ -258,7 +238,7 @@ class ReportWordTests(_ArchiveFixture, unittest.TestCase):
         with self.assertLogs('sos_ui', level='WARNING') as console, \
                 self.assertLogs('sos', level='INFO') as logs, \
                 mock.patch('sys.stdout', new_callable=io.StringIO) as out:
-            _ArchiveFixture._clean_with(cleaner, root)
+            self._clean_with(cleaner, root)
         self.assertTrue([line for line in console.output
                          if 'words sos itself writes' in line and
                          ': 2 of them' in line])
@@ -270,16 +250,15 @@ class ReportWordTests(_ArchiveFixture, unittest.TestCase):
             self.assertNotIn('samba,', line)
         self.assertIn('The names, which no log holds: samba, system\n',
                       out.getvalue())
-        read = _ArchiveFixture._read
-        hosts = read(join(root, 'etc/hosts')).splitlines()
+        hosts = _content(join(root, 'etc/hosts')).splitlines()
         self.assertRegex(hosts[0], r'^\S+ (host\d+)\.obfuscateddomain0\.com '
                                    r'\1$')
-        self.assertRegex(read(join(root, 'var/log/messages')),
+        self.assertRegex(_content(join(root, 'var/log/messages')),
                          r'^system booted; samba up; host\d+ on\n$')
         guests = os.listdir(join(root, 'etc/libvirt/qemu'))
         self.assertEqual(len(guests), 1)
         self.assertRegex(guests[0], r'^host\d+\.xml$')
-        self.assertEqual(read(join(root, 'etc/libvirt/qemu', guests[0])),
+        self.assertEqual(_content(join(root, 'etc/libvirt/qemu', guests[0])),
                          f"<name>{guests[0][:-4]}</name>\n")
         self.assertTrue(os.path.isfile(
             join(root, 'usr/lib/systemd/system/sshd.service')))
@@ -365,23 +344,8 @@ class AuditNameTests(unittest.TestCase):
         self.assertIsNone(parser.match_kind(line, 6))
 
     def _clean(self, files):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir, ignore_errors=True)
-        target = join(workdir, 'sosreport-gibson')
-        for name, content in files.items():
-            os.makedirs(os.path.dirname(join(target, name)), exist_ok=True)
-            with open(join(target, name), 'w', encoding='utf-8') as f:
-                f.write(content)
-        cleaner, parsers = _in_place_cleaner(self, workdir, start=False,
-                                             jobs=1, quiet=True)
-        cleaner.set_target_path(target)
         with mock.patch('sys.stdout', io.StringIO()):
-            cleaner.execute()
-        cleaner.finalize()
-        cleaned = {}
-        for name in files:
-            with open(join(target, name), encoding='utf-8') as f:
-                cleaned[name] = f.read()
+            _, parsers, cleaned = _clean_in_place(self, files, jobs=1)
         return cleaned, parsers['hostname_map'].mapping
 
     def test_a_report_keeps_the_word_unless_another_file_names_the_host(self):
@@ -445,17 +409,17 @@ class CutShortNameTests(_ArchiveFixture, unittest.TestCase):
                                        ('username_map', 'operator1')))
         self.addCleanup(cleaner.finalize)
         cleaner.generate_parser_item_regexes()
-        _ArchiveFixture._clean_with(cleaner, root)
-        read = _ArchiveFixture._read
-        self.assertEqual(read(join(root, 'etc/security/limits.conf')),
+        self._clean_with(cleaner, root)
+        self.assertEqual(_content(join(root, 'etc/security/limits.conf')),
                          '# Security policy for this host\n')
-        self.assertEqual(read(join(root, 'etc/passwd')),
+        self.assertEqual(_content(join(root, 'etc/passwd')),
                          'operator:x:11:0:operator:/root:/sbin/nologin\n')
-        self.assertRegex(read(join(root, 'sos_commands/process/ps_auxwwwm')),
-                         r'^obfuscateduser(\d+) 812 0\.0 sshd\n'
-                         r'obfuscateduser(?!\1)\d+ 9 0\.0 cron\n'
-                         r'operator 10 0\.0 cron\n$')
-        self.assertRegex(read(join(root, 'var/log/secure')),
+        self.assertRegex(
+            _content(join(root, 'sos_commands/process/ps_auxwwwm')),
+            r'^obfuscateduser(\d+) 812 0\.0 sshd\n'
+            r'obfuscateduser(?!\1)\d+ 9 0\.0 cron\n'
+            r'operator 10 0\.0 cron\n$')
+        self.assertRegex(_content(join(root, 'var/log/secure')),
                          r'^session opened for user obfuscateduser\d+\n$')
 
     def test_a_table_cleaned_in_parts_has_its_cut_forms_replaced(self):
@@ -476,8 +440,7 @@ class CutShortNameTests(_ArchiveFixture, unittest.TestCase):
             written = engine.obfuscate_part(part)
             self.addCleanup(os.remove, written.temp)
             self.assertIsNone(written.error)
-            with open(written.temp, encoding='utf-8') as f:
-                content = f.read()
+            content = _content(written.temp)
             self.assertNotIn('securit', content)
             self.assertIn('obfuscateduser', content)
 
@@ -503,26 +466,15 @@ class ShortNameTests(unittest.TestCase):
     def _clean(self, quiet=False, **opts):
         """Clean FILES; the ui log's lines are kept with the sos log's in
         ``logged``, and what was printed in ``printed``."""
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir, ignore_errors=True)
-        target = join(workdir, 'sosreport-db1')
-        for name, content in self.FILES.items():
-            os.makedirs(os.path.dirname(join(target, name)), exist_ok=True)
-            with open(join(target, name), 'w', encoding='utf-8') as f:
-                f.write(content)
-        cleaner, parsers = _in_place_cleaner(self, workdir, start=False,
-                                             jobs=1, quiet=quiet, **opts)
-        cleaner.set_target_path(target)
         printed = io.StringIO()
         with self.assertLogs('sos_ui', level='INFO') as logs, \
                 self.assertLogs('sos', level='INFO') as soslogs, \
                 mock.patch('sys.stdout', printed):
-            cleaner.execute()
-        cleaner.finalize()
+            _, parsers, cleaned = _clean_in_place(
+                self, self.FILES, jobs=1, quiet=quiet, **opts)
         self.logged = logs.output + soslogs.output
         self.printed = printed.getvalue()
-        with open(join(target, 'var/log/secure'), encoding='utf-8') as f:
-            return f.read().splitlines(), logs.output, parsers
+        return cleaned['var/log/secure'].splitlines(), logs.output, parsers
 
     def test_short_names_found_are_left_and_warned_of(self):
         secure, said, parsers = self._clean()
@@ -769,7 +721,7 @@ class WholeWordTests(unittest.TestCase):
                 self.assertEqual(self._clean(parsers, line), cleaned)
 
 
-class GecosNameTests(_ArchiveFixture, unittest.TestCase):
+class GecosNameTests(unittest.TestCase):
     """The full names of the people with accounts are replaced wherever
     they stand, and nothing else of their GECOS fields is."""
 
@@ -800,13 +752,9 @@ class GecosNameTests(_ArchiveFixture, unittest.TestCase):
     }
 
     def test_full_names_in_gecos_are_keywords(self):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
+        workdir = _workdir(self)
         root = join(workdir, 'sosreport-gibson')
-        for name, content in self.GECOS.items():
-            os.makedirs(os.path.dirname(join(root, name)), exist_ok=True)
-            with open(join(root, name), 'w', encoding='utf-8') as f:
-                f.write(content)
+        _write_tree(root, self.GECOS)
         archive = SoSReportArchive(root, workdir, False, 'keep')
         archive.extracted_path = root
         archive.is_extracted = True
@@ -890,20 +838,13 @@ class GecosNameTests(_ArchiveFixture, unittest.TestCase):
             'var/log/messages': 'Dade Murphy (room 12, ext 555-0100, wing '
                                 'B) at 12:00; kate o\'brien-libby too\n',
             'sos_logs/sos.log': 'quiet\n'})
-        workdir, root = self._fixture(files)
-        cleaner, _ = _run_cleaner(self, join(workdir, 'run'), root,
-                                  False)
-        with open(join(root, 'var/log/messages'), encoding='utf-8') as f:
-            line = f.read()
-        keywords = {p.map_file_key: p.mapping for p in cleaner.parsers}[
-            'keyword_map']
-        dade, kate = (keywords.get(name) for name in
+        _, parsers, cleaned = _clean_in_place(self, files)
+        dade, kate = (parsers['keyword_map'].mapping.get(name) for name in
                       ('Dade Murphy', "Kate O'Brien-Libby"))
-        self.assertEqual(line, f"{dade} (room 12, ext 555-0100, wing B) at "
-                               f"12:00; {kate} too\n")
-        with open(join(root, 'sos_commands/getent/getent_passwd'),
-                  encoding='utf-8') as f:
-            passwd = f.read().splitlines()
+        self.assertEqual(cleaned['var/log/messages'],
+                         f"{dade} (room 12, ext 555-0100, wing B) at "
+                         f"12:00; {kate} too\n")
+        passwd = cleaned['sos_commands/getent/getent_passwd'].splitlines()
         self.assertEqual(passwd[0], 'root:x:0:0:root:/root:/bin/bash')
         self.assertTrue(passwd[2].endswith(',12,555-0100,,B:/home/'
                                            f"{passwd[2].split(':')[0]}:"
@@ -934,20 +875,10 @@ class UsernameTests(unittest.TestCase):
     }
 
     def _clean(self, **opts):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
-        cleaner, parsers = _in_place_cleaner(self, workdir, start=False,
-                                             quiet=True, **opts)
-        target = join(workdir, 'target')
-        _write_tree(target, self.FILES)
-        cleaner.set_target_path(target)
-        cleaner.execute()
-        cleaner.finalize()
-        cleaned = {}
-        for name in ('etc/os-release', 'var/log/secure'):
-            with open(join(target, name), encoding='utf-8') as f:
-                cleaned[name] = f.read().splitlines()
-        return cleaner, cleaned, parsers['username_map'].mapping
+        cleaner, parsers, cleaned = _clean_in_place(self, self.FILES, **opts)
+        return cleaner, {
+            name: content.splitlines() for name, content in cleaned.items()
+        }, parsers['username_map'].mapping
 
     def test_the_os_names_and_the_login_names_given(self):
         cleaner, cleaned, users = self._clean(usernames=[
@@ -985,23 +916,16 @@ class UsernameTests(unittest.TestCase):
                          f"session opened for user {value}")
 
     def test_an_os_name_one_node_has_is_kept_in_every_node(self):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
+        workdir = _workdir(self)
         outer = join(workdir, 'sos-collector-gibson')
-        os.makedirs(join(outer, 'sos_logs'))
-        with open(join(outer, 'sos_logs/sos.log'), 'w',
-                  encoding='utf-8') as f:
-            f.write('collected\n')
+        _write_tree(outer, {'sos_logs/sos.log': 'collected\n'})
         # the user is read in the first node, the OS name in the second
         lastlog = 'sos_commands/login/lastlog_-u_1000-60000'
         for node, files in (('acidburn', {lastlog: self.LASTLOG}),
                             ('zerocool', {'etc/os-release': self.OS_RELEASE})):
             root = join(workdir, f"sosreport-{node}")
             _write_tree(root, files)
-            with tarfile.open(join(outer, f"sosreport-{node}.tar.xz"),
-                              'w:xz') as tar:
-                tar.add(root, arcname=os.path.basename(root))
-            shutil.rmtree(root)
+            _pack(root, join(outer, f"sosreport-{node}.tar.xz"))
         cleaner, parsers = _in_place_cleaner(self, join(workdir, 'run'),
                                              start=False, quiet=True, jobs=1)
         cleaner.set_target_path(outer)

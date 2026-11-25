@@ -20,7 +20,6 @@ import re
 import shutil
 import signal
 import tarfile
-import tempfile
 import time
 import unittest
 from os.path import join
@@ -41,10 +40,13 @@ from sos.cleaner.archives.sos import (SoSReportArchive, SoSReportDirectory,
                                       SoSCollectorDirectory)
 from sos.cleaner.engine.pipeline import ArchivePipeline, ArchiveRun
 from sos.cleaner.engine.workers import Children, Step
-from tests.unittests.cleaner_tests.cleaner_utils import (_commit,
+from tests.unittests.cleaner_tests.cleaner_utils import (_as_sos_clean,
+                                                         _commit, _content,
                                                          _in_place_cleaner,
+                                                         _leaving, _pack,
+                                                         _stop_after,
                                                          _warn_then_return,
-                                                         _write_tree)
+                                                         _workdir, _write_tree)
 
 
 def _extracted_tops(top):
@@ -64,17 +66,6 @@ class NestedArchiveTests(unittest.TestCase):
     NODES = (('acidburn', '10.0.0.2'), ('plague', '10.0.0.4'),
              ('zerocool', '10.0.0.3'))
 
-    def _workdir(self):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
-        return workdir
-
-    @staticmethod
-    def _tar(source, dest):
-        with tarfile.open(dest, 'w:xz') as tar:
-            tar.add(source, arcname=os.path.basename(source))
-        shutil.rmtree(source)
-
     def _collect_dir(self, workdir, nodes=NODES):
         """An extracted sos collect tarball: one report tarball a node,
         and the collector's own log."""
@@ -82,13 +73,10 @@ class NestedArchiveTests(unittest.TestCase):
         os.makedirs(join(outer, 'sos_logs'))
         for node, address in nodes:
             root = join(workdir, f"sosreport-{node}")
-            os.makedirs(join(root, 'etc'))
-            with open(join(root, 'etc/hosts'), 'w', encoding='utf-8') as f:
-                f.write(f"{address} {node}.example.com\n")
-            self._tar(root, join(outer, f"sosreport-{node}.tar.xz"))
-        with open(join(outer, 'sos_logs/sos.log'), 'w',
-                  encoding='utf-8') as f:
-            f.write('collected from plague.example.com at 10.0.0.4\n')
+            _write_tree(root, {'etc/hosts': f"{address} {node}.example.com\n"})
+            _pack(root, join(outer, f"sosreport-{node}.tar.xz"))
+        _write_tree(outer, {'sos_logs/sos.log': 'collected from '
+                            'plague.example.com at 10.0.0.4\n'})
         return outer
 
     def _clean(self, workdir, target, **opts):
@@ -106,10 +94,10 @@ class NestedArchiveTests(unittest.TestCase):
                     for member in tar.getmembers() if member.isfile()}
 
     def test_a_collect_preps_with_a_parser_disabled(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         outer = self._collect_dir(workdir)
         target = f"{outer}.tar.xz"
-        self._tar(outer, target)
+        _pack(outer, target)
         cleaner = self._clean(workdir, target,
                               disable_parsers=['username'])
         _, written = cleaner.execute()
@@ -124,10 +112,10 @@ class NestedArchiveTests(unittest.TestCase):
         :returns:   The directory of the run, the cleaner, what it wrote and
                     the warnings it gave
         """
-        workdir = self._workdir()
+        workdir = _workdir(self)
         outer = self._collect_dir(workdir)
         target = f"{outer}.tar.xz"
-        self._tar(outer, target)
+        _pack(outer, target)
         compress = SoSReportArchive.compress
 
         def crash(archive, method, threads=1):
@@ -172,24 +160,14 @@ class NestedArchiveTests(unittest.TestCase):
         for tarball in written:
             for name, content in self._members(tarball).items():
                 self.assertNotIn('example.com', content, name)
-        with open(join(packed, 'sos_logs/sos.log'), encoding='utf-8') as f:
-            log = f.read()
+        log = _content(join(packed, 'sos_logs/sos.log'))
         self.assertNotIn('plague', log)
         self.assertNotIn('10.0.0.4', log)
 
     def test_a_stop_after_the_nodes_are_moved_restores_no_node(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         outer = self._collect_dir(workdir)
         run = ArchivePipeline.run
-        this_process = os.getpid()
-        # pylint: disable=protected-access
-        really_exit = os._exit
-
-        def leave(status):
-            # a worker forked with this patch in place exits for real
-            if os.getpid() != this_process:
-                really_exit(status)
-            raise SystemExit(status)
 
         def stopped(pipeline, *args, **kwargs):
             # the collect's own files, once its nodes are in place
@@ -205,8 +183,7 @@ class NestedArchiveTests(unittest.TestCase):
         self.addCleanup(logging.getLogger('sos_ui').removeHandler, heard)
         with mock.patch.object(ArchivePipeline, 'run', autospec=True,
                                side_effect=stopped), \
-                mock.patch('sos.cleaner.os._exit',
-                           side_effect=leave) as _exit, \
+                _leaving() as _exit, \
                 self.assertRaises(SystemExit):
             cleaner.execute()
         _exit.assert_called_with(130)
@@ -217,7 +194,7 @@ class NestedArchiveTests(unittest.TestCase):
                           if 'could not be given back' in record.getMessage()])
 
     def test_a_plugin_word_of_one_node_is_kept_in_every_node(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         outer = join(workdir, 'sos-collector-gibson')
         os.makedirs(join(outer, 'sos_logs'))
         manifest = json.dumps(
@@ -233,16 +210,12 @@ class NestedArchiveTests(unittest.TestCase):
                     'samba: share up\nconnected to samba.example.com\n'}}
         for node, files in nodes.items():
             root = join(workdir, f"sosreport-{node}")
-            for name, content in files.items():
-                os.makedirs(os.path.dirname(join(root, name)), exist_ok=True)
-                with open(join(root, name), 'w', encoding='utf-8') as f:
-                    f.write(content)
-            self._tar(root, join(outer, f"sosreport-{node}.tar.xz"))
-        with open(join(outer, 'sos_logs/sos.log'), 'w',
-                  encoding='utf-8') as f:
-            f.write('collected from plague.example.com\n')
+            _write_tree(root, files)
+            _pack(root, join(outer, f"sosreport-{node}.tar.xz"))
+        _write_tree(outer, {
+            'sos_logs/sos.log': 'collected from plague.example.com\n'})
         target = f"{outer}.tar.xz"
-        self._tar(outer, target)
+        _pack(outer, target)
         cleaner = self._clean(workdir, target)
         _, written = cleaner.execute()
         cleaner.finalize()
@@ -257,7 +230,7 @@ class NestedArchiveTests(unittest.TestCase):
     def test_links_among_the_collects_own_files_are_kept_as_links(self):
         from sos.archive import TarFileArchive
         from sos.policies import Policy
-        workdir = self._workdir()
+        workdir = _workdir(self)
         outer = self._collect_dir(workdir)
         # dangling, to a node's tarball, which is moved before the links
         # are copied, and to a directory
@@ -265,7 +238,7 @@ class NestedArchiveTests(unittest.TestCase):
         os.symlink('../sosreport-plague.tar.xz', join(outer, 'sos_logs/node'))
         os.symlink('sos_logs', join(outer, 'logs'))
         target = f"{outer}.tar.xz"
-        self._tar(outer, target)
+        _pack(outer, target)
         cleaner = self._clean(workdir, target)
 
         def setup_archive(name=''):
@@ -302,7 +275,7 @@ class NestedArchiveTests(unittest.TestCase):
         # one node: it is moved out of the tmp dir that collect removes,
         # as collected, and named
         failing = ('plague',)
-        workdir = self._workdir()
+        workdir = _workdir(self)
         outer = self._collect_dir(workdir)
         node = join(outer, 'sosreport-plague.tar.xz')
         with open(node, 'rb') as f:
@@ -328,7 +301,7 @@ class NestedArchiveTests(unittest.TestCase):
         # every node: nothing is moved, removed or cleaned, so that all
         # is where collect says it kept it
         failing = ('acidburn', 'plague', 'zerocool')
-        workdir = self._workdir()
+        workdir = _workdir(self)
         outer = self._collect_dir(workdir)
         before = {}
         for name in fnmatch.filter(os.listdir(outer), '*.tar.xz'):
@@ -352,18 +325,16 @@ class NestedArchiveTests(unittest.TestCase):
         # opened as a tarball at all
         for blob in (os.urandom(300000), b''):
             with self.subTest(opens=bool(blob)):
-                workdir = self._workdir()
+                workdir = _workdir(self)
                 outer = self._collect_dir(workdir, nodes=self.NODES[:2])
                 root = join(workdir, 'sosreport-zerocool')
                 os.makedirs(join(root, 'var/log'))
-                os.makedirs(join(root, 'etc'))
-                with open(join(root, 'etc/hosts'), 'w',
-                          encoding='utf-8') as f:
-                    f.write('10.0.0.3 zerocool.example.com\n')
+                _write_tree(root, {
+                    'etc/hosts': '10.0.0.3 zerocool.example.com\n'})
                 with open(join(root, 'var/log/blob'), 'wb') as f:
                     f.write(blob)
                 node = join(outer, 'sosreport-zerocool.tar.xz')
-                self._tar(root, node)
+                _pack(root, node)
                 with open(node, 'rb') as f:
                     collected = f.read()[:len(blob) // 2 or 40]
                 with open(node, 'wb') as f:
@@ -414,14 +385,14 @@ class NestedArchiveTests(unittest.TestCase):
                                    (None, stamped, False),
                                    (None, stamped, True)):
             with self.subTest(manifest=named, opens=opens):
-                workdir = self._workdir()
+                workdir = _workdir(self)
                 outer = self._collect_dir(workdir, nodes=self.NODES[:2])
                 if opens:
                     root = join(workdir, 'sosreport-zerocool')
                     os.makedirs(join(root, 'var/log'))
                     with open(join(root, 'var/log/blob'), 'wb') as f:
                         f.write(os.urandom(300000))
-                    self._tar(root, join(outer, node))
+                    _pack(root, join(outer, node))
                     with open(join(outer, node), 'rb') as f:
                         collected = f.read()[:150000]
                 else:
@@ -462,10 +433,10 @@ class NestedArchiveTests(unittest.TestCase):
                             cleaned, r' at \d+\.\d+\.\d+\.\d+ in 10 s$')
 
     def test_a_failure_on_the_collect_archive_itself_is_fatal(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         outer = self._collect_dir(workdir)
         target = f"{outer}.tar.xz"
-        self._tar(outer, target)
+        _pack(outer, target)
         cleaner = self._clean(workdir, target)
         scan = sos.cleaner.engine.collect.scan_names
 
@@ -484,31 +455,25 @@ class NestedArchiveTests(unittest.TestCase):
         self.assertEqual(cleaner.results.report_errors, [])
 
     def test_cleaned_nodes_are_skipped_by_name_only(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         outer = self._collect_dir(workdir, nodes=self.NODES[:1])
         # a file whose name merely starts as a node's tarball does
-        with open(join(outer, 'sosreport-notes.txt'), 'w',
-                  encoding='utf-8') as f:
-            f.write('ask acidburn.example.com about 10.0.0.2\n')
+        _write_tree(outer, {'sosreport-notes.txt': 'ask acidburn.example.com '
+                                                   'about 10.0.0.2\n'})
         cleaner = self._clean(workdir, outer)
         _, written = cleaner.execute()
         cleaner.finalize()
         self.assertEqual(cleaner.left_out, [])
         self.assertEqual(cleaner.nested_archive.cleaned_archives,
                          {os.path.basename(written[0])})
-        with open(join(outer, 'sosreport-notes.txt'),
-                  encoding='utf-8') as f:
-            notes = f.read()
+        notes = _content(join(outer, 'sosreport-notes.txt'))
         self.assertNotIn('acidburn', notes)
         self.assertNotIn('10.0.0.2', notes)
 
     def test_report_tree_inside_a_data_directory_is_cleaned(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         data = join(workdir, 'cases')
-        os.makedirs(join(data, 'sosreport-joey/etc'))
-        with open(join(data, 'sosreport-joey/etc/motd'), 'w',
-                  encoding='utf-8') as f:
-            f.write('welcome to 10.0.0.9\n')
+        _write_tree(data, {'sosreport-joey/etc/motd': 'welcome to 10.0.0.9\n'})
         cleaner = self._clean(workdir, data)
         cleaner.execute()
         cleaner.finalize()
@@ -518,14 +483,14 @@ class NestedArchiveTests(unittest.TestCase):
             self.assertNotIn('10.0.0.9', f.read())
 
     def test_archive_type_comes_from_the_target_itself(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         # a collect tarball kept under a directory named like a report
         cases = join(workdir, 'sosreport-cases')
         os.makedirs(cases)
         outer = self._collect_dir(cases, nodes=self.NODES[:1])
         tarball = f"{outer}.tar.xz"
         shutil.copytree(outer, join(workdir, 'extracted'))
-        self._tar(outer, tarball)
+        _pack(outer, tarball)
         self.assertFalse(SoSReportArchive.check_is_type(tarball))
         self.assertTrue(SoSCollectorArchive.check_is_type(tarball))
         cleaner = self._clean(workdir, tarball)
@@ -549,19 +514,13 @@ class NestedArchiveTests(unittest.TestCase):
                 self._repacked_cleaned(nodes)
 
     def _repacked_cleaned(self, nodes):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         named = join(workdir, 'sos-collector-plague-2021-08-03-kfjrw')
         os.rename(self._collect_dir(workdir, nodes), named)
         target = f"{named}.tar.xz"
-        self._tar(named, target)
-        cleaner = self._clean(workdir, target, encrypt=False,
-                              encrypt_key=None, encrypt_pass=None,
-                              compression_type='xz', threads=1, verbosity=0)
-        # as sos clean runs it
-        cleaner.in_place = False
-        cleaner.from_cmdline = False
-        cleaner.opts.target = target
-        cleaner.sysroot = '/'
+        _pack(named, target)
+        cleaner = _as_sos_clean(
+            self._clean(workdir, target, compression_type='xz'), target)
         cleaner.sos_log_file = io.StringIO(
             'Obfuscating sosreport-plague at 10.0.0.4\n'
             'Obfuscation completed\n')
@@ -613,11 +572,6 @@ class NodePipelineTests(unittest.TestCase):
     # for what does not take them all: two cleaned at a time, and the next
     FEW = NODES[:3]
 
-    def _workdir(self):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
-        return workdir
-
     def _collect_dir(self, workdir, nodes=NODES, big=False):
         """An extracted sos collect tarball. Every node's log names the
         other nodes, and addresses of its own that no other file has; if
@@ -643,16 +597,9 @@ class NodePipelineTests(unittest.TestCase):
                 after = nodes[(number + 1) % len(nodes)]
                 files[f"var/log/remote/{after}.example.com"] = \
                     files['var/log/messages']
-            for name, content in files.items():
-                os.makedirs(os.path.dirname(join(root, name)),
-                            exist_ok=True)
-                with open(join(root, name), 'w', encoding='utf-8') as f:
-                    f.write(content)
-            with tarfile.open(join(outer, f"sosreport-{node}.tar.xz"),
-                              'w:xz') as tar:
-                tar.add(root, arcname=f"sosreport-{node}",
-                        filter=_by_root)
-            shutil.rmtree(root)
+            _write_tree(root, files)
+            _pack(root, join(outer, f"sosreport-{node}.tar.xz"),
+                  tar_filter=_by_root)
         with open(join(outer, 'sos_logs/sos.log'), 'w',
                   encoding='utf-8') as f:
             f.write(f"last of all {nodes[-1]}.example.com at "
@@ -688,7 +635,7 @@ class NodePipelineTests(unittest.TestCase):
 
     def test_pass_one_starts_with_the_maps_as_they_are(self):
         # as for one report, see DryRunTests
-        workdir = self._workdir()
+        workdir = _workdir(self)
         cleaner = self._cleaner(workdir, nodes=self.FEW)
         with open(join(cleaner.opts.target, 'sos_logs/sos.log'), 'a',
                   encoding='utf-8') as f:
@@ -707,7 +654,7 @@ class NodePipelineTests(unittest.TestCase):
         for name, opts in (('apart', {'no_overlap': True}),
                            ('overlapped', {}),
                            ('one worker', {'jobs': 1})):
-            cleaner = self._cleaner(self._workdir(), **opts)
+            cleaner = self._cleaner(_workdir(self), **opts)
             piped = mock.Mock(wraps=ArchivePipeline.run)
             # how many nodes were read as each was started in pass one
             reading = []
@@ -755,7 +702,7 @@ class NodePipelineTests(unittest.TestCase):
     def test_large_files_of_nodes_are_scanned_and_cleaned_in_parts(self):
         runs = {}
         for limit in (None, 512):
-            workdir = self._workdir()
+            workdir = _workdir(self)
             cleaner = self._cleaner(workdir, self.FEW, big=True)
             noted = join(workdir, 'parts')
             with contextlib.ExitStack() as stack:
@@ -779,8 +726,7 @@ class NodePipelineTests(unittest.TestCase):
                 self._members(tarballs),)
             took = set()
             if os.path.exists(noted):
-                with open(noted, encoding='utf-8') as f:
-                    took = set(f.read().split())
+                took = set(_content(noted).split())
             self.assertEqual(took, {'scan_part', 'obfuscate_part',
                                     'part_count'} if limit else set())
         self.assertEqual(runs[512], runs[None])
@@ -804,7 +750,7 @@ class NodePipelineTests(unittest.TestCase):
         return members
 
     def test_nodes_with_one_top_directory_keep_their_own_files(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         cleaner = self._cleaner(workdir)
         outer = cleaner.opts.target
         for tarball in os.listdir(outer):
@@ -842,7 +788,7 @@ class NodePipelineTests(unittest.TestCase):
     def test_no_walk_of_a_collect_cleaned_in_place_enters_the_scratch(self):
         # sos collect --clean cleans its own directory, which holds the
         # cleaner's scratch, in place
-        workdir = self._workdir()
+        workdir = _workdir(self)
         for name in ('etc/hosts', 'cleaner/scan-x/0/sosreport-a/messages',
                      'cleaner/scan-x/parts/x'):
             os.makedirs(os.path.dirname(join(workdir, name)), exist_ok=True)
@@ -861,13 +807,13 @@ class NodePipelineTests(unittest.TestCase):
                 self.assertEqual(sorted(walked),
                                  [workdir, join(workdir, 'etc')])
         # elsewhere a directory of that name is the archive's
-        tmpdir = self._workdir()
+        tmpdir = _workdir(self)
         archive = DataDirArchive(workdir, tmpdir, False, 'obfuscate')
         archive.extract()
         self.assertEqual(len(list(archive.get_files())), 3)
 
     def test_a_nodes_fifos_have_their_names_scanned(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         cleaner = self._cleaner(workdir, self.FEW)
         outer = cleaner.opts.target
         with tarfile.open(join(outer, 'sosreport-cereal.tar.xz'),
@@ -911,7 +857,7 @@ class NodePipelineTests(unittest.TestCase):
             f.write(data)
 
     def test_a_damaged_node_is_left_out(self):
-        cleaner = self._cleaner(self._workdir(), self.FEW)
+        cleaner = self._cleaner(_workdir(self), self.FEW)
         self._damage(cleaner, 'cereal')
         with self.assertLogs('sos_ui', level='INFO') as logs:
             _, tarballs = cleaner.execute()
@@ -922,7 +868,7 @@ class NodePipelineTests(unittest.TestCase):
         self._no_children_left()
 
     def test_a_node_given_up_mid_member_stops_no_other_node(self):
-        cleaner = self._cleaner(self._workdir(), self.FEW, no_overlap=True)
+        cleaner = self._cleaner(_workdir(self), self.FEW, no_overlap=True)
         write = sos.cleaner.engine.collect._write
 
         def cut_short(tar, member, path):
@@ -930,20 +876,13 @@ class NodePipelineTests(unittest.TestCase):
                 raise tarfile.ReadError('unexpected end of data')
             return write(tar, member, path)
 
-        def stuck(*_):
-            raise AssertionError('the next node was never read')
-
         # a node whose reader stopped with a file in hand kept its slot,
         # and --no-overlap then waited for it for good
-        previous = signal.signal(signal.SIGALRM, stuck)
-        self.addCleanup(signal.signal, signal.SIGALRM, previous)
-        self.addCleanup(signal.alarm, 0)
-        signal.alarm(120)
+        _stop_after(self, 120, 'the next node was never read')
         with mock.patch.object(sos.cleaner.engine.collect, '_write',
                                cut_short), \
                 self.assertLogs('sos_ui', level='INFO') as logs:
             _, tarballs = cleaner.execute()
-        signal.alarm(0)
         cleaner.finalize()
         self.assertEqual(cleaner.left_out, ['sosreport-cereal.tar.xz'])
         self.assertEqual(len(tarballs), len(self.FEW) - 1)
@@ -979,7 +918,7 @@ class NodePipelineTests(unittest.TestCase):
 
         for name, patched in (('FileEngine.scan_arc_file', killed),
                               ('collect.scan_worker', gone)):
-            cleaner = self._cleaner(self._workdir(), self.FEW)
+            cleaner = self._cleaner(_workdir(self), self.FEW)
             with self.subTest(name=name), \
                     mock.patch(f"sos.cleaner.engine.{name}", patched):
                 with self.assertRaises(CleanerFatalError) as err:
@@ -991,7 +930,7 @@ class NodePipelineTests(unittest.TestCase):
             self._no_children_left()
 
     def test_a_node_whose_reader_is_killed_stops_no_other_node(self):
-        cleaner = self._cleaner(self._workdir(), self.FEW, no_overlap=True)
+        cleaner = self._cleaner(_workdir(self), self.FEW, no_overlap=True)
         write = sos.cleaner.engine.collect._write
 
         def killed(tar, member, path):
@@ -1001,17 +940,10 @@ class NodePipelineTests(unittest.TestCase):
                 os._exit(9)
             return write(tar, member, path)
 
-        def stuck(*_):
-            raise AssertionError('the next node was never read')
-
-        previous = signal.signal(signal.SIGALRM, stuck)
-        self.addCleanup(signal.signal, signal.SIGALRM, previous)
-        self.addCleanup(signal.alarm, 0)
-        signal.alarm(300)
+        _stop_after(self, 300, 'the next node was never read')
         with mock.patch.object(sos.cleaner.engine.collect, '_write', killed), \
                 self.assertLogs('sos_ui', level='INFO'):
             _, tarballs = cleaner.execute()
-        signal.alarm(0)
         cleaner.finalize()
         self.assertEqual(cleaner.left_out, ['sosreport-cereal.tar.xz'])
         self.assertEqual(len(tarballs), len(self.FEW) - 1)
@@ -1023,7 +955,7 @@ class NodePipelineTests(unittest.TestCase):
         # no node is extracted: the stream alone can tell
         with mock.patch.object(SoSCleaner, 'dry_run', return_value=True,
                                new_callable=mock.PropertyMock):
-            cleaner = self._cleaner(self._workdir(), self.FEW)
+            cleaner = self._cleaner(_workdir(self), self.FEW)
             self._damage(cleaner, 'joey')
             with self.assertLogs('sos_ui', level='INFO') as logs, \
                     self.assertRaises(SystemExit) as stop:
@@ -1038,7 +970,7 @@ class NodePipelineTests(unittest.TestCase):
     def test_two_nodes_extracted_and_jobs_workers_at_most(self):
         for jobs in (1, 3):
             with self.subTest(jobs=jobs):
-                cleaner = self._cleaner(self._workdir(), jobs=jobs)
+                cleaner = self._cleaner(_workdir(self), jobs=jobs)
                 seen = {'nodes': 0, 'workers': 0, 'pools': 0}
 
                 def look(pipeline, seen=seen, cleaner=cleaner):
@@ -1092,7 +1024,7 @@ class NodePipelineTests(unittest.TestCase):
             data[-12 - size:-12], 1)[0]
 
     def test_nodes_are_packed_in_blocks_on_as_many_threads_as_jobs(self):
-        cleaner = self._cleaner(self._workdir(), self.FEW, no_overlap=True)
+        cleaner = self._cleaner(_workdir(self), self.FEW, no_overlap=True)
         packs = []
 
         class NotingStep(Step):
@@ -1113,7 +1045,7 @@ class NodePipelineTests(unittest.TestCase):
         self._no_children_left()
 
     def test_a_file_that_cannot_be_copied_into_the_collect_is_fatal(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         cleaner = self._cleaner(workdir, compression_type='auto')
         cleaner.results.completed_reports = []
         collect = join(workdir, 'sos-collector-cleanertest')
@@ -1148,7 +1080,7 @@ class NodePipelineTests(unittest.TestCase):
 
     def test_a_collect_archive_that_cannot_be_written_is_fatal(self):
         for target_is_tarball in (False, True):
-            workdir = self._workdir()
+            workdir = _workdir(self)
             cleaner = self._cleaner(workdir, compression_type='auto')
             cleaner.results.completed_reports = []
             collect = join(workdir, 'sos-collector-cleanertest')
@@ -1208,7 +1140,7 @@ class NodePipelineTests(unittest.TestCase):
                 self._left_out(opts)
 
     def _left_out(self, opts):
-        cleaner = self._cleaner(self._workdir(), **opts)
+        cleaner = self._cleaner(_workdir(self), **opts)
         extract = sos.cleaner.engine.pipeline.extract_archive
         compress = SoSReportArchive.compress
 
@@ -1266,7 +1198,7 @@ class NodePipelineTests(unittest.TestCase):
 
         for step, opts in (('extract', {}), ('pack', {}),
                            ('pack', {'no_overlap': True})):
-            cleaner = self._cleaner(self._workdir(), self.FEW, **opts)
+            cleaner = self._cleaner(_workdir(self), self.FEW, **opts)
             with self.subTest(step=step, **opts), \
                     self._extracting(full(extract) if step == 'extract'
                                      else extract), \
@@ -1286,7 +1218,7 @@ class NodePipelineTests(unittest.TestCase):
             self._no_children_left()
 
     def test_what_an_extraction_logs_is_logged_by_the_parent(self):
-        cleaner = self._cleaner(self._workdir(), self.FEW)
+        cleaner = self._cleaner(_workdir(self), self.FEW)
         text = 'mess with the best, hack'
         events = []
         heard = logging.Handler()
@@ -1318,13 +1250,7 @@ class NodePipelineTests(unittest.TestCase):
             self.assertEqual(events[place - 1], 'hide')
 
     def test_failed_worker_stops_every_child(self):
-        def stuck(*_):
-            raise AssertionError('a worker that is gone was waited for')
-
-        previous = signal.signal(signal.SIGALRM, stuck)
-        self.addCleanup(signal.signal, signal.SIGALRM, previous)
-        self.addCleanup(signal.alarm, 0)
-        signal.alarm(120)
+        _stop_after(self, 120, 'a worker that is gone was waited for')
         for effect, said, jobs in (
                 (CleanerFatalError('gone'), 'workers failed on sosreport-', 3),
                 (OSError(27, 'File too large'), 'File too large', 3),
@@ -1333,7 +1259,7 @@ class NodePipelineTests(unittest.TestCase):
                 (SystemExit(0), '1 of 1 workers stopped before finishing',
                  1)):
             with self.subTest(said=said):
-                cleaner = self._cleaner(self._workdir(), self.FEW, jobs=jobs)
+                cleaner = self._cleaner(_workdir(self), self.FEW, jobs=jobs)
                 started = mock.Mock(wraps=Children.start_worker)
                 with mock.patch.object(FileEngine,
                                        'obfuscate_arc_file',
@@ -1355,24 +1281,15 @@ class NodePipelineTests(unittest.TestCase):
                 self._no_children_left()
 
     def test_a_node_not_put_in_place_is_still_there_as_collected(self):
-        this_process = os.getpid()
-        # pylint: disable=protected-access
-        really_exit = os._exit
         copy2 = shutil.copy2
         replace = os.replace
-
-        def leave(status):
-            # a worker forked with this patch in place exits for real
-            if os.getpid() != this_process:
-                really_exit(status)
-            raise SystemExit(status)
 
         for stop, status in (
                 (OSError(errno.ENOSPC, os.strerror(errno.ENOSPC)),
                  EXIT_FAILED),
                 (KeyboardInterrupt(), 130)):
             with self.subTest(stop=type(stop).__name__):
-                cleaner = self._cleaner(self._workdir(), self.FEW)
+                cleaner = self._cleaner(_workdir(self), self.FEW)
                 cleaner.in_place = False
                 collect = cleaner.opts.target
                 copied = []
@@ -1396,8 +1313,7 @@ class NodePipelineTests(unittest.TestCase):
 
                 with mock.patch('sos.cleaner.shutil.copy2', copy), \
                         mock.patch('sos.cleaner.os.replace', across), \
-                        mock.patch('sos.cleaner.os._exit',
-                                   side_effect=leave) as _exit, \
+                        _leaving() as _exit, \
                         mock.patch.object(cleaner, '_exit',
                                           side_effect=SystemExit) as fail, \
                         self.assertLogs('sos_ui', level='ERROR') as logs:
@@ -1427,22 +1343,13 @@ class NodePipelineTests(unittest.TestCase):
                     self.assertTrue(os.path.isfile(copy_left), copy_left)
 
     def test_cancel_stops_every_child(self):
-        cleaner = self._cleaner(self._workdir())
+        cleaner = self._cleaner(_workdir(self))
         children = []
-        this_process = os.getpid()
-        # pylint: disable=protected-access
-        really_exit = os._exit
 
         # pylint: disable-next=unused-argument
         def interrupted(pipeline, *_):
             children.extend(multiprocessing.active_children())
             raise KeyboardInterrupt
-
-        def leave(status):
-            # a child forked with this patch in place has to exit for real
-            if os.getpid() != this_process:
-                really_exit(status)
-            raise SystemExit(status)
 
         def slow_for_one(path, tmpdir):
             # still being extracted when the first node's extraction is
@@ -1454,8 +1361,7 @@ class NodePipelineTests(unittest.TestCase):
         with mock.patch.object(ArchivePipeline, '_take', interrupted), \
                 mock.patch('sos.cleaner.engine.pipeline.extract_archive',
                            slow_for_one), \
-                mock.patch('sos.cleaner.os._exit',
-                           side_effect=leave) as _exit, \
+                _leaving() as _exit, \
                 self.assertLogs('sos_ui', level='ERROR'):
             with self.assertRaises(SystemExit):
                 cleaner.execute()

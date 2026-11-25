@@ -7,7 +7,6 @@
 # See the LICENSE file in the source distribution for further information.
 
 import os
-import shutil
 import tarfile
 import tempfile
 import threading
@@ -28,9 +27,11 @@ from sos.cleaner.preppers.usernames import UsernamePrepper
 from sos.cleaner.archives.sos import SoSReportArchive
 from sos.cleaner.engine.prep import Prepping, get_preppers, prep_material
 from sos.options import SoSOptions
-from tests.unittests.cleaner_tests.cleaner_utils import (_globbed,
+from tests.unittests.cleaner_tests.cleaner_utils import (_clean_in_place,
+                                                         _globbed,
                                                          _in_place_cleaner,
-                                                         _write_tree)
+                                                         _stub_report,
+                                                         _workdir, _write_tree)
 
 
 class PrepperTests(unittest.TestCase):
@@ -86,19 +87,10 @@ class PrepperTests(unittest.TestCase):
         self.assertIn('shortonly', items,
                       'Short-name-only /etc/hosts entry must be in items')
 
-    @staticmethod
-    def _report(files, is_sos=True, is_insights=False):
-        """A stand-in for a report archive holding ``files``."""
-        return mock.Mock(spec_set=('is_sos', 'is_insights',
-                                   'get_file_content', 'glob_files'),
-                         is_sos=is_sos, is_insights=is_insights,
-                         get_file_content=lambda path: files.get(path, ''),
-                         glob_files=lambda pattern: _globbed(files, pattern))
-
     def _host_items(self, files, **kwargs):
         prepper = HostnamePrepper(SoSOptions(domains=[]))
         return prepper, prepper.get_items_for_map(
-            'hostname', self._report(files, **kwargs))
+            'hostname', _stub_report(files, **kwargs))
 
     def test_own_name_is_not_what_a_failed_command_printed(self):
         prepper, items = self._host_items({
@@ -341,44 +333,23 @@ class PrepperTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             prep_material([hosts], StubArchive(), prepper)
 
+    NAMED = {'etc/hostname': 'gibson.ellingson.com\n',
+             'var/log/messages': 'connect to gibson.ellingson.com\n',
+             'sos_logs/sos.log': 'quiet\n'}
+
     def test_a_renamed_parser_is_still_prepped(self):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
         with mock.patch.object(SoSHostnameParser, 'name',
                                'Host Name Parser'):
-            cleaner, _ = _in_place_cleaner(self, workdir, start=False,
-                                           quiet=True, jobs=1)
-            target = join(workdir, 'target')
-            _write_tree(target, {
-                'etc/hostname': 'gibson.ellingson.com\n',
-                'var/log/messages': 'connect to gibson.ellingson.com\n',
-                'sos_logs/sos.log': 'quiet\n'})
-            cleaner.set_target_path(target)
-            cleaner.execute()
-            cleaner.finalize()
-        with open(join(target, 'var/log/messages'), encoding='utf-8') as f:
-            self.assertEqual(f.read(), 'connect to '
-                             'host0.obfuscateddomain0.com\n')
+            _, _, cleaned = _clean_in_place(self, self.NAMED, jobs=1)
+        self.assertEqual(cleaned['var/log/messages'],
+                         'connect to host0.obfuscateddomain0.com\n')
 
     def test_a_kind_a_disabled_parser_has_is_no_error(self):
         # the usernames prepper keeps the accounts' names whatever runs
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
-        cleaner, _ = _in_place_cleaner(self, workdir, start=False,
-                                       quiet=True, jobs=1,
-                                       disable_parsers=['username'])
-        self.assertNotIn('username_map', {parser.map_file_key
-                                          for parser in cleaner.parsers})
-        target = join(workdir, 'target')
-        _write_tree(target, {
-            'etc/hostname': 'gibson.ellingson.com\n',
-            'var/log/messages': 'connect to gibson.ellingson.com\n',
-            'sos_logs/sos.log': 'quiet\n'})
-        cleaner.set_target_path(target)
-        cleaner.execute()
-        cleaner.finalize()
-        with open(join(target, 'var/log/messages'), encoding='utf-8') as f:
-            self.assertNotIn('gibson', f.read())
+        _, parsers, cleaned = _clean_in_place(self, self.NAMED, jobs=1,
+                                              disable_parsers=['username'])
+        self.assertNotIn('username_map', parsers)
+        self.assertNotIn('gibson', cleaned['var/log/messages'])
 
     def test_local_hostname_seeded_first(self):
         """The report's own hostname is host0 and its domain is
@@ -1036,8 +1007,7 @@ class PrepperTests(unittest.TestCase):
                 self.assertEqual(prepper.get_audit_items(record), names)
 
     def test_an_audit_log_gives_the_names_of_its_enriched_records(self):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
+        workdir = _workdir(self)
         cleaner, parsers = _in_place_cleaner(self, workdir, quiet=True)
         prepper = [prepper for prepper in get_preppers(cleaner.opts)
                    if prepper.name == 'username'][0]
@@ -1186,10 +1156,7 @@ class PrepSourceReadingTests(unittest.TestCase):
     def test_drop_ins_are_read_from_a_node_left_packed(self):
         with tempfile.TemporaryDirectory() as workdir:
             root = join(workdir, 'sosreport-gibson')
-            for name, content in self.DROP_INS.items():
-                os.makedirs(os.path.dirname(join(root, name)), exist_ok=True)
-                with open(join(root, name), 'w', encoding='utf-8') as f:
-                    f.write(content)
+            _write_tree(root, self.DROP_INS)
             tarball = join(workdir, 'sosreport-gibson.tar')
             with tarfile.open(tarball, 'w') as tar:
                 tar.add(root, arcname='sosreport-gibson')
@@ -1217,7 +1184,7 @@ class PrepSourceReadingTests(unittest.TestCase):
 
     def test_full_names_from_last_are_usernames(self):
         prepper = UsernamePrepper(SoSOptions(usernames=[]))
-        items = prepper.get_items_for_map('username', PrepperTests._report({
+        items = prepper.get_items_for_map('username', _stub_report({
             'sos_commands/login/last_-F_-w':
                 'cerealkiller pts/0  10.0.0.5  Sun Nov 15 10:01:02 2026'
                 '   still logged in\n',
@@ -1231,7 +1198,7 @@ class PrepSourceReadingTests(unittest.TestCase):
     def test_a_session_last_names_no_user_for_is_no_name(self):
         line = ':0  :0  Sun Nov 15 10:01 - 10:02  (00:01)'
         prepper = UsernamePrepper(SoSOptions(usernames=[]))
-        items = prepper.get_items_for_map('username', PrepperTests._report({
+        items = prepper.get_items_for_map('username', _stub_report({
             'sos_commands/login/last': f"(unknown {line}\nzerocool {line}\n",
             'sos_commands/login/last_-F': f"(unknown {line}\n",
         }))
@@ -1240,7 +1207,7 @@ class PrepSourceReadingTests(unittest.TestCase):
     def test_a_name_older_last_cuts_short_is_the_cut_form_of_its_name(self):
         line = 'pts/0  10.0.0.5  Sun Nov 15 10:01:02 2026   still logged in'
         prepper = UsernamePrepper(SoSOptions(usernames=[]))
-        items = prepper.get_items_for_map('username', PrepperTests._report({
+        items = prepper.get_items_for_map('username', _stub_report({
             'sos_commands/login/last': ''.join(
                 f"{name} {line}\n" for name in (
                     'security', 'rgoodfel', 'cerealki', 'database',
@@ -1278,7 +1245,7 @@ class PrepSourceReadingTests(unittest.TestCase):
         # local account
         line = 'pts/0  10.0.0.5  Sun Nov 15 10:01:02 2026   still logged in'
         prepper = UsernamePrepper(SoSOptions(usernames=[]))
-        items = prepper.get_items_for_map('username', PrepperTests._report({
+        items = prepper.get_items_for_map('username', _stub_report({
             'sos_commands/login/last_-F': f"rgoodfel {line}\n",
             'sos_commands/login/lastlog_-u_1000-60000':
                 'rgoodfel-adm pts/0\n',
@@ -1301,7 +1268,7 @@ class PrepSourceReadingTests(unittest.TestCase):
     def test_a_cut_name_that_names_a_plugin_or_module_is_a_word(self):
         line = 'pts/0  10.0.0.5  Sun Nov 15 10:01:02 2026   still logged in'
         prepper = UsernamePrepper(SoSOptions(usernames=[]))
-        items = prepper.get_items_for_map('username', PrepperTests._report({
+        items = prepper.get_items_for_map('username', _stub_report({
             'sos_commands/login/last_-F': ''.join(
                 f"{name} {line}\n" for name in (
                     'watchdog', 'thinkpad', 'database')),
@@ -1431,8 +1398,7 @@ class PrepSourceReadingTests(unittest.TestCase):
         # of three letters, and of two, as a country's code is
         for one in ('lan', 'io'):
             with self.subTest(domain=one):
-                workdir = tempfile.mkdtemp()
-                self.addCleanup(shutil.rmtree, workdir)
+                workdir = _workdir(self)
                 root = self._report(workdir)
                 for name, content in (
                         ('etc/resolv.conf',
@@ -1479,11 +1445,11 @@ class PrepSourceReadingTests(unittest.TestCase):
                                   str(err.exception))
 
     def test_listed_values_are_taken_without_the_space_around_them(self):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
         # as --keywords 'gibson, plague' and sos.conf's lists give them
-        cleaner, parsers = _in_place_cleaner(
-            self, workdir, start=False, quiet=True,
+        cleaner, parsers, cleaned = _clean_in_place(
+            self, {'var/log/messages': 'plague at /home/kate on '
+                                       'www.razor.example\n',
+                   'sos_logs/sos.log': 'quiet\n'},
             keywords=['gibson', ' plague', ' '],
             usernames=['dade', ' kate '],
             domains=[' ellingson.example', '.razor.example',
@@ -1493,16 +1459,7 @@ class PrepSourceReadingTests(unittest.TestCase):
         self.assertEqual(cleaner.opts.domains, ['ellingson.example',
                                                 'razor.example',
                                                 'initech.example'])
-        target = join(workdir, 'target')
-        _write_tree(target, {
-            'var/log/messages': 'plague at /home/kate on '
-                                'www.razor.example\n',
-            'sos_logs/sos.log': 'quiet\n'})
-        cleaner.set_target_path(target)
-        cleaner.execute()
-        cleaner.finalize()
-        with open(join(target, 'var/log/messages'), encoding='utf-8') as f:
-            line = f.read()
+        line = cleaned['var/log/messages']
         for map_key, item in (('keyword_map', 'plague'),
                               ('username_map', 'kate'),
                               ('hostname_map', 'www.razor.example')):

@@ -38,10 +38,12 @@ from sos.cleaner.preppers.ip import IPPrepper
 from sos.cleaner.archives.sos import SoSReportArchive
 from sos.cleaner.engine.rounds import AllocationRounds
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
-                                                         _commit,
+                                                         _clean_in_place,
+                                                         _commit, _content,
                                                          _deny_creating,
                                                          _in_place_cleaner,
-                                                         _write_tree)
+                                                         _stub_report,
+                                                         _workdir, _write_tree)
 
 
 class AllocationRoundTests(_ArchiveFixture, unittest.TestCase):
@@ -181,12 +183,7 @@ class AllocationRoundTests(_ArchiveFixture, unittest.TestCase):
                  'etc/chrony.conf': 'allow 10.77.5.0/25\n',
                  'sos_commands/networking/ip_route':
                  'default via 10.77.5.1 dev eth0\n'}
-        archive = mock.Mock(
-            spec_set=('is_sos', 'is_insights', 'get_file_content',
-                      'engine', 'ui_name', 'archive_name'),
-            is_sos=True, is_insights=False, ui_name='sosreport-gibson',
-            archive_name='sosreport-gibson',
-            get_file_content=lambda name: files.get(name, ''))
+        archive = _stub_report(files)
         workdir, root = self._fixture(files)
         cleaner = self._cleaner(workdir, start=True)
         self.addCleanup(cleaner.finalize)
@@ -195,14 +192,14 @@ class AllocationRoundTests(_ArchiveFixture, unittest.TestCase):
                   for p in cleaner.parsers}['ip_map']
         self.assertEqual(ip_map.dataset, {})
         cleaner.generate_parser_item_regexes()
-        _ArchiveFixture._clean_with(cleaner, root)
+        self._clean_with(cleaner, root)
         eth0 = ip_interface(ip_map.get('10.77.5.200/24')).network
         gateway = ip_map.get('10.77.5.1')
         self.assertIn(ip_address(gateway), eth0)
         self.assertTrue(ip_network(ip_map.get('10.77.5.0/25')).subnet_of(
             eth0))
-        self.assertEqual(_ArchiveFixture._read(
-            join(root, 'sos_commands/networking/ip_route')),
+        self.assertEqual(
+            _content(join(root, 'sos_commands/networking/ip_route')),
             f"default via {gateway} dev eth0\n")
 
     def test_a_subnet_takes_the_block_of_its_preloaded_hosts(self):
@@ -323,13 +320,6 @@ class LockedRoundTests(unittest.TestCase):
     mapping file's lock and first takes in what other runs committed, so
     runs sharing the file never give one value to two items."""
 
-    def _workdir(self):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
-        return workdir
-
-    _write = staticmethod(_write_tree)
-
     @staticmethod
     def _entries(path):
         with open(path, encoding='utf-8') as mf:
@@ -349,13 +339,12 @@ class LockedRoundTests(unittest.TestCase):
             os.close(fd)
 
     def test_nothing_is_written_once_the_rounds_stop(self):
-        cleaner, parsers = _in_place_cleaner(self, self._workdir())
+        cleaner, parsers = _in_place_cleaner(self, _workdir(self))
         addresses = parsers['ip_map'].mapping
         path = cleaner.opts.map_file
         with cleaner.rounds.locked():
             addresses.get('10.1.1.1')
-        with open(path, encoding='utf-8') as mf:
-            written = mf.read()
+        written = _content(path)
         # a round a call outside late() opened, open when they stop
         addresses.get('10.2.2.2')
         self.assertFalse(self._lock_free(path))
@@ -374,11 +363,10 @@ class LockedRoundTests(unittest.TestCase):
                             ('10.5.5.5', joey)):
             self.assertNotEqual(value, item)
         cleaner.rounds.close()
-        with open(path, encoding='utf-8') as mf:
-            self.assertEqual(mf.read(), written)
+        self.assertEqual(_content(path), written)
 
     def test_a_domain_another_run_commits_meanwhile_names_no_host(self):
-        cleaner, parsers = _in_place_cleaner(self, self._workdir())
+        cleaner, parsers = _in_place_cleaner(self, _workdir(self))
         names = parsers['hostname_map']
         mapping = names.mapping
         with cleaner.rounds.locked():
@@ -420,7 +408,7 @@ class LockedRoundTests(unittest.TestCase):
         self.assertEqual(len(mapping.domains_after('ellingson.')), 2)
 
     def test_a_round_takes_in_what_another_run_committed(self):
-        cleaner, parsers = _in_place_cleaner(self, self._workdir())
+        cleaner, parsers = _in_place_cleaner(self, _workdir(self))
         addresses = parsers['ip_map'].mapping
         path = cleaner.opts.map_file
         with cleaner.rounds.locked():
@@ -439,7 +427,7 @@ class LockedRoundTests(unittest.TestCase):
                          {'10.1.1.1', '10.1.1.2', '10.1.1.3'})
 
     def test_a_domain_committed_before_pass_one_names_hosts(self):
-        cleaner, parsers = _in_place_cleaner(self, self._workdir())
+        cleaner, parsers = _in_place_cleaner(self, _workdir(self))
         mapping = parsers['hostname_map'].mapping
         other = SoSHostnameMap()
         other.add_domain('initech.com')
@@ -467,7 +455,7 @@ class LockedRoundTests(unittest.TestCase):
             mapping.thaw()
 
     def test_a_section_another_release_rewrote_meanwhile_is_backed_up(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         path = join(workdir, 'shared', 'mapping')
         os.makedirs(os.path.dirname(path))
         # backed up once at start-up already, for a section of its own
@@ -526,7 +514,7 @@ class LockedRoundTests(unittest.TestCase):
         )
         for case, content, failing, said in cases:
             with self.subTest(case=case):
-                workdir = self._workdir()
+                workdir = _workdir(self)
                 shared = join(workdir, 'shared_mapping')
                 with open(shared, 'w', encoding='utf-8') as mf:
                     mf.write(content)
@@ -552,13 +540,12 @@ class LockedRoundTests(unittest.TestCase):
                 messages = [r.getMessage() for r in records]
                 self.assertEqual(len(messages), 1, messages)
                 self.assertIn(said, messages[0])
-                with open(shared, encoding='utf-8') as mf:
-                    self.assertEqual(mf.read(), content)
+                self.assertEqual(_content(shared), content)
                 if os.path.exists(f"{shared}.lock"):
                     self.assertTrue(self._lock_free(shared))
 
     def test_fold_in_of_an_unreadable_section_stops_rounds(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         shared = join(workdir, 'shared_mapping')
         cleaner, parsers = _in_place_cleaner(self, workdir, map_file=shared)
         with cleaner.rounds.locked():
@@ -595,7 +582,7 @@ class LockedRoundTests(unittest.TestCase):
             fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_a_section_with_an_unreadable_entry_is_replaced_once(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         shared = join(workdir, 'shared_mapping')
         # as edited by hand before this run
         maps = {
@@ -626,7 +613,7 @@ class LockedRoundTests(unittest.TestCase):
             len([f for f in os.listdir(workdir) if f.endswith('.bak')]), 1)
 
     def test_fold_in_keeps_values_this_run_gave_out(self):
-        cleaner, parsers = _in_place_cleaner(self, self._workdir(),
+        cleaner, parsers = _in_place_cleaner(self, _workdir(self),
                                              no_update=True)
         words = parsers['keyword_map'].mapping
         mine = words.get('ellingson')
@@ -666,14 +653,14 @@ class LockedRoundTests(unittest.TestCase):
         cleaner.finalize()
 
     def test_concurrent_runs_never_share_a_value(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         shared = join(workdir, 'shared', 'mapping')
         runs = {
             'zero': ('10.0.0.2 zerocool.example.com\n', '52:54:00:00:00:0a'),
             'acid': ('10.0.0.3 acidburn.example.com\n', '52:54:00:00:00:0b'),
         }
         for name, (host, mac) in runs.items():
-            self._write(join(workdir, name, 'target'), {
+            _write_tree(join(workdir, name, 'target'), {
                 'etc/hosts': '10.0.0.1 gibson.example.com\n' + host,
                 'ip_addr': f"link/ether {mac} brd\n"})
         events = (multiprocessing.Event(), multiprocessing.Event())
@@ -715,7 +702,7 @@ class LockedRoundTests(unittest.TestCase):
         parsers['hostname_map'].mapping.add('example.com')
         cleaner.start_allocation()
         root = join(workdir, 'report')
-        self._write(root, {'sos_logs/sos.log':
+        _write_tree(root, {'sos_logs/sos.log':
                            'connected to acidburn.example.com\n'})
         cleaner.main_archive = DataDirArchive(root, cleaner.tmpdir, False,
                                               'keep')
@@ -724,7 +711,7 @@ class LockedRoundTests(unittest.TestCase):
         return cleaner, parsers, root
 
     def test_late_call_commits_its_round(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         cleaner, parsers, root = self._late_cleaner(workdir)
         lock_path = f"{cleaner.opts.map_file}.lock"
         with mock.patch.object(MapFile, 'lock', autospec=True,
@@ -753,7 +740,7 @@ class LockedRoundTests(unittest.TestCase):
             hosts['gibson.example.com'])
 
     def test_an_fqdn_brings_its_domain_and_short_name_in_one_round(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         cleaner, parsers = _in_place_cleaner(self, workdir, start=False)
         hosts = parsers['hostname_map'].mapping
         hosts.add('example.com')
@@ -775,10 +762,10 @@ class LockedRoundTests(unittest.TestCase):
             self.assertEqual(on_disk[item], value)
 
     def test_prep_files_are_read_before_the_lock_is_taken(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         cleaner, parsers = _in_place_cleaner(self, workdir, start=False,
                                              quiet=True)
-        self._write(join(workdir, 'target'), {
+        _write_tree(join(workdir, 'target'), {
             'etc/hosts': '10.0.0.1 gibson.ellingson.example gibson\n',
             'sos_commands/host/hostname_-f': 'gibson.ellingson.example\n',
             'var/log/audit/audit.log':
@@ -815,31 +802,22 @@ class LockedRoundTests(unittest.TestCase):
                           json.load(mf)['maps']['username_map']['entries'])
 
     def test_no_update_leaves_an_unloadable_file_alone(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         legacy = json.dumps({'hostname_map': {'plague.ellingson.net': 'h0'}})
         shared = join(workdir, 'legacy_mapping')
         with open(shared, 'w', encoding='utf-8') as mf:
             mf.write(legacy)
-        cleaner, _ = _in_place_cleaner(self, workdir, start=False,
-                                       map_file=shared, no_update=True,
-                                       quiet=True)
-        self._write(join(workdir, 'target'),
-                    {'etc/hosts': '10.0.0.1 phreak\n'})
-        cleaner.set_target_path(join(workdir, 'target'))
-        cleaner.execute()
-        cleaner.finalize()
+        _clean_in_place(self, {'etc/hosts': '10.0.0.1 phreak\n'},
+                        map_file=shared, no_update=True)
         # no backup, however many runs there are, and nothing replaced
-        self.assertEqual([name for name in os.listdir(workdir)
-                          if name.startswith('legacy_mapping')],
-                         ['legacy_mapping'])
-        with open(shared, encoding='utf-8') as mf:
-            self.assertEqual(mf.read(), legacy)
+        self.assertEqual(os.listdir(workdir), ['legacy_mapping'])
+        self.assertEqual(_content(shared), legacy)
 
     def test_no_update_creates_no_lock(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         cleaner, _ = _in_place_cleaner(self, workdir, start=False,
                                        no_update=True, quiet=True)
-        self._write(join(workdir, 'target'),
+        _write_tree(join(workdir, 'target'),
                     {'etc/hosts': '10.0.0.1 phreak\n'})
         cleaner.set_target_path(join(workdir, 'target'))
         cleaner.execute()
@@ -849,12 +827,12 @@ class LockedRoundTests(unittest.TestCase):
 
     @unittest.skipIf(os.getuid() == 0, 'root can write anywhere')
     def test_unwritable_mapping_file_is_left_alone(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         cleaner, _ = _in_place_cleaner(self, workdir, start=False,
                                        quiet=True)
         os.chmod(join(workdir, 'cleaner'), 0o500)
         self.addCleanup(os.chmod, join(workdir, 'cleaner'), 0o700)
-        self._write(join(workdir, 'target'),
+        _write_tree(join(workdir, 'target'),
                     {'etc/hosts': '10.0.0.1 phreak\n'})
         cleaner.set_target_path(join(workdir, 'target'))
         with self.assertLogs('sos', level='ERROR') as logs:
@@ -957,26 +935,14 @@ class RealItemValueTests(_ArchiveFixture, unittest.TestCase):
         self.assertFalse(set(addresses) & set(addresses.values()))
 
     def test_prep_items_of_every_archive_are_reserved_first(self):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir, ignore_errors=True)
-        target = join(workdir, 'sosreport-host1')
-        files = {
+        _, parsers, cleaned = _clean_in_place(self, {
             'sos_logs/sos.log': '',
             'sos_commands/host/hostname_-f': 'host1.ellingson.com\n',
             'etc/hosts': '10.1.1.1 host1.ellingson.com host1\n'
                          '10.1.1.2 host0.ellingson.com host0\n',
             'var/log/messages': 'host1 pinged host0 and gibson\n',
-        }
-        for name, content in files.items():
-            os.makedirs(os.path.dirname(join(target, name)), exist_ok=True)
-            with open(join(target, name), 'w', encoding='utf-8') as f:
-                f.write(content)
-        cleaner, parsers = _in_place_cleaner(self, workdir, start=False,
-                                             jobs=1, quiet=True)
-        cleaner.set_target_path(target)
-        cleaner.execute()
-        cleaner.finalize()
+        }, jobs=1)
         hosts = parsers['hostname_map'].mapping.hosts
         self.assertEqual(hosts, {'host1': 'host2', 'host0': 'host3'})
-        with open(join(target, 'var/log/messages'), encoding='utf-8') as f:
-            self.assertEqual(f.read(), 'host2 pinged host3 and gibson\n')
+        self.assertEqual(cleaned['var/log/messages'],
+                         'host2 pinged host3 and gibson\n')

@@ -8,8 +8,6 @@
 
 import os
 import re
-import shutil
-import tempfile
 import unittest
 from ipaddress import ip_address, ip_interface, ip_network
 from unittest import mock
@@ -31,7 +29,8 @@ from sos.cleaner.mappings.username_map import SoSUsernameMap
 from sos.cleaner.mappings import LineTokens, SoSMap
 from sos.cleaner.parsers import SoSCleanerParser, _moved_spans
 from tests.unittests.cleaner_tests.cleaner_utils import (_fold_in,
-                                                         _in_place_cleaner)
+                                                         _in_place_cleaner,
+                                                         _workdir)
 
 
 class CleanerMapTests(unittest.TestCase):
@@ -829,8 +828,7 @@ class AllocationFailureTests(unittest.TestCase):
         self.assertNotIn('10.0.0.4', ip_map.dataset)
 
     def test_an_item_left_without_a_value_makes_the_run_incomplete(self):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
+        workdir = _workdir(self)
         cleaner, parsers = _in_place_cleaner(self, workdir, start=False,
                                              quiet=True)
         self.assertFalse(cleaner.incomplete)

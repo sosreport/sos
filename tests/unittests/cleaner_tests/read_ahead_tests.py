@@ -9,10 +9,8 @@
 import io
 import json
 import os
-import shutil
 import signal
 import tarfile
-import tempfile
 import unittest
 from os.path import join
 from unittest import mock
@@ -30,6 +28,7 @@ from sos.cleaner.engine.prep import Prepping
 from sos.cleaner.engine.rounds import AllocationRounds
 from sos.options import SoSOptions
 from tests.unittests.cleaner_tests.cleaner_utils import (_in_place_cleaner,
+                                                         _pack, _workdir,
                                                          _write_tree)
 
 
@@ -49,8 +48,7 @@ class HarvestNodeTests(unittest.TestCase):
     BPF = 'type=BPF msg=audit(3): prog-id=7 op=LOAD'
 
     def _harvest(self, wanted, files, links=()):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
+        workdir = _workdir(self)
         root = join(workdir, 'sosreport-gibson')
         _write_tree(root, files)
         for target, path in links:
@@ -103,8 +101,7 @@ class HarvestNodeTests(unittest.TestCase):
             self.assertEqual(found[f"etc/krb5.conf.d/{name}"], '', name)
 
     def test_names_are_read_as_extraction_reads_them(self):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
+        workdir = _workdir(self)
         tarball = join(workdir, 'sosreport-gibson.tar.xz')
         with tarfile.open(tarball, 'w:xz') as tar:
             for name, content in (
@@ -174,10 +171,8 @@ class ReadAheadTests(unittest.TestCase):
 
     def _collect(self, workdir):
         outer = join(workdir, 'sos-collector-gibson')
-        os.makedirs(join(outer, 'sos_logs'))
-        with open(join(outer, 'sos_logs/sos.log'), 'w',
-                  encoding='utf-8') as f:
-            f.write('collected from phreak.example.com\n')
+        _write_tree(outer, {
+            'sos_logs/sos.log': 'collected from phreak.example.com\n'})
         for node, files in self.NODES.items():
             root = join(workdir, f"sosreport-{node}")
             _write_tree(root, files)
@@ -188,16 +183,12 @@ class ReadAheadTests(unittest.TestCase):
                 os.symlink('../var/lib/hosts', join(root, 'etc/hosts'))
             for target, path in self.LINKS.get(node, ()):
                 os.symlink(target, join(root, path))
-            with tarfile.open(join(outer, f"sosreport-{node}.tar.xz"),
-                              'w:xz') as tar:
-                tar.add(root, arcname=os.path.basename(root),
-                        filter=self.PACK)
-            shutil.rmtree(root)
+            _pack(root, join(outer, f"sosreport-{node}.tar.xz"),
+                  tar_filter=self.PACK)
         return outer
 
     def _clean(self, **opts):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
+        workdir = _workdir(self)
         outer = self._collect(workdir)
         cleaner, parsers = _in_place_cleaner(
             self, join(workdir, 'run'), start=False, quiet=True, jobs=2,

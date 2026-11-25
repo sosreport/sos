@@ -34,9 +34,11 @@ from sos.cleaner.archives import NAME_MAX
 from sos.cleaner.archives.sos import SoSReportArchive
 from sos.cleaner.engine.pipeline import ArchiveRun
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
+                                                         _as_sos_clean,
                                                          _certificate_to_text,
+                                                         _content,
                                                          _in_place_cleaner,
-                                                         _write_tree)
+                                                         _workdir, _write_tree)
 
 
 class PackedDirTarballTests(unittest.TestCase):
@@ -301,8 +303,7 @@ class CompressedNameTests(unittest.TestCase):
     content starts as one does; a text file so named is cleaned."""
 
     def test_compression_is_told_by_content(self):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
+        workdir = _workdir(self)
         root = join(workdir, 'sosreport-gibson')
         text = b'gibson.example.com up\n'
         files = {
@@ -518,8 +519,7 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
 
     def test_without_tarfile_filters_nothing_is_written_through_a_link(self):
 
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
+        workdir = _workdir(self)
         dest = join(workdir, 'dest')
         os.makedirs(dest)
         tar_path = self._write_tar([
@@ -548,8 +548,7 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
                    for dirname, _, names in os.walk(workdir)
                    for name in names if name == 'garbage']
         self.assertEqual(written, [])
-        with open(join(root, 'etc/hostname'), encoding='utf-8') as f:
-            self.assertEqual(f.read(), 'gibson\n')
+        self.assertEqual(_content(join(root, 'etc/hostname')), 'gibson\n')
         # 0o7777 keeps the set-user-id and set-group-id bits of the 0o6777
         # member too, to show they were cleared
         self.assertEqual(os.stat(join(root, 'sbin/davinci')).st_mode & 0o7777,
@@ -633,8 +632,7 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
         packed = self._write_tar([('run/systemd/sessions/1.ref', 'fifo',
                                    None)])
         self.addCleanup(os.remove, packed)
-        dest = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, dest)
+        dest = _workdir(self)
         with mock.patch('sos.cleaner.archives.os.getuid', return_value=1000):
             extracted = extract_archive(tar_path, dest)[0]
             os.makedirs(join(dest, 'packed'))
@@ -651,8 +649,7 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
             ('sosreport-host/etc/hostname', 'file', b'testhost\n'),
         ])
         self.addCleanup(os.remove, tar_path)
-        dest = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, dest)
+        dest = _workdir(self)
         with mock.patch('sos.cleaner.archives.os.getuid', return_value=1000):
             root, _ = extract_archive(tar_path, dest)
         hostname = join(root, 'etc', 'hostname')
@@ -737,11 +734,6 @@ class MemberLedgerTests(unittest.TestCase):
 
     WHEN = 1_000_000_000
     CONTEXT = 'system_u:object_r:net_conf_t:s0'
-
-    def _workdir(self):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
-        return workdir
 
     def test_a_renamed_path_is_traced_back_to_its_member(self):
         ledger = MemberLedger()
@@ -834,7 +826,7 @@ class MemberLedgerTests(unittest.TestCase):
     def test_a_tree_is_given_back_what_its_paths_came_with(self):
         # and what it did not come with is left as it is, as a whole run
         # in MemberMetadataTests does not show
-        workdir = self._workdir()
+        workdir = _workdir(self)
         root = join(workdir, 'sosreport-gibson')
         hosts, link, new, outside = (
             join(root, 'hosts'), join(root, 'outside'), join(root, 'new'),
@@ -917,11 +909,6 @@ class MemberMetadataTests(unittest.TestCase):
             'sos_commands/host/host0.obfuscateddomain0.com/hostname',
     }
 
-    def _workdir(self):
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
-        return workdir
-
     def _cleaner(self, workdir, target, **opts):
         cleaner, _ = _in_place_cleaner(
             self, join(workdir, 'run'), start=False, quiet=True, jobs=1,
@@ -934,13 +921,7 @@ class MemberMetadataTests(unittest.TestCase):
         does, which writes the result beside the cleaner's mapping file.
         """
         if as_sos_clean:
-            cleaner.in_place = False
-            cleaner.from_cmdline = False
-            cleaner.opts.encrypt = False
-            cleaner.opts.encrypt_pass = cleaner.opts.encrypt_key = None
-            cleaner.opts.threads = 1
-            cleaner.opts.verbosity = 0
-            cleaner.sysroot = '/'
+            _as_sos_clean(cleaner, cleaner.opts.target)
         with mock.patch.object(FileEngine, 'certificate_text',
                                return_value=_ArchiveFixture.CERT_TEXT), \
                 mock.patch.object(FileEngine,
@@ -949,6 +930,17 @@ class MemberMetadataTests(unittest.TestCase):
                 mock.patch.object(SoSCleaner, 'write_cleaner_log'), \
                 mock.patch.object(SoSCleaner, 'cleanup'):
             return cleaner.execute()
+
+    def _wrapped(self, workdir, packed, log='collected\n'):
+        """A collect tarball of one node, whose tarball is ``packed``"""
+        target = join(workdir, 'sos-collector-zerocool.tar.xz')
+        _craft_tarball(target, 'sos-collector-zerocool', (
+            ('', self.D, 0o700, 0, 'root', None),
+            ('sos_logs', self.D, 0o750, 0, 'root', None),
+            ('sos_logs/sos.log', self.F, 0o600, 0, 'root', log),
+            ('sosreport-gibson.tar.xz', self.F, 0o640, 0, 'root', packed),
+        ), self.WHEN)
+        return target
 
     def _assert_written_as_collected(self, written, members=MEMBERS):
         """Each of ``members`` is in ``written``, ``{path: TarInfo}``,
@@ -972,7 +964,7 @@ class MemberMetadataTests(unittest.TestCase):
         self.assertEqual(hosts['atime'], f"{self.WHEN}.25")
 
     def test_a_tarball_is_written_with_what_its_members_came_with(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         target = join(workdir, 'sosreport-gibson.tar.xz')
         _craft_tarball(target, 'sosreport-gibson', self.MEMBERS, self.WHEN)
         cleaner = self._cleaner(workdir, target)
@@ -983,7 +975,7 @@ class MemberMetadataTests(unittest.TestCase):
         self.assertFalse([n for n in headers if 'crash-override' in n])
 
     def test_a_directory_is_left_with_what_its_paths_came_with(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         target = join(workdir, 'sosreport-gibson')
         self.addCleanup(_writable, target)
         _craft_tree(target, self.MEMBERS, self.WHEN)
@@ -1000,7 +992,7 @@ class MemberMetadataTests(unittest.TestCase):
                 self.assertEqual((now.st_uid, now.st_gid), (uid, uid), name)
 
     def test_copies_a_killed_run_left_in_a_directory_are_removed(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         target = join(workdir, 'sosreport-gibson')
         os.makedirs(join(target, 'sos_logs'))
         os.makedirs(join(target, 'var', 'log'))
@@ -1028,7 +1020,7 @@ class MemberMetadataTests(unittest.TestCase):
                               if 'Removed 2 cleaned copies' in line]), 1)
 
     def test_a_link_out_of_a_directory_target_is_not_followed(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         target = join(workdir, 'sosreport-gibson')
         outside = join(workdir, 'outside')
         os.makedirs(join(target, 'sos_logs'))
@@ -1041,15 +1033,12 @@ class MemberMetadataTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(outside).st_mode), 0o500)
 
     def test_a_directory_moved_by_sos_clean_is_given_back_its_modes(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         target = join(workdir, 'sosreport-gibson')
         os.makedirs(join(target, 'sos_logs'))
-        os.makedirs(join(target, 'etc'))
-        with open(join(target, 'etc', 'hosts'), 'w', encoding='utf-8') as f:
-            f.write('10.0.0.1 crash-override.example.com\n')
-        with open(join(target, 'etc', 'gshadow'), 'w',
-                  encoding='utf-8') as f:
-            f.write('root:::\n')
+        _write_tree(target, {
+            'etc/hosts': '10.0.0.1 crash-override.example.com\n'})
+        _write_tree(target, {'etc/gshadow': 'root:::\n'})
         os.chmod(join(target, 'etc', 'gshadow'), 0)
         os.chmod(join(target, 'etc'), 0o555)
         for path in ('etc/hosts', 'etc/gshadow', 'etc', 'sos_logs', ''):
@@ -1069,7 +1058,7 @@ class MemberMetadataTests(unittest.TestCase):
                              path)
 
     def test_a_directory_cleaned_again_is_moved_beside_the_first(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         target = join(workdir, 'sosreport-gibson')
         _write_tree(target, {
             'etc/hosts': '10.0.0.1 crash-override.example.com\n',
@@ -1086,18 +1075,11 @@ class MemberMetadataTests(unittest.TestCase):
             self.assertNotIn('crash-override', f.read())
 
     def test_a_full_disk_while_extracting_fails_the_run(self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         report = join(workdir, 'sosreport-gibson.tar.xz')
         _craft_tarball(report, 'sosreport-gibson', self.MEMBERS, self.WHEN)
         with open(report, 'rb') as f:
-            packed = f.read()
-        collect = join(workdir, 'sos-collector-zerocool.tar.xz')
-        _craft_tarball(collect, 'sos-collector-zerocool', (
-            ('', self.D, 0o700, 0, 'root', None),
-            ('sos_logs', self.D, 0o750, 0, 'root', None),
-            ('sos_logs/sos.log', self.F, 0o600, 0, 'root', 'collected\n'),
-            ('sosreport-gibson.tar.xz', self.F, 0o640, 0, 'root', packed),
-        ), self.WHEN)
+            collect = self._wrapped(workdir, f.read())
 
         def no_space(archive):
             raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
@@ -1163,17 +1145,8 @@ class MemberMetadataTests(unittest.TestCase):
             node = join(workdir, 'node.tar.xz')
             _craft_tarball(node, 'sosreport-gibson', members, self.WHEN)
             with open(node, 'rb') as f:
-                packed = f.read()
+                target = self._wrapped(workdir, f.read())
             os.remove(node)
-            target = join(workdir, 'sos-collector-zerocool.tar.xz')
-            _craft_tarball(target, 'sos-collector-zerocool', (
-                ('', self.D, 0o700, 0, 'root', None),
-                ('sos_logs', self.D, 0o750, 0, 'root', None),
-                ('sos_logs/sos.log', self.F, 0o600, 0, 'root',
-                 'collected\n'),
-                ('sosreport-gibson.tar.xz', self.F, 0o640, 0, 'root',
-                 packed),
-            ), self.WHEN)
         else:
             target = join(workdir, 'sosreport-gibson')
             _craft_tree(target, members, self.WHEN)
@@ -1218,7 +1191,7 @@ class MemberMetadataTests(unittest.TestCase):
     def test_a_packed_directory_is_cleaned_and_packed_again(self):
         renamed = 'host0.obfuscateddomain0.com'
         for kind in ('tarball', 'directory', 'collect'):
-            workdir = self._workdir()
+            workdir = _workdir(self)
             with self.subTest(kind=kind):
                 cleaner, headers, packed = self._clean_packed(workdir, kind)
                 self.assertEqual(cleaner.results.failed_files, [])
@@ -1254,7 +1227,7 @@ class MemberMetadataTests(unittest.TestCase):
                 self.assertIn('host0', text)
 
     def test_a_name_only_a_packed_directory_holds_is_found(self):
-        inner = tempfile.mktemp(dir=self._workdir())
+        inner = tempfile.mktemp(dir=_workdir(self))
         _craft_tarball(inner, 'fs', (
             ('', self.D, 0o555, 0, 'root', None),
             ('exports', self.F, 0o444, 0, 'root',
@@ -1263,7 +1236,7 @@ class MemberMetadataTests(unittest.TestCase):
         with open(inner, 'rb') as f:
             inner = f.read()
         for kind in ('tarball', 'collect'):
-            workdir = self._workdir()
+            workdir = _workdir(self)
             with self.subTest(kind=kind):
                 cleaner, _, packed = self._clean_packed(workdir, kind,
                                                         packed=inner)
@@ -1296,7 +1269,7 @@ class MemberMetadataTests(unittest.TestCase):
             return link(source, dest)
 
         for fails in (False, True):
-            workdir = self._workdir()
+            workdir = _workdir(self)
             target = join(workdir, 'sosreport-gibson.tar.xz')
             _craft_tarball(target, 'sosreport-gibson', members, self.WHEN)
             cleaner = self._cleaner(workdir, target,
@@ -1345,15 +1318,7 @@ class MemberMetadataTests(unittest.TestCase):
                     body = data.encode()
                     info.size = len(body)
                 tar.addfile(info, io.BytesIO(body) if body else None)
-        target = join(workdir, 'sos-collector-zerocool.tar.xz')
-        _craft_tarball(target, 'sos-collector-zerocool', (
-            ('', self.D, 0o700, 0, 'root', None),
-            ('sos_logs', self.D, 0o750, 0, 'root', None),
-            ('sos_logs/sos.log', self.F, 0o600, 0, 'root', 'collected\n'),
-            ('sosreport-gibson.tar.xz', self.F, 0o640, 0, 'root',
-             node.getvalue()),
-        ), self.WHEN)
-        return target
+        return self._wrapped(workdir, node.getvalue())
 
     def test_a_node_s_hard_links_and_files_written_twice_are_scanned(self):
         members = (
@@ -1393,7 +1358,7 @@ class MemberMetadataTests(unittest.TestCase):
             return scan(engine, path, result)
 
         for gone in (False, True):
-            workdir = self._workdir()
+            workdir = _workdir(self)
             target = self._collect_of(workdir, members)
             cleaner = self._cleaner(workdir, target, compression_type='xz')
             replaced['at'] = join(workdir, 'replaced')
@@ -1437,7 +1402,7 @@ class MemberMetadataTests(unittest.TestCase):
                    ('etc/hosts', self.F, '10.0.0.1 crash-override\n'),
                    ('etc/host.conf', self.L, '/etc/host.conf'))
         for dry in (False, True):
-            workdir = self._workdir()
+            workdir = _workdir(self)
             target = self._collect_of(workdir, members)
             cleaner = self._cleaner(workdir, target, compression_type='xz')
             with self.subTest(dry=dry), \
@@ -1451,7 +1416,7 @@ class MemberMetadataTests(unittest.TestCase):
             self.assertIn('etc/host.conf', said[0])
 
     def test_a_packed_directory_that_cannot_be_unpacked_is_removed(self):
-        through = tempfile.mktemp(dir=self._workdir())
+        through = tempfile.mktemp(dir=_workdir(self))
         _craft_tarball(through, 'fs', (
             ('', self.D, 0o755, 0, 'root', None),
             ('up', self.L, 0o777, 0, 'root', '../..'),
@@ -1464,7 +1429,7 @@ class MemberMetadataTests(unittest.TestCase):
         for report in ({'packed': b'garbage'}, {'top': 'nfsd'},
                        {'packed': through}):
             for kind in ('tarball', 'collect'):
-                workdir = self._workdir()
+                workdir = _workdir(self)
                 with self.subTest(kind=kind, **report):
                     cleaner, headers, packed = self._clean_packed(
                         workdir, kind, **report)
@@ -1480,32 +1445,24 @@ class MemberMetadataTests(unittest.TestCase):
 
     def test_a_collect_tarball_is_written_with_what_its_members_came_with(
             self):
-        workdir = self._workdir()
+        workdir = _workdir(self)
         node = join(workdir, 'node.tar.xz')
         _craft_tarball(node, 'sosreport-gibson', self.MEMBERS, self.WHEN)
         with open(node, 'rb') as f:
-            packed = f.read()
-        outer = (
-            ('', self.D, 0o700, 0, 'root', None),
-            ('sos_logs', self.D, 0o750, 0, 'root', None),
-            ('sos_logs/sos.log', self.F, 0o600, 0, 'root',
-             'collected crash-override.example.com\n'),
-            ('sosreport-gibson.tar.xz', self.F, 0o640, 0, 'root', packed),
-        )
-        target = join(workdir, 'sos-collector-zerocool.tar.xz')
-        _craft_tarball(target, 'sos-collector-zerocool', outer, self.WHEN)
+            target = self._wrapped(workdir, f.read(),
+                                   'collected crash-override.example.com\n')
         cleaner = self._cleaner(workdir, target, compression_type='xz')
         self._clean(cleaner, as_sos_clean=True)
         written = [n for n in os.listdir(join(workdir, 'run'))
                    if n.endswith('.tar.xz')]
         self.assertEqual(len(written), 1, written)
         headers = _headers(join(workdir, 'run', written[0]))
-        for name in ('', 'sos_logs', 'sos_logs/sos.log'):
-            want = [m for m in outer if m[0] == name][0]
+        for name, mode in (('', 0o700), ('sos_logs', 0o750),
+                           ('sos_logs/sos.log', 0o600)):
             self.assertEqual(
                 (headers[name].mode, headers[name].uid,
                  headers[name].uname, headers[name].mtime),
-                (want[2], 0, 'root', self.WHEN), name)
+                (mode, 0, 'root', self.WHEN), name)
         nodes = [n for n in headers if n.startswith('sosreport-')]
         self.assertEqual(len(nodes), 1, nodes)
         info = headers[nodes[0]]
