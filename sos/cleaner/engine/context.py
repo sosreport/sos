@@ -123,7 +123,8 @@ class RunContext():
     :param options:     The run's settings
     :type options:      ``RunOptions``
 
-    :param parsers:     The run's parsers
+    :param parsers:     The run's parsers, each with a map of its own,
+                        which its ``map_file_key`` names everywhere
     :type parsers:      ``list``
 
     :param rounds:      Where and when their maps give out values
@@ -142,6 +143,13 @@ class RunContext():
 
     def __init__(self, options, parsers, rounds, children, manifest,
                  soslog, ui_log):
+        keys = [parser.map_file_key for parser in parsers]
+        shared = sorted({key for key in keys if keys.count(key) > 1})
+        if shared:
+            raise TypeError(
+                f"parsers share the map key {', '.join(map(repr, shared))}: "
+                f"items are found, given values and written by that key, "
+                f"so each parser's map needs one of its own")
         self.options = options
         self.parsers = parsers
         self.rounds = rounds

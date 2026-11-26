@@ -75,7 +75,8 @@ class SoSPrepper():
     A parser's kind, the `$parser` and `$map` above, is its `map_file_key`
     without '_map', 'hostname' for the hostname map's, see
     `sos.cleaner.engine.prep.parser_kind()`. A prepper that gives items
-    for a kind no parser has, in any of the dicts it gives, is a TypeError.
+    for a kind no parser has, in any of the dicts it gives or by a method's
+    name, is a TypeError.
 
     Of the items a prepper gives a map, those in its set of `domains` are
     domains, which the map loads whole rather than as names in a domain,

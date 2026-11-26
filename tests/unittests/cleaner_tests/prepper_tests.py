@@ -372,6 +372,19 @@ class PrepperTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             prep_material([hosts], StubArchive(), prepper)
 
+        # a method named for a kind no parser has, as for the plural
+        class AssetsPrepper(SoSPrepper):
+            name = 'assets'
+
+            def _get_items_for_assets(self, _archive):
+                return ['XYZ-777']
+
+            def _get_asset_file_list(self, _archive):
+                return []
+
+        with self.assertRaisesRegex(TypeError, "'asset', 'assets'"):
+            prep_material([hosts], StubArchive(), AssetsPrepper(SoSOptions()))
+
     NAMED = {'etc/hostname': 'gibson.ellingson.com\n',
              'var/log/messages': 'connect to gibson.ellingson.com\n',
              'sos_logs/sos.log': 'quiet\n'}
@@ -1415,7 +1428,7 @@ class PrepSourceReadingTests(unittest.TestCase):
             parser.mapping.add(item)
         parser.generate_item_regexes()
         get = parser.mapping.get
-        with parser.cleaning_file('sos_commands/login/last_-F'):
+        with parser.in_file('sos_commands/login/last_-F'):
             self.assertEqual(
                 parser.parse_line('security pts/0; acidburn pts/1')[0],
                 f"{get('security01')} pts/0; {get('acidburn')} pts/1")
@@ -1446,7 +1459,7 @@ class PrepSourceReadingTests(unittest.TestCase):
             f"Accepted password for {get('rgoodfel')} from")
         self.assertEqual(parser.parse_string_for_keys('home/rgoodfel/x'),
                          f"home/{get('rgoodfel')}/x")
-        with parser.cleaning_file('sos_commands/login/last_-F'):
+        with parser.in_file('sos_commands/login/last_-F'):
             self.assertEqual(parser.parse_line(f"rgoodfel {line}")[0],
                              f"{get('rgoodfel')} {line}")
 
@@ -1481,14 +1494,14 @@ class PrepSourceReadingTests(unittest.TestCase):
         crash, phreak = get('CrashOverride'), get('phantom_phreak')
         line = ('crashov+  1234  0.0 bash; crashove pts/0; phantom+ 99; '
                 'phantom_ pts/1 phantom_phreak')
-        with parser.cleaning_file('sos_commands/login/w'):
+        with parser.in_file('sos_commands/login/w'):
             self.assertEqual(
                 parser.parse_line(line)[0],
                 f"{crash}  1234  0.0 bash; {crash} pts/0; {phreak} 99; "
                 f"{phreak} pts/1 {phreak}")
         # ps writes a name of eight characters whole, so there the first
         # eight of a longer one are none
-        with parser.cleaning_file('sos_commands/process/ps_auxwwwm'):
+        with parser.in_file('sos_commands/process/ps_auxwwwm'):
             self.assertEqual(
                 parser.parse_line(line)[0],
                 f"{crash}  1234  0.0 bash; crashove pts/0; {phreak} 99; "
@@ -1512,7 +1525,7 @@ class PrepSourceReadingTests(unittest.TestCase):
         parser.mapping.keep({'opensuse'})
         parser.mapping.add('opensuse-adm')
         parser.generate_item_regexes()
-        with parser.cleaning_file('sos_commands/login/w'):
+        with parser.in_file('sos_commands/login/w'):
             self.assertEqual(parser.parse_line('opensuse pts/0 x')[0],
                              'opensuse pts/0 x')
             self.assertEqual(parser.parse_line('opensus+ pts/0 x')[0],

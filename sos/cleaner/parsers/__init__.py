@@ -123,7 +123,9 @@ class SoSCleanerParser():
     5. Give the map ``sanitize_item()`` and the hooks of ``SoSMap`` its
        policy needs, and add it to the tests that hold every map's
        ``candidate()`` to its ``get()``, on items picked by hand and on
-       items made at random.
+       items made at random. Set the map's own attributes before it calls
+       ``super().__init__()``, as ``SoSMacMap`` does: that loads its
+       section of the mapping file, through those hooks.
     6. Add the parser's forms to the tests of text that must stay as
        written.
     7. Add the parser, named ``SoS<Name>Parser``, to ``SoSCleaner``'s
@@ -134,14 +136,21 @@ class SoSCleanerParser():
        parser, or sets ``whole_words``, and that parser leaves such items
        alone, see ``heed_whole_words()``, as the hostname parser leaves the
        'cereal' of the user name 'cereal_killer' to the username parser,
-       which runs later.
+       which runs later. A parser that sets ``whole_words`` leaves alone
+       no other's items, so that one that does too, after it, is not
+       kept whole of it: the keyword 'cereal' still cuts 'cereal_killer'.
     8. Keep no state that changes what a later line or file yields: a
        file may be cut into parts, see ``FileEngine.cut()``, and the
        workers take files in any order, so what pass one and pass two see
        differs. Pass two also gives a line it read before, in any file,
        what it made of the line then while ``cleaning_setup()`` is the
-       same, so state a file sets, as in ``cleaning_file()``, belongs
-       there; a test cleans the test archive with and without that memo.
+       same, so state a line sets belongs there. A parser that overrides
+       ``cleaning_file()`` has the file's name in it, so that a line is
+       answered so only from its own file, whether or not it enters the
+       base's; the base keeps the name to itself, so a parser that acts
+       on it overrides that method, and a finder is given it in
+       ``Finder.runs_in()`` only to say whether it runs there. A test
+       cleans the test archive with and without that memo.
        A cache that answers the same either way may stay, as the hostname
        parser's memo of the line it was last asked about does. Pass one
        asks the map with ``candidate()``, never ``get()``: a worker that
@@ -177,12 +186,23 @@ class SoSCleanerParser():
                             f"the base SoSMap has no values to give")
         self.mapping = self.map_class(self.regex_pattern, strict_tokenisation,
                                       config=config.get(self.map_file_key))
+        if self.compile_regexes != self.mapping.compile_regexes:
+            # the parser runs the map's compiled regexes, and the map makes
+            # them, only where each says so: an item would be left as it is
+            raise TypeError(f"{type(self).__name__} and its map "
+                            f"{type(self.mapping).__name__} differ on "
+                            f"compile_regexes")
         if self.compile_regexes and not self.mapping.use_token_lookup:
             # each item's compiled regex alone would match it inside longer
             # words, and count no miss
             raise TypeError(f"{type(self).__name__} compiles regexes for "
                             f"its items, and its map does not look them up "
                             f"by token")
+        # what an overriding cleaning_file() sets is the file's own, see
+        # in_file()
+        self._own_files = (type(self).cleaning_file
+                           is not SoSCleanerParser.cleaning_file)
+        self.__file = None
         self.skip_cleaning_files = skip_cleaning_files
         self._answers = None
         # whether the file being cleaned is one of parser_skip_files, see
@@ -193,7 +213,7 @@ class SoSCleanerParser():
         # parse_string_for_keys()
         self._written = None
         self._finders = tuple(self.finders())
-        # the finders run in a name, and in a file outside cleaning_file()
+        # the finders run in a name, and in a file outside in_file()
         self._running = self._in_names = self._finders_in(None)
         self._generate_skip_regexes()
 
@@ -256,20 +276,31 @@ class SoSCleanerParser():
         """
 
     @contextlib.contextmanager
-    def cleaning_file(self, rel_name):
+    def in_file(self, rel_name):
         """Scan or clean, within this, the content of the file at
         ``rel_name``, a path in the archive: the parser runs the finders
-        that run in that file, see ``Finder.runs_in()``. Pass one, pass
-        two and the preppers' files all enter this, so that each runs the
-        same finders in a file. Outside it, and in a name, the parser runs
-        those that run everywhere.
+        that run in that file, see ``Finder.runs_in()``, within its own
+        ``cleaning_file()``. Pass one, pass two and the preppers' files all
+        enter this, so that each runs the same finders in a file. Outside
+        it, and in a name, the parser runs those that run everywhere.
         """
-        was = self._running
+        get_your_booty = self._running, self.__file
         self._running = self._finders_in(rel_name)
+        self.__file = rel_name
         try:
-            yield
+            with self.cleaning_file(rel_name):
+                yield
         finally:
-            self._running = was
+            self._running, self.__file = get_your_booty
+
+    @contextlib.contextmanager
+    def cleaning_file(self, rel_name):  # pylint: disable=unused-argument
+        """What the parser does within the file at ``rel_name``, which
+        ``in_file()`` enters: a parser that acts per file overrides this,
+        and pass two then answers a line from its memo only in the same
+        file, see ``cleaning_setup()``. The base does nothing.
+        """
+        yield
 
     @contextlib.contextmanager
     def _naming(self):
@@ -295,13 +326,15 @@ class SoSCleanerParser():
     def cleaning_setup(self):
         """What, besides a line itself, decides what ``parse_line()`` makes
         of the line while the map is frozen: the finders that run in the
-        file, see ``cleaning_file()``, and whether the parser only looks up
-        in it, see ``looking_up_only()``. Pass two gives a line it reads
+        file, see ``in_file()``, and whether the parser only looks up
+        in it, see ``looking_up_only()``, and for a parser that overrides
+        ``cleaning_file()``, the file. Pass two gives a line it reads
         again under the same setup what it made of the line before, see
         ``FileEngine._clean_lines()``, so a parser that keeps any other
         state from one line to the next must add it here.
         """
-        return self._running, self.in_skipped_file
+        return (self._running, self.in_skipped_file,
+                self.__file if self._own_files else None)
 
     @contextlib.contextmanager
     def looking_up_only(self):
