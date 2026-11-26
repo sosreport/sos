@@ -194,6 +194,37 @@ class ReportWordTests(_ArchiveFixture, unittest.TestCase):
         parser.mapping.add_regex_item('samba')
         self.assertEqual(parser.parse_line('samba')[0], 'samba')
 
+    def test_a_host_named_as_a_directory_of_sos_leaves_it_alone(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add('ellingson.com')
+        for name in ('reports', 'commands', 'strings'):
+            parser.mapping.add(f"{name}.ellingson.com")
+        for path in ('sos_reports/manifest.json', 'sos_commands/host/uptime',
+                     'sos_strings/logs/journal.tailed'):
+            self.assertEqual(parser.parse_string_for_keys(path), path)
+        self.assertEqual(parser.parse_line('commands in sos_reports')[0],
+                         'commands in sos_reports')
+
+    def test_the_directories_sos_writes_keep_their_names(self):
+        # the host's own short name and a local login are replaced wherever
+        # they stand, so path words alone do not keep them
+        _, _, cleaned = _clean_in_place(self, {
+            'etc/hostname': 'reports.ellingson.com\n',
+            'sos_commands/host/hostname': 'reports.ellingson.com\n',
+            'sos_commands/login/lastlog_-u_1000-60000':
+                'Username Port From Latest\n'
+                'commands pts/0 10.0.0.9 Mon Nov 23 09:00:00 +0000 2026\n',
+            'sos_reports/manifest.json': '{}\n',
+            'sos_logs/sos.log': 'reports and commands\n',
+            'sos_strings/logs/journal.tailed': 'x\n',
+            'var/log/reports/commands/a.log': 'reports by commands\n',
+        }, jobs=1)
+        self.assertEqual(sorted({path.split('/')[0] for path in cleaned}),
+                         ['etc', 'sos_commands', 'sos_logs', 'sos_reports',
+                          'sos_strings', 'var'])
+        self.assertNotIn('var/log/reports/commands/a.log', cleaned)
+        self.assertNotIn('reports', cleaned['sos_logs/sos.log'])
+
     def test_plugin_names_come_from_the_manifest_and_sos_commands(self):
         report = {'components': {'report': {'plugins': {
             'samba': {'files': [{'specification': '/srv/zerocool/x'}]},
@@ -209,6 +240,25 @@ class ReportWordTests(_ArchiveFixture, unittest.TestCase):
             'sos_commands/kubernetes/razor/pods',
             'sos_commands/top_level_file', 'etc/samba/smb.conf']),
             {'virsh', 'kubernetes'})
+
+    def test_a_report_cleaned_as_it_is_made_keeps_its_plugins_words(self):
+        # sos report --clean writes its manifest once it is cleaned
+        workdir = _workdir(self)
+        target = join(workdir, 'target')
+        _write_tree(target, {
+            'etc/hosts': '10.0.0.5 kdump.ellingson.com\n',
+            'etc/kdump.conf': 'path /var/crash\n',
+            'var/log/messages': 'kdump: started\n'})
+        cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                       quiet=True)
+        cleaner.manifest.get_json.return_value = json.dumps(
+            {'components': {'report': {'plugins': {'kdump': {}}}}})
+        cleaner.set_target_path(target)
+        cleaner.execute()
+        cleaner.finalize()
+        self.assertTrue(os.path.exists(join(target, 'etc/kdump.conf')))
+        self.assertEqual(_content(join(target, 'var/log/messages')),
+                         'kdump: started\n')
 
     def test_a_line_with_the_full_name_has_its_short_name_replaced(self):
         parser = SoSHostnameParser(config={})

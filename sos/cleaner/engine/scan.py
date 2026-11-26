@@ -38,8 +38,18 @@ def plugins_of(content):
     its manifest; none from one that does not read, or a collect's.
     """
     try:
-        plugins = json.loads(content)['components']['report']['plugins']
-    except (ValueError, KeyError, TypeError):
+        return manifest_plugins(json.loads(content))
+    except ValueError:
+        return set()
+
+
+def manifest_plugins(manifest):
+    """The names of the plugins that ran for a report, from ``manifest``,
+    its manifest as read; none from a collect's.
+    """
+    try:
+        plugins = manifest['components']['report']['plugins']
+    except (KeyError, TypeError):
         return set()
     return set(plugins) if isinstance(plugins, dict) else set()
 

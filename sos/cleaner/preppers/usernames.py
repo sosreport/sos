@@ -123,7 +123,8 @@ class UsernamePrepper(SoSPrepper):
     domain_accounts = frozenset(('administrator', 'defaultaccount', 'guest',
                                  'krbtgt', 'wdagutilityaccount'))
     # words a login may be that reports write often, in logs and rules, as
-    # systemd's 'active' and 'loaded', nftables' 'mark' or ALSA's 'Jack'
+    # systemd's 'active' and 'loaded', nftables' 'mark', ALSA's 'Jack' or
+    # the SELinux policy's 'vmware'
     log_words = frozenset((
         'accept', 'access', 'action', 'activating', 'active', 'allow',
         'change', 'check', 'chip', 'close', 'closed', 'deactivating', 'dead',
@@ -134,7 +135,7 @@ class UsernamePrepper(SoSPrepper):
         'port', 'power', 'ready', 'reject', 'reload', 'reloading', 'remote',
         'reset', 'restart', 'running', 'start', 'started', 'starting',
         'state', 'static', 'stop', 'stopped', 'stopping', 'success',
-        'timeout', 'unit', 'update', 'waiting', 'will'))
+        'timeout', 'unit', 'update', 'vmware', 'waiting', 'will'))
     # what a role's account or a log's level is called, as INFO is, and the
     # words of logs: such a login of a domain is a name only as written
     # with its domain

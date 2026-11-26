@@ -24,7 +24,8 @@ from sos.cleaner.archives import extract_archive
 from sos.cleaner.engine.context import ArchiveCounts
 from sos.cleaner.engine import FilePart
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
-from sos.cleaner.engine.scan import REMOVE, ScanResult, skipped_by_all
+from sos.cleaner.engine.scan import (REMOVE, ScanResult, manifest_plugins,
+                                     skipped_by_all)
 from sos.cleaner.engine.workers import Step, WorkerFailed, WorkerPool
 from sos.utilities import ProgressBar, get_human_readable
 
@@ -56,13 +57,18 @@ def renamed_directories(archive):
     first, and those of one directory in name order, so that of two names
     that obfuscate to one the same one is given it on every run. Pass one
     scans the same names. A symlink to a directory is renamed as a
-    symlink, see ``renamed_symlinks()``.
+    symlink, see ``renamed_symlinks()``. The directories sos writes at the
+    top of a report, as sos_reports/, keep their names, which a second run
+    and support tools look for, whatever names a host or a login.
     """
+    top = os.path.normpath(archive.extracted_path)
     for dirpath in sorted(archive.get_directory_list(), reverse=True):
+        at_top = os.path.normpath(dirpath) == top
         for name in sorted(os.listdir(dirpath)):
             path = os.path.join(dirpath, name)
             if os.path.isdir(path) and not os.path.islink(path) and \
-                    path not in archive.kept_dirs:
+                    path not in archive.kept_dirs and \
+                    not (at_top and name.startswith('sos_')):
                 yield dirpath, name
 
 
@@ -356,7 +362,10 @@ class ArchiveRun():
         result, self.result = self.result, None
         with rounds.locked(), rounds.values_as_found(self.archive):
             summary = rounds.allocate(result)
-        self.context.leave_plugin_words(result.plugins, result.files)
+        # and those of the manifest sos report --clean writes once cleaned
+        plugins = result.plugins | manifest_plugins(
+            self.archive.latest_manifest())
+        self.context.leave_plugin_words(plugins, result.files)
         if self.dry:
             for key, booty in summary.items():
                 for item, position in booty.items():

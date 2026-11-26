@@ -34,10 +34,24 @@ def kernel_module_words(archive):
 
 
 def plugin_names(archive):
-    """The names of the plugins whose commands wrote under sos_commands/
-    in ``archive``, as the directories right under it are named."""
-    return {path.split('/')[1]
-            for path in archive.glob_files('sos_commands/*/*')}
+    """The names of the plugins that ran for ``archive``, as its manifest
+    lists them and as the directories right under sos_commands/ are named,
+    for those whose commands wrote there, with the words of each name of
+    more than three characters, cut at '_' and '-': the words the hostname
+    map keeps, see ``SoSHostnameMap.leave_plugin_words()``.
+    """
+    names = {path.split('/')[1]
+             for path in archive.glob_files('sos_commands/*/*')}
+    try:
+        jam_pumping = archive.latest_manifest()['components']['report'][
+            'plugins']
+    except (KeyError, TypeError, ValueError):
+        jam_pumping = None
+    if isinstance(jam_pumping, dict):
+        names.update(jam_pumping)
+    return names | {word for name in names
+                    for word in re.split(r'[_-]', name.lower())
+                    if len(word) > 3}
 
 
 class SoSPrepper():
