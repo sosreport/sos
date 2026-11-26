@@ -15,7 +15,7 @@ from unittest import mock
 
 from sos.cleaner.mapfile import FORMAT, merge_section
 from sos.cleaner.exceptions import CleanerFatalError
-from sos.cleaner.engine.context import RunContext
+from sos.cleaner.engine.context import RunContext, RunOptions
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
@@ -1201,12 +1201,40 @@ class MapRuleTests(unittest.TestCase):
         class TokenParser(SerialParser):
             map_class = TokenMap
 
+        class PatternMap(_CountingMap):
+            compile_regexes = False
+
         class PatternParser(SerialParser):
             compile_regexes = False
+            map_class = PatternMap
 
         for cls in (TokenParser, PatternParser):
             with self.subTest(parser=cls.__name__):
                 self.assertIsInstance(cls({}).mapping, _CountingMap)
+
+        # the parser and its map say alike whether the map's regexes are
+        # made and run, or an item is left as written
+        class HalfParser(TokenParser):
+            map_class = PatternMap
+
+        class OtherHalfParser(PatternParser):
+            map_class = TokenMap
+
+        for cls in (HalfParser, OtherHalfParser):
+            with self.subTest(parser=cls.__name__):
+                with self.assertRaisesRegex(TypeError, 'compile_regexes'):
+                    cls({})
+
+    def test_two_parsers_with_one_map_key_are_refused(self):
+        class NicParser(SoSMacParser):
+            name = 'NIC Parser'
+
+        others = [mock.Mock()] * 5
+        with self.assertRaisesRegex(TypeError, "'mac_map'"):
+            RunContext(RunOptions(), [NicParser(config={}),
+                                      SoSMacParser(config={})], *others)
+        RunContext(RunOptions(), [SoSMacParser(config={}),
+                                  SoSIPParser(config={})], *others)
 
     def test_a_map_with_no_values_to_give_counts_the_item(self):
         # pylint: disable-next=abstract-method

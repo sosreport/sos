@@ -16,6 +16,7 @@ what the preppers read is taken from one read of each node's tarball, see
 """
 
 import os
+import re
 
 import sos.cleaner.preppers
 
@@ -53,10 +54,31 @@ def check_kinds(prepper, given, kinds):
             f"{', '.join(map(repr, murphy))}, the kind of no parser")
 
 
+# a prepper's method for a parser kind, the kind group 1 or 2, see
+# SoSPrepper.get_items_for_map() and get_parser_file_list()
+_KIND_METHOD = re.compile(r'^_get_items_for_(\w+)$|^_get_(\w+)_file_list$')
+
+
+def check_methods(prepper, kinds):
+    """Raise a TypeError where a method of ``prepper`` for a parser kind,
+    as ``_get_items_for_hostname()`` or ``_get_ip_file_list()``, names
+    none of ``kinds``: nothing would call it, and what it gives would
+    reach no map.
+    """
+    named = {match.group(1) or match.group(2)
+             for match in map(_KIND_METHOD.match, dir(prepper)) if match}
+    phantoms = sorted(named - set(kinds))
+    if phantoms:
+        raise TypeError(
+            f"{type(prepper).__name__} has methods for "
+            f"{', '.join(map(repr, phantoms))}, the kind of no parser")
+
+
 def prep_material(parsers, archive, prepper, kinds=None):
     """Read what ``prepper`` gives each of ``parsers`` for ``archive``,
     ahead of the allocation round that feeds it to the maps, see
-    ``check_kinds()`` for ``kinds``, by default those of ``parsers``.
+    ``check_kinds()`` and ``check_methods()`` for ``kinds``, by default
+    those of ``parsers``.
 
     :returns:   ``{parser kind: (files, items, regex_items, kinds)}``:
                 the files to parse as ``[(path, content), ...]``, the items
@@ -78,6 +100,7 @@ def prep_material(parsers, archive, prepper, kinds=None):
                            prepper.item_kinds(pname))
     if kinds is None:
         kinds = material
+    check_methods(prepper, kinds)
     check_kinds(prepper, prepper.regex_items, kinds)
     check_kinds(prepper, prepper.domains, kinds)
     return material
@@ -289,7 +312,7 @@ class Prepping():
         larger one that holds it is still placed inside it.
         """
         result = ScanResult()
-        with parser.cleaning_file(path):
+        with parser.in_file(path):
             for lineno, line in enumerate(content.splitlines(), start=1):
                 try:
                     for item, column in parser.scan_line(line):
@@ -341,7 +364,7 @@ class Prepping():
                 files, items = found[pname][:2]
                 real.extend(items)
                 for path, content in files:
-                    with parser.cleaning_file(path):
+                    with parser.in_file(path):
                         for line in content.splitlines():
                             real.extend(item for item, _ in
                                         parser.scan_line(line))

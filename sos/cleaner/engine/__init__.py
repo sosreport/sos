@@ -441,7 +441,7 @@ class FileEngine():
             self.archive.log_debug(f"Obfuscating {rel_name or filename}")
             with contextlib.ExitStack() as looking:
                 for _p in _parsers:
-                    looking.enter_context(_p.cleaning_file(rel_name))
+                    looking.enter_context(_p.in_file(rel_name))
                     if _p.map_file_key in action.lookups:
                         looking.enter_context(_p.looking_up_only())
                 subs = self._rewrite_file(filename, _parsers,
@@ -655,7 +655,7 @@ class FileEngine():
         with contextlib.ExitStack() as files:
             for parser in parsers:
                 files.enter_context(
-                    parser.cleaning_file(cleaned_as or rel_name))
+                    parser.in_file(cleaned_as or rel_name))
             for lineno, line in enumerate(lines, start=1):
                 if not line.strip():
                     continue
@@ -840,7 +840,7 @@ class FileEngine():
                                     newline='') as raw, \
                     contextlib.ExitStack() as files:
                 for _p in parsers:
-                    files.enter_context(_p.cleaning_file(rel_name))
+                    files.enter_context(_p.in_file(rel_name))
                 subs, changed = self._clean_lines(
                     raw, cleaned, parsers, is_audit_log(rel_name))
         except Exception as err:

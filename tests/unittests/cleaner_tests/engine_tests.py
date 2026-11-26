@@ -34,6 +34,7 @@ from sos.cleaner.engine import (PART_SIZE, SPLIT_SIZE, TEMP_PREFIX,
                                 FileEngine, FilePart, part_count)
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.parsers.ip_parser import SoSIPParser
+from sos.cleaner.parsers.username_parser import SoSUsernameParser
 from sos.cleaner.mappings.ip_map import SoSIPMap
 from sos.cleaner.mappings.mac_map import SoSMacMap
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
@@ -970,6 +971,74 @@ class FileEngineTests(unittest.TestCase):
         archive.update_sub_count.assert_called_once_with(1)
         self.assertEqual(engine.failed_files, [])
 
+    def test_a_parser_with_state_of_its_own_per_file_cleans_each_alike(self):
+        class QuietParser(SoSIPParser):
+            """Leaves the lines of a file named quiet.log alone"""
+            quiet = False
+
+            @contextlib.contextmanager
+            def cleaning_file(self, rel_name):
+                was, self.quiet = self.quiet, rel_name.endswith('quiet.log')
+                try:
+                    with super().cleaning_file(rel_name):
+                        yield
+                finally:
+                    self.quiet = was
+
+            def parse_line(self, line, tokens=None):
+                if self.quiet:
+                    return line, 0
+                return super().parse_line(line, tokens)
+
+        root = _workdir(self)
+        os.makedirs(join(root, 'var', 'log'))
+        paths = [join(root, 'var', 'log', name)
+                 for name in ('quiet.log', 'stompin.log')]
+        for path in paths:
+            with open(path, 'w', encoding='utf-8') as log:
+                log.write('peer 10.20.30.40 up\n')
+        archive = mock.Mock(extracted_path=root)
+        archive.fit_name_max.side_effect = lambda name: name
+        archive.should_skip_file.return_value = False
+        archive.should_remove_file.return_value = False
+        archive.is_packed_dir_tarball.return_value = False
+        engine = FileEngine(archive, False, 'obfuscate')
+        parser = QuietParser(config={})
+        engine.parsers = [parser]
+        result = ScanResult()
+        for path in paths:
+            engine.scan_arc_file(path, result)
+        value = parser.mapping.get('10.20.30.40')
+        engine.file_actions = result.files
+        # pass two's memo of the line from quiet.log answers it in no
+        # other file
+        with _pass_two(self, parser):
+            for path in paths:
+                engine.obfuscate_arc_file(path)
+        self.assertEqual([_content(path) for path in paths],
+                         ['peer 10.20.30.40 up\n', f"peer {value} up\n"])
+
+    def test_a_parser_has_its_file_only_by_overriding_cleaning_file(self):
+        # the memo keys by the file only for a parser that does, whether
+        # or not it enters the base's, so one that does not is given no
+        # file to act on; either runs the finders of the file
+        class OwnFiles(SoSUsernameParser):
+            @contextlib.contextmanager
+            def cleaning_file(self, rel_name):
+                yield
+
+        ps = 'sos_commands/process/ps_auxwwwm'
+        for parser, keyed in ((SoSUsernameParser(config={}), None),
+                              (OwnFiles(config={}), ps)):
+            with self.subTest(parser=type(parser).__name__), \
+                    parser.in_file(ps):
+                self.assertFalse(hasattr(parser, '_file'))
+                running, _, key = parser.cleaning_setup()
+                self.assertEqual(key, keyed)
+                self.assertEqual([type(finder).__name__
+                                  for finder in running.looking_up],
+                                 ['CutUserNames'])
+
     def test_an_engine_given_no_parsers_stops_the_run(self):
         root = _workdir(self)
         os.makedirs(os.path.join(root, 'var', 'log'))
@@ -1109,33 +1178,64 @@ class ByteOrderMarkTests(_ArchiveFixture, unittest.TestCase):
 
 
 class EnginePackageTests(unittest.TestCase):
-    """No module of a plug-in package imports sos.cleaner.engine. That
-    alone does not keep what is found and replaced from depending on how
-    a run is carried out: the tests that a worker that gives a value stops
-    the run, and that every parser cleans a report alike with and without
-    pass two's memo of lines, hold the parsers to that."""
+    """Of the cleaner, a module of a plug-in package imports only the
+    plug-in packages, ``exceptions`` and ``mapfile``: not the engine, the
+    archives or ``SoSCleaner``. That alone does not keep what is found
+    and replaced from depending on how a run is carried out: the tests
+    that a worker that gives a value stops the run, and that every parser
+    cleans a report alike with and without pass two's memo of lines, hold
+    the parsers to that."""
 
-    def test_no_plugin_package_imports_the_engine(self):
+    ALLOWED = ('codecs', 'mappings', 'parsers', 'finders', 'preppers',
+               'exceptions', 'mapfile')
+
+    def _outside(self, source):
+        """What ``source`` imports of the cleaner that it may not; sos
+        imports nothing relatively, so any such import is named"""
+        allowed = tuple(f"sos.cleaner.{name}" for name in self.ALLOWED)
+        found = []
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.ImportFrom) and node.level:
+                found.append(f"{'.' * node.level}{node.module or ''}")
+                continue
+            if isinstance(node, ast.Import):
+                imported = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                imported = [f"{node.module}.{alias.name}"
+                            for alias in node.names]
+            else:
+                continue
+            found.extend(
+                what for what in imported
+                if (what == 'sos.cleaner' or
+                    what.startswith('sos.cleaner.')) and
+                not any(what == name or what.startswith(f"{name}.")
+                        for name in allowed))
+        return found
+
+    def test_no_plugin_package_imports_the_rest_of_the_cleaner(self):
+        risc_architecture = ('from sos.cleaner import SoSCleaner\n'
+                             'import sos.cleaner.archives.sos\n'
+                             'from sos.cleaner.engine.scan import ScanResult\n'
+                             'from sos.cleaner.mappings import SoSMap\n'
+                             'from sos.cleaner.mapfile import FORMAT\n'
+                             'from sos.utilities import file_is_binary\n'
+                             'from ..engine.scan import ScanResult\n'
+                             'from .. import SoSCleaner\n')
+        self.assertEqual(
+            self._outside(risc_architecture),
+            ['sos.cleaner.SoSCleaner', 'sos.cleaner.archives.sos',
+             'sos.cleaner.engine.scan.ScanResult', '..engine.scan', '..'])
         cleaner_dir = os.path.dirname(sys.modules['sos.cleaner'].__file__)
         found = []
         for package in ('codecs', 'mappings', 'parsers', 'finders',
                         'preppers'):
             directory = join(cleaner_dir, package)
             for name in sorted(os.listdir(directory)):
-                if not name.endswith('.py'):
-                    continue
-                tree = ast.parse(_content(join(directory, name)))
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Import):
-                        imported = [alias.name for alias in node.names]
-                    elif isinstance(node, ast.ImportFrom):
-                        imported = [f"{node.module}.{alias.name}"
-                                    for alias in node.names]
-                    else:
-                        continue
+                if name.endswith('.py'):
                     found.extend(
-                        (f"{package}/{name}", what) for what in imported
-                        if what.startswith('sos.cleaner.engine'))
+                        (f"{package}/{name}", what) for what in
+                        self._outside(_content(join(directory, name))))
         self.assertEqual(found, [])
 
 

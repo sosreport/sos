@@ -211,6 +211,7 @@ class NameMaxTests(unittest.TestCase):
 class _LongKeywordParser:
     """Replaces a keyword with a value long enough to exceed NAME_MAX"""
 
+    map_file_key = 'keyword_map'
     skip_patterns = []
 
     def __init__(self):

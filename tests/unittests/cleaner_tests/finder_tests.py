@@ -254,7 +254,7 @@ class FinderTests(unittest.TestCase):
             parser = cls(config={})
             with self.subTest(parser=parser.name):
                 for name, line in rows:
-                    with parser.cleaning_file(f"proc/fs/nfsfs/{name}"):
+                    with parser.in_file(f"proc/fs/nfsfs/{name}"):
                         for item, _ in parser.scan_line(line):
                             parser.mapping.get(item)
                 # the server of a share mounted by its name is given a
@@ -262,16 +262,16 @@ class FinderTests(unittest.TestCase):
                 self.assertIn(server, parser.mapping.dataset)
                 with _pass_two(self, parser):
                     for name, line in rows:
-                        with parser.cleaning_file(f"proc/fs/nfsfs/{name}"):
+                        with parser.in_file(f"proc/fs/nfsfs/{name}"):
                             cleaned = parser.parse_line(line)[0]
                         digits = line.split()[1]
                         if len(digits) == (8 if cls is SoSIPParser else 32):
                             self.assertNotIn(digits, cleaned)
                         # elsewhere such a row is no NFS client's
-                        with parser.cleaning_file('var/log/messages'):
+                        with parser.in_file('var/log/messages'):
                             self.assertIn(digits, parser.parse_line(line)[0])
         parser = SoSIPParser(config={})
-        with parser.cleaning_file('proc/fs/nfsfs/servers'):
+        with parser.in_file('proc/fs/nfsfs/servers'):
             line = rows[0][1]
             for item, _ in parser.scan_line(line):
                 parser.mapping.get(item)
@@ -340,12 +340,12 @@ class FinderTests(unittest.TestCase):
                     self.assertTrue(any(finder.find(line)
                                         for _, line in cls_lines), finder)
                 for rel_name, line in cls_lines:
-                    with parser.cleaning_file(rel_name):
+                    with parser.in_file(rel_name):
                         for item, _ in parser.scan_line(line):
                             parser.mapping.get(item)
                 with _pass_two(self, parser):
                     for rel_name, line in cls_lines:
-                        with parser.cleaning_file(rel_name):
+                        with parser.in_file(rel_name):
                             self.assertNotEqual(parser.parse_line(line)[0],
                                                 line)
 
@@ -371,19 +371,19 @@ class FinderTests(unittest.TestCase):
         found = {}
         for rel_name, line in ((tags, 'v4=10-20-30-5 up'),
                                (log, 'v4=10-20-30-5 v4=10-99-0-7')):
-            with parser.cleaning_file(rel_name):
+            with parser.in_file(rel_name):
                 found[rel_name] = parser.scan_line(line)
         # only its own files give values, in pass one
         self.assertEqual(found, {tags: [('10.20.30.5', 3)], log: []})
         value = parser.mapping.get('10.20.30.5')
         with _pass_two(self, parser):
-            with parser.cleaning_file(tags):
+            with parser.in_file(tags):
                 self.assertEqual(
                     parser.parse_line('v4=10-20-30-5 up'),
                     (f"v4={value.replace('.', '-')} up", 1))
             # elsewhere the twin replaces what the map holds, and leaves
             # the rest as written, with no miss
-            with parser.cleaning_file(log):
+            with parser.in_file(log):
                 self.assertEqual(
                     parser.parse_line('v4=10-20-30-5 v4=10-99-0-7'),
                     (f"v4={value.replace('.', '-')} v4=10-99-0-7", 1))
@@ -413,7 +413,7 @@ class FinderFormTests(_ArchiveFixture, unittest.TestCase):
     def _in(parser, rel_name, line):
         """What pass one finds in ``line`` of the file ``rel_name``, and
         what pass two writes in its place."""
-        with parser.cleaning_file(rel_name):
+        with parser.in_file(rel_name):
             return parser.scan_line(line), parser.parse_line(line)[0]
 
     def test_a_bridge_id_gives_its_mac_written_unpadded_a_value(self):
@@ -525,18 +525,18 @@ class FinderFormTests(_ArchiveFixture, unittest.TestCase):
                      f"0:1:28:bc:9c:a:{unpadded(fake)};"),
                     # one made of no known address stays
                     (lease, '  ia-na 00:11:22:33 {', '  ia-na 00:11:22:33 {')):
-                with self.subTest(line=line), parser.cleaning_file(rel_name):
+                with self.subTest(line=line), parser.in_file(rel_name):
                     self.assertEqual(parser.parse_line(line)[0], written)
         # one that two known addresses end with is the first's, in order
         jumpin = SoSMacParser(config={})
         self._in(jumpin, lease, duid)
         first = jumpin.mapping.get('02:00:00:9a:bc:de')
-        with _pass_two(self, jumpin), jumpin.cleaning_file(lease):
+        with _pass_two(self, jumpin), jumpin.in_file(lease):
             self.assertEqual(jumpin.parse_line('ia-na 00:9a:bc:de {')[0],
                              f"ia-na {first[6:]} {{")
         # nor is a run of that length that is no client identifier
         line = 'x 1:0:9a:bc:de:0:1:0:1:28:bc:9c:a:52:54:0:9a:bc:de y'
-        with _pass_two(self, parser), parser.cleaning_file(lease):
+        with _pass_two(self, parser), parser.in_file(lease):
             self.assertEqual(parser.parse_line(line)[0], line)
 
     @staticmethod
@@ -562,7 +562,7 @@ class FinderFormTests(_ArchiveFixture, unittest.TestCase):
                     ('  ia-na 00:9a:bd:00 {', '  ia-na 00:9a:bd:00 {'),
                     # an index past 15
                     ('  ia-na 00:9a:bc:ee {', '  ia-na 00:9a:bc:ee {')):
-                with self.subTest(line=line), parser.cleaning_file(lease):
+                with self.subTest(line=line), parser.in_file(lease):
                     self.assertEqual(parser.parse_line(line)[0], written)
         # one two known addresses may give stays, as does one of two that
         # end alike; one an address's own octets make is its first lease's
@@ -578,7 +578,7 @@ class FinderFormTests(_ArchiveFixture, unittest.TestCase):
                  'ia-na 00:9a:bc:df {', 'ia-na 00:9a:bc:df {')):
             parser = self._iaid_parser(*macs)
             with self.subTest(macs=macs), _pass_two(self, parser), \
-                    parser.cleaning_file(lease):
+                    parser.in_file(lease):
                 self.assertEqual(parser.parse_line(line)[0], written)
 
     def test_an_iaid_libvirt_writes_in_decimal_is_written_from_its_value(self):
@@ -586,7 +586,7 @@ class FinderFormTests(_ArchiveFixture, unittest.TestCase):
                                    ('52:56:00:00:00:02', '53:4f:53:00:00:20'))
         first, second = int('53000010', 16), int('53000011', 16)
         status = 'var/lib/libvirt/dnsmasq/virbr0.status'
-        with _pass_two(self, parser), parser.cleaning_file(status):
+        with _pass_two(self, parser), parser.in_file(status):
             for line, written in (
                     # 0x009abcde, then a later lease's, a temporary one's
                     ('    "iaid": "10140894",', f'    "iaid": "{first}",'),
@@ -611,11 +611,11 @@ class FinderFormTests(_ArchiveFixture, unittest.TestCase):
         lines = ('Port GUID: 0x0002c90300a1b2c5',
                  'Port GUID: 0X0002C90300A1B2C6')
         for line in lines:
-            with parser.cleaning_file(ibstat):
+            with parser.in_file(ibstat):
                 for item, _ in parser.scan_line(line):
                     parser.mapping.get(item)
         parser.prepare_lookups()
-        with _pass_two(self, parser), parser.cleaning_file(ibstat):
+        with _pass_two(self, parser), parser.in_file(ibstat):
             for line in lines:
                 with self.subTest(line=line):
                     written = parser.parse_line(line)[0]
