@@ -80,6 +80,9 @@ class PrepPaths():
         self.patterns.add(pattern)
         return []
 
+    def latest_manifest(self):
+        return {}
+
     def wanted(self, rel_name):
         """Whether the preppers read ``rel_name``, as ``glob_files()`` of
         an archive matches a pattern: a wildcard never matches a '/'.

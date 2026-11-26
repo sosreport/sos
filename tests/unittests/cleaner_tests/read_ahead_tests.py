@@ -24,7 +24,7 @@ from sos.cleaner.mappings.mac_map import SoSMacMap
 from sos.cleaner.preppers.hostname import HostnamePrepper
 from sos.cleaner.preppers.usernames import UsernamePrepper
 from sos.cleaner.archives.sos import SoSReportArchive
-from sos.cleaner.engine.prep import Prepping
+from sos.cleaner.engine.prep import Prepping, prep_material
 from sos.cleaner.engine.rounds import AllocationRounds
 from sos.options import SoSOptions
 from tests.unittests.cleaner_tests.cleaner_utils import (_in_place_cleaner,
@@ -59,6 +59,15 @@ class HarvestNodeTests(unittest.TestCase):
             tar.add(root, arcname='sosreport-gibson')
         archive = SoSReportArchive(tarball, workdir, False, 'keep')
         return harvest_node(archive, wanted)
+
+    def test_every_prepper_lists_the_files_it_reads(self):
+        cleaner, _ = _in_place_cleaner(self, _workdir(self))
+        wanted = PrepPaths()
+        for prepper in Prepping(cleaner.context).preppers():
+            with self.subTest(prepper=prepper.name):
+                prep_material(cleaner.parsers, wanted, prepper)
+        self.assertIn('sos_commands/samba/wbinfo_--domain_._--domain-users',
+                      wanted.paths)
 
     def test_an_audit_log_keeps_the_records_items_are_taken_from(self):
         logs = {'var/log/audit/audit.log':

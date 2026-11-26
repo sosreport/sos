@@ -10,6 +10,7 @@ one of them uses.
 """
 import contextlib
 import fnmatch
+import json
 import logging
 import os
 import shutil
@@ -88,13 +89,20 @@ def _pack(source, dest, mode='w:xz', tar_filter=None):
 
 def _stub_report(files, is_sos=True, is_insights=False):
     """A stand-in for a report archive holding ``files``"""
+    def manifest():
+        try:
+            return json.loads(files.get('sos_reports/manifest.json', '{}'))
+        except ValueError:
+            return {}
+
     return mock.Mock(
         spec_set=('is_sos', 'is_insights', 'get_file_content', 'glob_files',
-                  'engine', 'ui_name', 'archive_name'),
+                  'engine', 'ui_name', 'archive_name', 'latest_manifest'),
         is_sos=is_sos, is_insights=is_insights, ui_name='sosreport-gibson',
         archive_name='sosreport-gibson',
         get_file_content=lambda path: files.get(path, ''),
-        glob_files=lambda pattern: _globbed(files, pattern))
+        glob_files=lambda pattern: _globbed(files, pattern),
+        latest_manifest=manifest)
 
 
 def _leaving():

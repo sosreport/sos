@@ -976,6 +976,9 @@ class PrepperTests(unittest.TestCase):
             def glob_files(self, _pattern):
                 return []
 
+            def latest_manifest(self):
+                return {}
+
             def get_file_content(self, path):
                 if 'lastlog' in path or 'last' in path:
                     return ('nova                     pts/0    10.0.0.1'
@@ -1019,6 +1022,9 @@ class PrepperTests(unittest.TestCase):
 
             def glob_files(self, _pattern):
                 return []
+
+            def latest_manifest(self):
+                return {}
 
             def get_file_content(self, path):
                 if path == 'etc/sssd/sssd.conf':
@@ -1118,11 +1124,13 @@ class PrepperTests(unittest.TestCase):
                 'joey@ellingson.example pts/0 10.0.0.1 Mon\n'
                 'ELLINGSON\\cereal pts/1 10.0.0.2 Tue\n',
         }
-        archive = mock.Mock(spec_set=('get_file_content', 'glob_files'),
+        archive = mock.Mock(spec_set=('get_file_content', 'glob_files',
+                                      'latest_manifest'),
                             get_file_content=lambda path: files.get(path,
                                                                     ''),
                             glob_files=lambda pattern: _globbed(files,
-                                                                pattern))
+                                                                pattern),
+                            latest_manifest=dict)
         prepper = UsernamePrepper(SoSOptions(usernames=['test', 'ubuntu',
                                                         'razor']))
         items = prepper.get_items_for_map('username', archive)
@@ -1142,6 +1150,9 @@ class PrepperTests(unittest.TestCase):
 
             def glob_files(self, _pattern):
                 return []
+
+            def latest_manifest(self):
+                return {}
 
             def get_file_content(self, path):
                 if path == 'etc/sssd/sssd.conf':
@@ -1401,6 +1412,25 @@ class PrepSourceReadingTests(unittest.TestCase):
                 'failed to call wbcListUsers: WBC_ERR_WINBIND_NOT_AVAILABLE\n'
                 'Error looking up domain users\n'}))
         self.assertEqual(sorted(items), [])
+
+    def test_a_domain_login_named_as_a_plugin_that_ran_keeps_its_domain(self):
+        # as the manifest lists the plugins, though some wrote no command
+        # output, and as sos_commands/ holds the others
+        prepper = UsernamePrepper(SoSOptions(usernames=[]))
+        manifest = {'components': {'report': {'plugins': {
+            'sssd': {}, 'ldap': {}, 'ovirt_engine': {}}}}}
+        items = prepper.get_items_for_map('username', _stub_report({
+            'sos_reports/manifest.json': json.dumps(manifest),
+            'sos_commands/kdump/kdumpctl_status': 'ok\n',
+            'sos_commands/samba/wbinfo_--domain_._--domain-users': ''.join(
+                f"ELLINGSON\\{login}\n" for login in (
+                    'sssd', 'ldap', 'engine', 'kdump', 'vmware', 'reports',
+                    'dade')),
+        }))
+        self.assertEqual(sorted(items), [
+            'dade', 'ellingson\\dade', 'ellingson\\engine',
+            'ellingson\\kdump', 'ellingson\\ldap', 'ellingson\\reports',
+            'ellingson\\sssd', 'ellingson\\vmware'])
 
     def test_a_name_older_last_cuts_short_is_the_cut_form_of_its_name(self):
         line = 'pts/0  10.0.0.5  Sun Nov 15 10:01:02 2026   still logged in'

@@ -195,6 +195,9 @@ class SoSHostnameMap(SoSMap):
         'audit', 'boot', 'cloud', 'compute', 'config', 'controller', 'group',
         'journal', 'linux', 'local', 'network', 'secure', 'security',
         'shell', 'status', 'system', 'worker',
+        # of sos_commands/, sos_reports/ and sos_strings/, which a second
+        # run and support tools look for by name
+        'commands', 'reports', 'strings',
         # systemd's unit types, as of basic.target.wants
         'automount', 'device', 'mount', 'path', 'scope', 'service', 'slice',
         'socket', 'swap', 'target', 'timer',
