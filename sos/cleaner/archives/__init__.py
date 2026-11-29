@@ -1157,11 +1157,17 @@ class SoSObfuscationArchive():
             self.log_debug(f"Removing {self.extracted_path}")
             shutil.rmtree(self.extracted_path)
         except OSError:
-            os.chmod(self.extracted_path, stat.S_IWUSR)
             if os.path.isfile(self.extracted_path):
                 os.remove(self.extracted_path)
-            else:
-                shutil.rmtree(self.extracted_path)
+                return
+            # a directory whose mode keeps what is in it from being removed:
+            # the owner is given every bit of each first, the top one's too
+            self._add_owner_bits(self.extracted_path, stat.S_IRWXU)
+            for dirname, dirs, _ in os.walk(self.extracted_path):
+                for name in dirs:
+                    self._add_owner_bits(os.path.join(dirname, name),
+                                         stat.S_IRWXU)
+            shutil.rmtree(self.extracted_path)
 
     def remove_extraction_dir(self):
         """Remove the directory ``extract_archive()`` made for the tarball,

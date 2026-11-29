@@ -36,7 +36,8 @@ from sos.cleaner.engine.scan import (CERTIFICATE, CLEANED, FAILED, KEEP,
                                      PACKED, REMOVE, SCAN, SKIP, SYMLINK,
                                      UNPARSED, FileAction, ScanResult,
                                      plugins_of)
-from sos.cleaner.exceptions import CleanerFatalError, system_failure
+from sos.cleaner.exceptions import (CleanerFatalError, file_failure,
+                                    system_failure)
 from sos.utilities import (file_is_binary, sos_get_command_output,
                            file_is_certificate)
 
@@ -51,13 +52,16 @@ _BOMS = (
 )
 
 
-# a text file larger than this, or than an even share of the files of its
-# pass per job where that is larger, is cleaned in parts, see
-# FileEngine.plan_work(). sos collect's pass one, whose files stream in,
-# cuts one larger than this alone, see CollectScan
-SPLIT_SIZE = 64 * 1024 * 1024
 # the least a part of a file cut in parts holds, see part_count()
 PART_SIZE = 8 * 1024 * 1024
+# a text file larger than this is cleaned in parts, see
+# FileEngine.plan_work(), however large the rest of its pass: a log that
+# names hosts and addresses on each line takes a worker far longer than
+# as many bytes of most files, and sos report keeps up to 25 MiB of each
+# log by default. It is no less than twice PART_SIZE, so that no part is
+# smaller than that. sos collect's pass one cuts such a file too, see
+# CollectScan
+SPLIT_SIZE = 2 * PART_SIZE
 # the cleaned copies written beside the files being cleaned, named for the
 # process that started the run, so that what a stopped run left in a
 # directory target is known for its own, see FileEngine.remove_temps()
@@ -90,12 +94,6 @@ PartWritten = namedtuple('PartWritten', ('part', 'temp', 'subs', 'changed',
 PartWritten.__doc__ = """What pass two made of a ``FilePart``: the file it
 was written to, ``temp``, the matches it found, whether a line of it
 changed, and if it could not be cleaned, why, with no file written."""
-
-
-def split_limit(total, jobs):
-    """The size above which a text file of a pass over ``total`` bytes of
-    files with ``jobs`` workers is cut in parts, see ``SPLIT_SIZE``."""
-    return max(SPLIT_SIZE, total // max(jobs, 1))
 
 
 def part_count(size, jobs, limit):
@@ -578,7 +576,8 @@ class FileEngine():
             raise CleanerFatalError(
                 f"'{rel_name}' could not be obfuscated: {err!r}") from err
         self.archive.log_info(f"Removing '{rel_name}' from archive, as it "
-                              f"could not be obfuscated: {err}")
+                              f"could not be obfuscated: "
+                              f"{file_failure(err)}")
         try:
             # a certificate may already have been replaced by its text
             for path in (filename, f"{filename}.text"):
@@ -635,7 +634,8 @@ class FileEngine():
                     f"'{rel_name}' could not be scanned: {err!r}") from err
             # pass two would clean it with maps that lack its items
             self.archive.log_info(f"'{rel_name}' could not be scanned and "
-                                  f"is to be removed: {err}")
+                                  f"is to be removed: "
+                                  f"{file_failure(err)}")
             result.files[rel_name] = FileAction(FAILED, ())
 
     @staticmethod
@@ -747,9 +747,11 @@ class FileEngine():
 
     def plan_work(self, files, jobs, actions=None):
         """The work of either pass over ``files``: each file as it is, but
-        a text file larger than ``split_limit()`` in parts, see ``cut()``,
-        as many as that size takes up to ``jobs``. The work is given as
-        files are, ``(path or FilePart, size)``, largest first.
+        a text file larger than ``SPLIT_SIZE`` in parts, see ``cut()``,
+        as many as that size takes up to ``jobs``, other than the report's
+        manifest, from which pass one reads the plugins that ran whole. The
+        work is given as files are, ``(path or FilePart, size)``, largest
+        first.
 
         :param files:   ``(path, size)`` of each file
         :type files:    ``list``
@@ -760,16 +762,18 @@ class FileEngine():
 
         :raises CleanerFatalError: if the system fails a file's read
         """
-        limit = split_limit(sum(size for _, size in files), jobs)
         work = []
         for path, size in files:
             parts = None
             action = None
             if actions is not None:
                 action = actions.get(self._rel(path))
-            if jobs > 1 and size > limit and (actions is None or action):
+            if jobs > 1 and size > SPLIT_SIZE and \
+                    self._rel(path) != MANIFEST and \
+                    (actions is None or action):
                 try:
-                    parts = self.cut(path, part_count(size, jobs, limit),
+                    parts = self.cut(path,
+                                     part_count(size, jobs, SPLIT_SIZE),
                                      action)
                 except Exception as err:
                     if system_failure(err):
@@ -809,7 +813,8 @@ class FileEngine():
                 raise CleanerFatalError(
                     f"'{rel_name}' could not be scanned: {err!r}") from err
             self.archive.log_info(f"'{rel_name}' could not be scanned and "
-                                  f"is to be removed: {err}")
+                                  f"is to be removed: "
+                                  f"{file_failure(err)}")
             result.add_part(part, rel_name, None, None)
 
     def obfuscate_part(self, part):
@@ -847,7 +852,8 @@ class FileEngine():
                 raise CleanerFatalError(
                     f"'{rel_name}' could not be obfuscated: {err!r}"
                 ) from err
-            return PartWritten(part, None, 0, False, str(err))
+            return PartWritten(part, None, 0, False,
+                               file_failure(err))
         except BaseException:
             # a Ctrl-C
             if cleaned is not None and os.path.exists(cleaned.name):

@@ -19,6 +19,7 @@ import fnmatch
 import multiprocessing
 import signal
 import stat
+import sys
 import tempfile
 import threading
 
@@ -51,7 +52,7 @@ from sos.cleaner.archives.sos import (SoSReportArchive, SoSReportDirectory,
                                       SoSCollectorDirectory)
 from sos.cleaner.archives.generic import DataDirArchive, TarballArchive
 from sos.cleaner.archives.insights import InsightsArchive
-from sos.utilities import get_human_readable, is_executable
+from sos.utilities import get_human_readable, is_executable, reader_gone
 
 # Set multiprocessing start method to 'fork' to ensure proper logging
 # inheritance. This is particularly important in Python 3.14+ where the
@@ -175,6 +176,26 @@ def write_whole(path, data):
             with contextlib.suppress(OSError):
                 os.remove(path)
         raise
+
+
+def quiet_when_unread(handler):
+    """Have ``handler``, which logs to the console, send its stream to
+    os.devnull once a write fails as the stream's reader is gone, see
+    ``reader_gone()``, rather than say why: the run then goes on and ends
+    as it would have. Any other failure is said as logging says it.
+    """
+    if getattr(handler, 'sos_unread', False):
+        return
+    handle_error = handler.handleError
+
+    def handled(record):
+        if isinstance(sys.exc_info()[1], BrokenPipeError) and \
+                reader_gone(handler.stream):
+            return
+        handle_error(record)
+
+    handler.handleError = handled
+    handler.sos_unread = True
 
 
 def tree_size(path):
@@ -326,6 +347,11 @@ class SoSCleaner(SoSComponent):
             # we are running `sos clean` directly
             super().__init__(parser, args, cmdline)
             self.from_cmdline = True
+            for logger in (self.soslog, self.ui_log):
+                for handler in logger.handlers:
+                    if getattr(handler, 'stream', None) in (sys.stdout,
+                                                            sys.stderr):
+                        quiet_when_unread(handler)
         else:
             # we are being hooked by either SoSReport or SoSCollector, don't
             # re-init everything as that will cause issues, but instead load
@@ -786,23 +812,55 @@ third party.
             # a CleanerTerminated for a SIGTERM or SIGHUP, or a Ctrl-C
             self.exit_canceled(err)
         except CleanerFatalError as err:
-            self.rounds.stop()
-            self.restore_targets()
-            if self.in_place:
-                raise
-            if isinstance(err, CleanerMoveError):
-                self.ui_error(f"\nUnable to write {self.opts.target}: "
-                              f"{err}\n")
-            else:
-                self.ui_error(
-                    f"\nUnable to obfuscate {self.opts.target}: {err}\n"
-                    "The target was not fully obfuscated and no obfuscated "
-                    "archive was written.\n"
-                )
+            with self.signals_held():
+                self.rounds.stop()
+                self.restore_targets()
+                if self.in_place:
+                    raise
+                if isinstance(err, CleanerMoveError):
+                    self.ui_error(f"\nUnable to write {self.opts.target}: "
+                                  f"{err}\n")
+                else:
+                    self.ui_error(
+                        f"\nUnable to obfuscate {self.opts.target}: {err}\n"
+                        "The target was not fully obfuscated and no "
+                        "obfuscated archive was written.\n"
+                    )
+                    self.say_partly_cleaned()
+                self.cleanup()
+                self._exit(EXIT_FAILED)
+        except Exception:
+            # whatever else stops the run, as a write to a console whose
+            # reader is gone: a directory target gets back what it had
+            with self.signals_held():
+                self.stop_workers()
+                self.rounds.stop()
+                self.restore_targets()
                 self.say_partly_cleaned()
-            self.cleanup()
-            self._exit(EXIT_FAILED)
+                raise
         return None
+
+    @contextlib.contextmanager
+    def signals_held(self):
+        """Hold, within this, the signals that stop a run, so that one sent
+        while a failed run restores a directory target, and says so, does
+        not stop that part way, as ``exit_canceled()`` ignores them. Report
+        and collect, which handle them, take those sent once it ends. A run
+        of sos clean itself, which ends as it leaves this, ignores them from
+        then on, as ``exit_canceled()`` does. Only this thread holds them,
+        the one thread of sos clean: where report runs another, one sent
+        may still stop the restore.
+        """
+        held = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        was = signal.pthread_sigmask(signal.SIG_BLOCK, held)
+        try:
+            yield
+        finally:
+            if not self.in_place and \
+                    threading.current_thread() is threading.main_thread():
+                for signum in held:
+                    signal.signal(signum, signal.SIG_IGN)
+            signal.pthread_sigmask(signal.SIG_SETMASK, was)
 
     def restore_targets(self):
         """Give each directory target back the modes, times and owners its
@@ -888,6 +946,11 @@ third party.
         for a cancel, or EXIT_TERMINATED for a SIGTERM, naming the tmp dir,
         which is left in place.
         """
+        if threading.current_thread() is threading.main_thread():
+            # another signal would stop the restore, and what is said
+            # after it, part way
+            for tanker in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(tanker, signal.SIG_IGN)
         # a signal sent to this process alone does not reach the workers
         self.stop_workers()
         self.rounds.stop()
@@ -1035,9 +1098,10 @@ third party.
         try:
             left = move_out(arc_path, final_path)
         except OSError as err:
-            if chksum_path is not None:
-                with contextlib.suppress(OSError):
-                    os.remove(chksum_path)
+            for written in (chksum_path, self._log_beside()):
+                if written is not None:
+                    with contextlib.suppress(OSError):
+                        os.remove(written)
             if os.path.isdir(arc_path):
                 raise CleanerMoveError(
                     f"{arc_path} is obfuscated where it is, but could not "

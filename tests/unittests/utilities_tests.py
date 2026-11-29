@@ -23,7 +23,7 @@ from sos import utilities
 from sos.utilities import (grep, is_executable, sos_get_command_output,
                            find, tail, shell_out, tac_logs, StdinWriter,
                            SoSTimeoutError, BlockXZFile, file_is_binary,
-                           magic_mod)
+                           magic_mod, ProgressBar, reader_gone)
 
 TEST_DIR = os.path.dirname(__file__)
 
@@ -188,6 +188,39 @@ class FileIsBinaryTest(unittest.TestCase):
             thread.start()
             thread.join()
         self.assertEqual(opened.call_count, 2)
+
+
+class ProgressBarTest(unittest.TestCase):
+
+    def test_the_bar_stops_once_its_reader_is_gone(self):
+        gone = mock.Mock()
+        gone.write.side_effect = BrokenPipeError(32, 'Broken pipe')
+        progress = ProgressBar('Scanning ', 10)
+        with mock.patch('sys.stdout', gone):
+            progress.update(1)
+            progress.clear()
+            progress.finish()
+        self.assertEqual(gone.write.call_count, 1)
+
+    def test_a_stream_whose_reader_is_gone_goes_to_devnull(self):
+        # as a console piped to 'head' once it has read its lines
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        with open(write_end, 'w', encoding='utf-8') as console:
+            progress = ProgressBar('Scanning ', 10)
+            with mock.patch('sys.stdout', console):
+                progress.update(1)
+                progress.finish()
+            self.assertTrue(os.path.samestat(os.fstat(console.fileno()),
+                                             os.stat(os.devnull)))
+            # what a fork of this process writes at its exit, too
+            console.write('the plague\n')
+            console.flush()
+
+    def test_a_stream_with_no_descriptor_is_left_as_it_is(self):
+        for stream in (StringIO(), mock.Mock()):
+            with self.subTest(stream=type(stream).__name__):
+                self.assertFalse(reader_gone(stream))
 
 
 class TacTest(unittest.TestCase):

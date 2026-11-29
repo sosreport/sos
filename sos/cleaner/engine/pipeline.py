@@ -812,8 +812,9 @@ class ArchivePipeline():
                     self._take(self.runs[tag[0]], tag[1], sent)
                 self._show_progress()
         except BaseException:
-            self._hide_bar()
+            # first, as blanking the bar may fail too
             self.children.stop()
+            self._hide_bar()
             raise
         self.results.completed_reports.extend(
             run.archive for run in self.runs if run.cleaned)
@@ -976,11 +977,17 @@ class ArchivePipeline():
             # from a child of an archive already given up
             return
         if what in ('scan', 'obfuscate'):
-            run.pool.take(sent)
+            pool = run.pool
+            pool.take(sent)
             # the worker that sent it is on its way out: see it gone, so
-            # that the place it leaves is filled now and not a tick later
-            connection.wait([proc.sentinel for proc in run.pool.processes
-                             if proc.exitcode is None], timeout=LEAVE)
+            # that the place it leaves is filled now and not a tick later.
+            # Each worker sends one result, so with as many gone as have
+            # sent, the sender is gone already, and the others are busy
+            alive = [proc.sentinel for proc in pool.processes
+                     if proc.exitcode is None]
+            if alive and len(pool.processes) - len(alive) < \
+                    len(pool.results) + len(pool.errors):
+                connection.wait(alive, timeout=LEAVE)
             return
         outcome, value = sent
         if outcome == Step.SAID:

@@ -28,9 +28,10 @@ from unittest import mock
 
 import sos.utilities
 from sos.cleaner.archives.members import FIRST_USER_ID
-from sos.cleaner.exceptions import CleanerFatalError
+from sos.cleaner.exceptions import CleanerFatalError, file_failure
 from sos.cleaner.archives import MANIFEST
-from sos.cleaner.engine import TEMP_PREFIX, FileEngine, FilePart
+from sos.cleaner.engine import (PART_SIZE, SPLIT_SIZE, TEMP_PREFIX,
+                                FileEngine, FilePart, part_count)
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.mappings.ip_map import SoSIPMap
@@ -634,6 +635,24 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
                 with open(join(root, 'var/log/garbage'), 'rb') as f:
                     self.assertEqual(f.read(), before)
 
+    def test_an_error_in_sos_is_logged_without_its_message(self):
+        # its message may hold the data of the line it failed on
+        parser = SoSIPParser(config={})
+        # as the engine has it, with its traceback, which assertRaises drops
+        said = None
+        with mock.patch.object(SoSIPParser, '_may_match',
+                               side_effect=KeyError('10.0.0.9')):
+            try:
+                parser.scan_line('cookie from 10.0.0.9')
+            except KeyError as err:
+                said = file_failure(err)
+        self.assertRegex(said, r'^KeyError at sos/cleaner/parsers/'
+                               r'\w+\.py:\d+, an error in sos$')
+        self.assertNotIn('10.0.0.9', said)
+        # an error of the file itself is given whole
+        err = OSError(errno.EACCES, 'Permission denied', 'var/log/garbage')
+        self.assertEqual(file_failure(err), str(err))
+
     def test_a_file_pass_one_fails_on_is_removed_and_reported(self):
         # pass two would clean it with no values for what pass one did
         # not record
@@ -1095,7 +1114,7 @@ class SplitFileTests(_ArchiveFixture, unittest.TestCase):
                 mock.patch.object(FileEngine, 'plan_work', planned))
             if limit is not None:
                 stack.enter_context(mock.patch(
-                    'sos.cleaner.engine.split_limit', return_value=limit))
+                    'sos.cleaner.engine.SPLIT_SIZE', limit))
             archive = DataDirArchive(copy, cleaner.tmpdir, False,
                                      'obfuscate')
             archive.engine.parsers = cleaner.parsers
@@ -1156,15 +1175,24 @@ class SplitFileTests(_ArchiveFixture, unittest.TestCase):
 
         def failing(engine, line, parsers=None):
             if 'davinci' in line:
-                raise RuntimeError('garbage')
+                # as an error's message may hold the line
+                raise RuntimeError(f"garbage in {line!r}")
             return obfuscate_line(engine, line, parsers)
 
         runs = []
-        with mock.patch.object(FileEngine, 'obfuscate_line', failing):
+        with mock.patch.object(FileEngine, 'obfuscate_line', failing), \
+                self.assertLogs('sos', level='INFO') as logs:
             for limit in (None, 2048):
                 cleaner, copy, plans = self._clean(workdir, root, limit)
                 runs.append(self._written(cleaner, copy))
         self.assertEqual(self._cut(plans), [True, True])
+        # the log names the error, not the line its message holds
+        removed = [line for line in logs.output
+                   if "Removing 'var/log/messages'" in line]
+        self.assertTrue(removed, logs.output)
+        for line in removed:
+            self.assertIn('RuntimeError at sos/', line)
+        self.assertFalse([line for line in logs.output if 'davinci' in line])
         self.assertEqual(runs[1], runs[0])
         files, _, _, _, failed = runs[1]
         self.assertEqual(failed, ['var/log/messages'])
@@ -1233,6 +1261,45 @@ class SplitFileTests(_ArchiveFixture, unittest.TestCase):
                     archive_worker(pool)
                 pool.send.assert_not_called()
                 self.assertEqual(self._copies(root), [])
+
+    def test_a_log_of_tens_of_mib_is_cut_and_no_part_is_too_small(self):
+        mib = 1024 * 1024
+        self.assertLess(SPLIT_SIZE, 20 * mib)
+        self.assertEqual(part_count(20 * mib, 4, SPLIT_SIZE), 2)
+        small = []
+        for jobs in range(1, 17):
+            for size in range(SPLIT_SIZE + 1, 300 * mib, mib // 4):
+                if size // part_count(size, jobs, SPLIT_SIZE) < PART_SIZE:
+                    small.append((size, jobs))
+        self.assertEqual(small, [])
+
+    def test_a_log_of_tens_of_mib_is_cut_however_large_the_report(self):
+        # a log naming hosts on each line costs a worker more than as many
+        # bytes of the rest, so its size alone decides
+        workdir, root = self._tree()
+        engine = DataDirArchive(root, workdir, False, 'obfuscate').engine
+        engine.archive.extract()
+        mib = 1024 * 1024
+        log = join(root, 'var/log/messages')
+        for jobs, cuts in ((1, []), (4, [mock.call(log, 3, None)])):
+            with self.subTest(jobs=jobs), \
+                    mock.patch.object(engine, 'cut', return_value=None) as cut:
+                like_the_rest = [(f"sys/{num}", 10 * mib)
+                                 for num in range(40)]
+                engine.plan_work([(log, 25 * mib)] + like_the_rest, jobs)
+                self.assertEqual(cut.call_args_list, cuts)
+
+    def test_a_manifest_is_never_cut(self):
+        # pass one reads from it the plugins that ran, whose words are kept
+        workdir, root = self._tree()
+        engine = DataDirArchive(root, workdir, False, 'obfuscate').engine
+        engine.archive.extract()
+        mib = 1024 * 1024
+        log = join(root, 'var/log/messages')
+        manifest = join(root, 'sos_reports/manifest.json')
+        with mock.patch.object(engine, 'cut', return_value=None) as cut:
+            engine.plan_work([(log, 25 * mib), (manifest, 25 * mib)], 4)
+        self.assertEqual(cut.call_args_list, [mock.call(log, 3, None)])
 
     def test_a_file_is_cut_at_the_ends_of_its_lines(self):
         workdir, root = self._tree()

@@ -10,6 +10,8 @@
 
 
 import errno
+import os
+import traceback
 
 
 # exit statuses of sos clean, and of sos report and sos collect when they
@@ -26,6 +28,25 @@ EXIT_TERMINATED = 143
 # read-only disk, a quota or file size limit reached, or no memory
 SYSTEM_ERRNOS = frozenset((errno.ENOSPC, errno.EDQUOT, errno.EFBIG,
                            errno.EIO, errno.EROFS, errno.ENOMEM))
+
+
+def file_failure(err):
+    """``err``, which a file was removed for, as the log names it. A
+    reason the cleaner gives as text, or an ``OSError``, the file's, is
+    given whole. Any other error is one in sos, named by its type and the
+    last place in sos it passed through, not by its message, which can
+    hold what the file holds.
+    """
+    if isinstance(err, (str, OSError)):
+        return str(err)
+    capsize = os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))))
+    frames = [frame for frame in traceback.extract_tb(err.__traceback__)
+              if frame.filename.startswith(os.path.join(capsize, 'sos',
+                                                        ''))]
+    where = (f" at {os.path.relpath(frames[-1].filename, capsize)}:"
+             f"{frames[-1].lineno}") if frames else ''
+    return f"{type(err).__name__}{where}, an error in sos"
 
 
 def system_failure(err):

@@ -10,7 +10,9 @@ import argparse
 import contextlib
 import errno
 import io
+import itertools
 import json
+import logging
 import multiprocessing
 import os
 import re
@@ -26,8 +28,8 @@ from os.path import join
 from unittest import mock
 
 import sos.cleaner
-from sos.cleaner import (SoSCleaner, move_out, put_in_place, tree_size,
-                         write_whole)
+from sos.cleaner import (SoSCleaner, move_out, put_in_place,
+                         quiet_when_unread, tree_size, write_whole)
 from sos.cleaner.mapfile import MapFile, FORMAT
 from sos.cleaner.exceptions import (CleanerFatalError, CleanerTerminated,
                                     EXIT_FAILED, EXIT_TERMINATED)
@@ -41,7 +43,7 @@ from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.mappings.username_map import SoSUsernameMap
-from sos.cleaner.engine.pipeline import ArchiveRun
+from sos.cleaner.engine.pipeline import ArchivePipeline, ArchiveRun
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _as_sos_clean,
                                                          _big_log,
@@ -697,6 +699,67 @@ class CleanerLifetimeTests(unittest.TestCase):
                 self.assertIn(f"temporary directory {cleaner.tmpdir} was "
                               "left in place", logs.output[-1])
 
+    def test_a_cancel_restores_with_signals_ignored(self):
+        # another one would stop the restore, and the messages, part way
+        with tempfile.TemporaryDirectory() as workdir:
+            cleaner, _ = self._cleaner(workdir, quiet=True)
+            order = []
+            with mock.patch('sos.cleaner.signal.signal',
+                            side_effect=lambda signum, _: order.append(
+                                signum)), \
+                    mock.patch.object(cleaner, 'restore_targets',
+                                      side_effect=lambda: order.append(
+                                          'restore')):
+                self._cancel_during(cleaner, [])
+            self.assertEqual(order, [signal.SIGINT, signal.SIGTERM,
+                                     signal.SIGHUP, 'restore'])
+
+    def test_a_failed_run_restores_with_signals_held(self):
+        # one sent then would stop the restore, and the messages, part way
+        class HungUp(Exception):
+            pass
+
+        def hang_up(*_):
+            raise HungUp()
+
+        restored = []
+
+        def davinci_virus():
+            os.kill(os.getpid(), signal.SIGHUP)
+            restored.append(True)
+
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, signum, signal.getsignal(signum))
+        for stop, in_place in itertools.product(
+                (CleanerFatalError('disk full'), BrokenPipeError(32, 'pipe')),
+                (False, True)):
+            with self.subTest(stop=type(stop).__name__, in_place=in_place), \
+                    tempfile.TemporaryDirectory() as workdir:
+                signal.signal(signal.SIGHUP, hang_up)
+                cleaner, _ = self._cleaner(workdir, quiet=True)
+                cleaner.in_place = in_place
+                restored.clear()
+                with mock.patch.object(cleaner, '_execute',
+                                       side_effect=stop), \
+                        mock.patch.object(cleaner, 'restore_targets',
+                                          side_effect=davinci_virus), \
+                        mock.patch.object(cleaner, 'ui_error'), \
+                        mock.patch.object(cleaner, 'cleanup'), \
+                        mock.patch.object(cleaner, '_exit',
+                                          side_effect=SystemExit):
+                    with self.assertRaises(BaseException) as raised:
+                        cleaner.execute()
+                self.assertEqual(restored, [True])
+                # report and collect take it once the restore is done; sos
+                # clean ignores it as it ends, failed
+                fatal = isinstance(stop, CleanerFatalError)
+                self.assertIsInstance(
+                    raised.exception, HungUp if in_place else
+                    SystemExit if fatal else BrokenPipeError)
+                self.assertIs(signal.getsignal(signal.SIGHUP),
+                              hang_up if in_place else signal.SIG_IGN)
+                cleaner.finalize()
+
     def test_a_cancel_before_any_archive_is_cleaned_is_a_cancel(self):
         with tempfile.TemporaryDirectory() as workdir:
             cleaner, _ = self._cleaner(workdir, start=False, quiet=True)
@@ -756,11 +819,38 @@ class CleanerLifetimeTests(unittest.TestCase):
                 with open(join(target, MANIFEST), encoding='utf-8') as f:
                     self.assertIn('cleaner', json.load(f)['components'])
 
+    def test_a_directory_target_is_given_back_after_any_error(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            cleaner, _ = self._cleaner(workdir, start=False, jobs=1,
+                                       quiet=True)
+            cleaner.in_place = False
+            target = join(workdir, 'sosreport-zerocool')
+            _write_tree(target, {'etc/hosts': '10.20.30.40 gibson\n'})
+            hosts = join(target, 'etc', 'hosts')
+            os.chmod(hosts, 0o400)
+            cleaner.set_target_path(target)
+
+            modes = []
+
+            # pylint: disable-next=unused-argument
+            def gone(pipeline):
+                # as a progress bar writing to a pipe whose reader is gone,
+                # once the file was made writable to be cleaned
+                modes.append(stat.S_IMODE(os.stat(hosts).st_mode))
+                if modes[-1] != 0o400:
+                    raise BrokenPipeError(32, 'Broken pipe')
+
+            with mock.patch.object(ArchivePipeline, '_show_progress', gone):
+                with self.assertRaises(BrokenPipeError):
+                    cleaner.execute()
+            self.assertEqual(stat.S_IMODE(os.stat(hosts).st_mode), 0o400)
+
     def test_a_target_that_cannot_be_moved_out_says_where_it_is(self):
         with tempfile.TemporaryDirectory() as workdir:
             cleaner, _ = self._cleaner(workdir, start=False, jobs=1,
                                        quiet=True)
             cleaner.in_place = False
+            cleaner.sos_log_file = io.StringIO('cleaned\n')
             target = join(workdir, 'sosreport-zerocool')
             _write_tree(target, {'etc/hosts': '10.20.30.40 gibson\n'})
             cleaner.set_target_path(target)
@@ -772,13 +862,16 @@ class CleanerLifetimeTests(unittest.TestCase):
                 raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
 
             with mock.patch('sos.cleaner.move_out', no_space), \
-                    mock.patch.object(cleaner, 'write_cleaner_log'), \
                     mock.patch.object(cleaner, '_exit',
                                       side_effect=SystemExit) as fail, \
                     self.assertLogs('sos_ui', level='ERROR') as logs:
                 with self.assertRaises(SystemExit):
                     cleaner.execute()
             fail.assert_called_once_with(EXIT_FAILED)
+            # nor is the log, nor a checksum, left beside where it was to go
+            self.assertEqual(
+                [name for name in os.listdir(workdir)
+                 if name.endswith(('.log', '.sha256'))], [])
             said = '\n'.join(logs.output)
             # the target is cleaned, and nothing says otherwise
             self.assertRegex(
@@ -797,6 +890,31 @@ class CleanerLifetimeTests(unittest.TestCase):
         # as the cleaner sos clean makes has, which cleanup() takes
         cleaner.archive = cleaner.tempfile_util = None
         cleaner.set_target_path(target)
+
+    def test_a_console_whose_reader_is_gone_goes_to_devnull(self):
+        # as one piped to 'head': the run goes on, and its forks with it
+        record = logging.makeLogRecord({'msg': 'mess with the best'})
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        with open(write_end, 'w', encoding='utf-8') as console, \
+                mock.patch.object(logging.StreamHandler,
+                                  'handleError') as said:
+            handler = logging.StreamHandler(console)
+            quiet_when_unread(handler)
+            quiet_when_unread(handler)
+            handler.handle(record)
+            handler.handle(record)
+            self.assertTrue(os.path.samestat(os.fstat(console.fileno()),
+                                             os.stat(os.devnull)))
+        said.assert_not_called()
+        # any other failure is said as logging says it
+        closed = mock.Mock(write=mock.Mock(side_effect=ValueError('closed')))
+        with mock.patch.object(logging.StreamHandler,
+                               'handleError') as said:
+            handler = logging.StreamHandler(closed)
+            quiet_when_unread(handler)
+            handler.handle(record)
+        said.assert_called_once_with(record)
 
     def test_a_checksum_or_log_that_cannot_be_written_stops_the_run(self):
         write = sos.cleaner.write_whole
@@ -911,8 +1029,7 @@ class CleanerLifetimeTests(unittest.TestCase):
 
             # every part is written; the parent stops before it puts them
             # together
-            with mock.patch('sos.cleaner.engine.split_limit',
-                            return_value=2048), \
+            with mock.patch('sos.cleaner.engine.SPLIT_SIZE', 2048), \
                     mock.patch.object(FileEngine, 'plan_work', planned), \
                     mock.patch.object(
                         ArchiveRun, 'rename',

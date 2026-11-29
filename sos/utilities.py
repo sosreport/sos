@@ -823,6 +823,39 @@ class StdinWriter(threading.Thread):
                 self.error += str(exc)
 
 
+def reader_gone(stream):
+    """Send ``stream``, a console stream whose reader is gone, as that of
+    one piped to 'head' is once it has read its lines, to os.devnull, with
+    what it holds unwritten: every later write or flush of it, as the one
+    at exit, would fail, in this process and in those forked from it.
+
+    :returns:   Whether it was sent there
+    :rtype:     ``bool``
+    """
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return False
+    if not isinstance(fd, int):
+        return False
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return False
+    try:
+        os.dup2(devnull, fd)
+    except OSError:
+        return False
+    finally:
+        os.close(devnull)
+    try:
+        stream.flush()
+    except (OSError, ValueError):
+        # what is left goes to /dev/null, so a failed flush loses nothing
+        pass
+    return True
+
+
 class ProgressBar:
     """Displays a terminal progress bar that overwrites itself in place."""
 
@@ -838,6 +871,22 @@ class ProgressBar:
         # minus the size of prefix, suffix and surrounding "[]" brackets
         self.bar_width = max(5, min(40, cols - len(prefix) - suffix_width - 2))
         self._last_width = 0
+        self._stopped = False
+
+    def _write(self, text):
+        """Write ``text`` to stdout, where the bar stops once a write
+        fails, as one does when the reader of a pipe is gone: stdout then
+        goes to os.devnull, see ``reader_gone()``.
+        """
+        if self._stopped:
+            return
+        try:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+        except OSError as err:
+            self._stopped = True
+            if isinstance(err, BrokenPipeError):
+                reader_gone(sys.stdout)
 
     def update(self, done):
         filled = done * self.bar_width // self.total
@@ -846,16 +895,14 @@ class ProgressBar:
             f" {self.format_fn(done)} / {self.format_fn(self.total)}"
         )
         padding = ' ' * max(0, self._last_width - len(content))
-        sys.stdout.write(f"\r{content}{padding}")
+        self._write(f"\r{content}{padding}")
         self._last_width = len(content)
-        sys.stdout.flush()
 
     def clear(self):
         """Blank the bar's line so that something else can be written
         there. The next update() draws the bar again.
         """
-        sys.stdout.write(f"\r{' ' * self._last_width}\r")
-        sys.stdout.flush()
+        self._write(f"\r{' ' * self._last_width}\r")
         self._last_width = 0
 
     def finish(self, done=None):
@@ -863,8 +910,7 @@ class ProgressBar:
         the work got, and end its line.
         """
         self.update(self.total if done is None else done)
-        sys.stdout.write('\n')
-        sys.stdout.flush()
+        self._write('\n')
 
 
 class FakeReader():
