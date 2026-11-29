@@ -1059,6 +1059,24 @@ class LinkLocalMacTests(_ArchiveFixture, unittest.TestCase):
         cleaned = parser.parse_line(line)[0]
         self.assertEqual(parser.scan_line(cleaned), [])
 
+    def test_a_fake_macs_link_local_stays_where_the_map_lacks_the_mac(self):
+        # cleaned before without the mapping file kept, or with another:
+        # its MAC is a value by its shape alone, as the parser takes the
+        # MAC itself
+        parser = SoSMacParser(config={})
+        parser.mapping.values_real = False
+        acid_burn = '53:4f:53:00:00:01'
+        line = f'neighbor {with_eui64(self.LINK_LOCAL, acid_burn)} reachable'
+        self.assertEqual(parser.scan_line(line), [])
+        self.assertEqual(parser.parse_line(line)[0], line)
+        self.assertEqual(parser.parse_line(f'lladdr {acid_burn}')[0],
+                         f'lladdr {acid_burn}')
+        # no MAC is given it, nor the 64-bit forms of the values
+        self.assertEqual(parser.mapping.take_shaped(), {acid_burn})
+        for value in ('53:4f:53:ff:fe:00:00:01', '534f:53ff:fe00:0001'):
+            self.assertTrue(parser.mapping.taken_as_fake(value))
+        self.assertEqual(parser.mapping.dataset, {})
+
 
 class InfinibandGuidTests(_ArchiveFixture, unittest.TestCase):
     """A GUID gets the value of its octets in every form it is written

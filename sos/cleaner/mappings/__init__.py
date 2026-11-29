@@ -10,9 +10,11 @@
 
 import bisect
 import contextlib
+import ipaddress
 import itertools
 import logging
 import math
+import os
 import re
 
 from sos.cleaner.exceptions import CleanerFatalError
@@ -147,6 +149,36 @@ class OccupiedRanges():
         return None
 
 
+def network_overlap(held, item, value, version):
+    """Why ``value``, the value of ``item``, an address or network of IP
+    ``version``, cannot stand beside ``held``, ``(real, fake)`` pairs of
+    ``ipaddress`` networks, or None: its block meets the value of one, and
+    the two do not nest as their real networks do, so that an address
+    would look to be in a network it is not in. An address, with a prefix
+    length or none, is the network of all its bits.
+    """
+    try:
+        real = ipaddress.ip_interface(item)
+        fake = ipaddress.ip_interface(value)
+    except ValueError:
+        return None
+    if real.version != version or fake.version != version:
+        return None
+    if '/' in item and real.ip == real.network.network_address:
+        real, fake = real.network, fake.network
+    else:
+        real = ipaddress.ip_network(real.ip)
+        fake = ipaddress.ip_network(fake.ip)
+    for held_real, held_fake in held:
+        if not held_fake.overlaps(fake):
+            continue
+        if fake.subnet_of(held_fake) and real.subnet_of(held_real) or \
+                held_fake.subnet_of(fake) and held_real.subnet_of(real):
+            continue
+        return "its value meets that of a network it is not in"
+    return None
+
+
 class SoSMap():
     """Standardized way to store items with their obfuscated counterparts.
 
@@ -186,6 +218,9 @@ class SoSMap():
     given_items = frozenset()
     # items, in lower case, given no value and kept as written, see keep()
     kept_names = frozenset()
+    # how many misses the maps of this process have noted: a cache asks
+    # whether this moved while it worked out an answer
+    misses_noted = 0
     # the steps in which an allocation round takes the map's candidates,
     # as (rank, test, order), see scan.allocation_order(): every map's are
     # taken by rank, each candidate passing the test, which is given the
@@ -221,8 +256,16 @@ class SoSMap():
         r'|(?<![a-z0-9])b(?:;[0-9]+)+m|[^a-z0-9])+'
     )
 
+    # the shape of the map's values where no real item of its kind has
+    # it, see value_shaped(); an address has none
+    _value_re = None
+
     # version of this map's section in the mapping file
     version = 1
+
+    # the process that gives the run's values, see AllocationRounds; None
+    # for a map made outside a run
+    allocator_pid = None
 
     def __init__(self, _static_regex=re.compile(r'(?!)'),
                  strict_tokenisation=False, config=None):
@@ -251,11 +294,18 @@ class SoSMap():
         # as in an archive sos clean has not cleaned, see taken_as_fake().
         # Each pass says, from its archive; until one does, None, it is
         self.values_real = None
+        # the texts taken for values by their shape alone since
+        # take_shaped() last gave them, see taken_as_fake()
+        self._shaped = set()
         # set by freeze(): add() records what it would allocate in misses,
         # under miss_context, the path being cleaned, instead
         self._frozen = False
         self.misses = {}
         self.miss_context = ''
+        # every miss_context a miss was recorded under since the map was
+        # last frozen: misses keeps one for each item. A cache of answers or
+        # of lines keeps none that noted a miss, see misses_noted
+        self.missed_in = set()
         # cleared where an item a frozen map does not hold is no miss, see
         # SoSCleanerParser.looking_up_only()
         self.counting_misses = True
@@ -537,6 +587,7 @@ class SoSMap():
             raise CleanerFatalError(
                 f"{type(self).__name__} is frozen already")
         self._frozen = True
+        self.missed_in = set()
 
     def thaw(self):
         """Allocate again.
@@ -559,6 +610,8 @@ class SoSMap():
             return item if value is None else value
         if self.validate_item(item):
             self.misses.setdefault(item, self.miss_context)
+            self.missed_in.add(self.miss_context)
+            SoSMap.misses_noted += 1
         else:
             self._bad_items.add(item)
         return item
@@ -571,7 +624,11 @@ class SoSMap():
         goes on answering as before for everything it held. Nothing else
         of the map changes: a call may be under way, as an ``add()`` that
         opened the round this is part of, and what it set stays set. A
-        section that cannot be loaded leaves the map as it is.
+        section that cannot be loaded leaves the map as it is, and so does
+        one that gives a new item a value the map holds for another, see
+        ``fold_in_refusal()``, as where the other run gave its values out
+        from the start again, the mapping file removed while this run
+        held them: the two items would look the same.
 
         :param section:     This map's section, merged with another run's
         :type section:      ``dict``
@@ -598,6 +655,18 @@ class SoSMap():
                             config=section)
         if pumped.section_discarded:
             raise ValueError(pumped.section_error)
+        jammed = {}
+        for item, value in pumped.dataset.items():
+            if item not in self.dataset:
+                why = self.fold_in_refusal(item, value)
+                if why:
+                    jammed[why] = jammed.get(why, 0) + 1
+        if jammed:
+            # the items stay out of what is said, which reaches the console
+            raise ValueError(
+                'entries another run gave values this run cannot take: '
+                + ', '.join(f"{count} where {why}"
+                            for why, count in sorted(jammed.items())))
         count = len(self.dataset)
         self.load_config(entries, section)
         self.__dict__.pop('_lookup_tables', None)
@@ -606,6 +675,16 @@ class SoSMap():
             for item in gained:
                 self.add_regex_item(item)
         return len(gained)
+
+    def fold_in_refusal(self, item, value):
+        """Why ``fold_in()`` must not take in ``value``, which another run
+        gave ``item``, an item this map does not hold, or None: as
+        ``refusal()`` says. Maps whose values hold others, as a network's
+        hold its hosts', override this.
+
+        :rtype:     ``str`` or None
+        """
+        return self.refusal(item, value)
 
     def new_entries(self, entries):
         """Of ``entries``, a section's, those this map does not hold as
@@ -697,12 +776,41 @@ class SoSMap():
         map's values, and so left as written. It is only where sos clean
         has cleaned the archive before: elsewhere whatever wrote the
         archive wrote it, as a real address can equal the value an
-        earlier archive's address was given, and it is a real item. A
+        earlier archive's address was given, and it is a real item.
+        There a text of a shape only the map's values have is taken for
+        one even where the map does not hold it, see ``value_shaped()``,
+        as when the archive was cleaned with another mapping file. A
         parser never takes the values it writes itself for items, as it
         does not look again where it wrote one. A map no pass has told
         which, see ``values_as_real()``, takes nothing for a value.
         """
-        return self.values_real is False and self.value_known(item)
+        if self.values_real is not False:
+            return False
+        if self.value_known(item):
+            return True
+        if not self.value_shaped(item):
+            return False
+        self._shaped.add(item)
+        return True
+
+    def value_shaped(self, item):
+        """Whether ``item`` has a shape that only the map's values have,
+        as 'obfuscateduser3', so that it is no real item of the map's
+        kind.
+        """
+        return self._value_re is not None and \
+            self._value_re.match(item.lower()) is not None
+
+    def take_shaped(self):
+        """The texts ``taken_as_fake()`` took for values by their shape
+        alone since this last gave them: values that an archive cleaned
+        before holds and the map does not, none of which a new item may
+        be given, see ``reserve()``.
+
+        :rtype:     ``set``
+        """
+        shaped, self._shaped = self._shaped, set()
+        return shaped
 
     @contextlib.contextmanager
     def values_as_real(self, real=True):
@@ -832,6 +940,8 @@ class SoSMap():
             soslog.debug(f"[cleaner] {self.cname} could not obfuscate "
                          f"'{item}': not a valid item")
             return item
+        # before the round, which would take the mapping file's lock
+        self._check_allocator()
         if self.before_allocate is not None:
             self.before_allocate()
             # the round it opened may have taken in another run's
@@ -842,11 +952,25 @@ class SoSMap():
             self._allocate(item)
         return self.dataset.get(item, item)
 
+    def _check_allocator(self):
+        """Raise ``CleanerFatalError`` in a process other than the one
+        that gives the run's values, as a worker of pass one, which only
+        finds items."""
+        if self.allocator_pid not in (None, os.getpid()):
+            raise CleanerFatalError(
+                f"{self.cname} was asked to give a value in a worker "
+                f"process, where items are only found")
+
     def _allocate(self, item):
         """Give ``item`` a value, and make a regex of every key that
         takes: of a host name, also its short name and its domain. An item
         ``sanitize_item()`` refuses lands in ``_bad_items`` instead.
+
+        :raises CleanerFatalError: in a process other than the one that
+                                   gives the run's values, see
+                                   ``_check_allocator()``
         """
+        self._check_allocator()
         self._added = []
         try:
             self.add_sanitised_item_to_dataset(item)

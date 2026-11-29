@@ -10,6 +10,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import tarfile
 import tempfile
 import unittest
@@ -18,6 +19,7 @@ from unittest import mock
 
 from sos.cleaner.mapfile import MapFile
 from sos.cleaner.archives import MANIFEST
+from sos.cleaner.engine import FileEngine
 from sos.cleaner.engine.harvest import PrepPaths, harvest_node
 from sos.cleaner.mappings.ip_map import SoSIPMap
 from sos.cleaner.mappings.mac_map import SoSMacMap
@@ -25,6 +27,7 @@ from sos.cleaner.preppers.hostname import HostnamePrepper
 from sos.cleaner.preppers.usernames import UsernamePrepper
 from sos.cleaner.archives.sos import SoSReportArchive
 from sos.cleaner.engine.prep import Prepping
+from sos.cleaner.engine.rounds import AllocationRounds
 from sos.options import SoSOptions
 from tests.unittests.cleaner_tests.cleaner_utils import (_in_place_cleaner,
                                                          _write_tree)
@@ -360,6 +363,68 @@ class ReadAheadTests(unittest.TestCase):
                                  sorted([f"at {fake} {fake_mac}\n",
                                          f"at {own} {own_mac}\n"]))
                 self.assertFalse(cleaner.incomplete)
+
+    def test_a_name_of_a_values_shape_is_one_only_in_a_node_cleaned_before(
+            self):
+        # the node cleaned before was cleaned with another mapping file:
+        # the run's has none of what it holds
+        orange_book = ('scsi host0: ahci\n'
+                       'peer host4.obfuscateddomain1.net up\n')
+        self.NODES = {
+            'acidburn': {
+                'etc/hosts': '10.0.0.2 host4.obfuscateddomain1.net host4\n',
+                'var/log/messages': orange_book,
+                MANIFEST: json.dumps({'components': {
+                    'report': {}, 'cleaner': {'cleaned_by': 'sos clean'}}}),
+            },
+            'zerocool': {
+                'etc/hosts': '10.0.0.3 zerocool.example.com host0\n',
+                'var/log/messages': 'scsi host0: ahci\nzerocool up\n',
+            },
+        }
+        cleaner, names = self._clean()
+        _, tarballs = cleaner.execute()
+        cleaner.finalize()
+        self.assertFalse(cleaner.incomplete)
+        messages = self._messages(tarballs)
+        self.assertEqual(messages.pop('sosreport-acidburn-obfuscated.tar.xz'),
+                         orange_book)
+        # the other node's host0 is a host's real name, and is given a
+        # value no text of the first holds
+        zerocool, alias = names.known('zerocool'), names.known('host0')
+        self.assertEqual(len({zerocool, alias, 'host0', 'host4'}), 4)
+        self.assertRegex(alias or '', r'^host\d+$')
+        self.assertEqual(list(messages.values()),
+                         [f"scsi {alias}: ahci\n{zerocool} up\n"])
+        for held in ('host4', 'host4.obfuscateddomain1.net',
+                     'obfuscateddomain1.net'):
+            self.assertIsNone(names.known(held))
+
+    def test_a_run_that_ignores_sighup_finishes_through_one(self):
+        self.addCleanup(signal.signal, signal.SIGHUP,
+                        signal.signal(signal.SIGHUP, signal.SIG_IGN))
+        hup = os.getpid
+
+        def hung_up(method):
+            def sent(*args, **kwargs):
+                os.kill(hup(), signal.SIGHUP)
+                return method(*args, **kwargs)
+            return sent
+
+        cleaner, names = self._clean()
+        # in the parent, and in each worker of pass two
+        with mock.patch.object(
+                AllocationRounds, 'allocate',
+                hung_up(AllocationRounds.allocate)), \
+                mock.patch.object(FileEngine, 'obfuscate_arc_file',
+                                  hung_up(FileEngine.obfuscate_arc_file)):
+            _, tarballs = cleaner.execute()
+        cleaner.finalize()
+        self.assertFalse(cleaner.incomplete)
+        crash = names.known('crash-01')
+        self.assertRegex(crash or '', r'^host\d+$')
+        self.assertIn(f"ping {crash} ok\n",
+                      ''.join(self._messages(tarballs).values()))
 
     def test_a_node_cleaned_before_keeps_one_obfuscated_in_its_name(self):
         self.NODES = {node: {'var/log/messages': 'up\n'}

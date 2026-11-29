@@ -24,6 +24,7 @@ from unittest import mock
 
 from sos.cleaner.mapfile import MapFile, FORMAT
 from sos.cleaner.archives.generic import DataDirArchive
+from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
 from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser
 from sos.cleaner.mappings.ip_map import SoSIPMap
 from sos.cleaner.mappings.mac_map import SoSMacMap
@@ -261,6 +262,22 @@ class AllocationRoundTests(_ArchiveFixture, unittest.TestCase):
         self.assertEqual(parser.mapping.known(f"{host}/64"), f"{value}/64")
         self.assertIsNone(parser.mapping.known(f"{value}/64"))
 
+    def test_no_item_is_given_a_value_a_node_cleaned_before_holds(self):
+        parser = SoSHostnameParser(config={})
+        domain = parser.mapping.add('example.com')
+        result = ScanResult()
+        result.add('hostname_map', 'gibson.example.com',
+                   (1, 'etc/hosts', 1, 9))
+        # what pass one took for values by their shape alone, in a node
+        # cleaned with another mapping file
+        result.hold('hostname_map', {'host0', f"host1.{domain}"})
+        AllocationRounds(None, [parser], mock.Mock(), mock.Mock()).allocate(
+            result)
+        self.assertEqual(parser.mapping.known('gibson.example.com'),
+                         f"host2.{domain}")
+        for held in ('host0', f"host1.{domain}"):
+            self.assertIsNone(parser.mapping.known(held))
+
     def test_usernames_number_the_same_in_every_process(self):
         workdir, root = self._fixture({'etc/cron.allow': '\n'.join(
             ('dade', 'kate', 'emmanuel', 'ramon', 'paul', 'joey',
@@ -368,8 +385,8 @@ class LockedRoundTests(unittest.TestCase):
             for domain in ('ellingson.com', 'hackers'):
                 mapping.add_domain(domain)
         # another run, which cleaned a report configuring these, commits
-        # after this one's pass one
-        other = SoSHostnameMap()
+        # after this one's pass one, from what this one committed
+        other = SoSHostnameMap(config=mapping.export_section())
         for domain in ('initech.com', 'ellingson.net', 'lan'):
             other.add_domain(domain)
         alpha = other.add('alpha.initech.com')

@@ -14,6 +14,7 @@ its extraction, its two passes and its repack in child processes.
 """
 
 import os
+import re
 import sys
 
 from datetime import datetime
@@ -23,9 +24,13 @@ from sos.cleaner.archives import extract_archive
 from sos.cleaner.engine.context import ArchiveCounts
 from sos.cleaner.engine import FilePart
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
-from sos.cleaner.engine.scan import ScanResult, skipped_by_all
+from sos.cleaner.engine.scan import REMOVE, ScanResult, skipped_by_all
 from sos.cleaner.engine.workers import Step, WorkerFailed, WorkerPool
 from sos.utilities import ProgressBar, get_human_readable
+
+# the names of compressed files, as logrotate's rotated logs, which are
+# removed whole
+COMPRESSED = re.compile(r'\.(?:gz|xz|bz2|bzip2|zst|lz4|tgz|txz|zip)$')
 
 # how long the parent waits for a worker that has sent its result to exit
 LEAVE = 0.2
@@ -118,8 +123,9 @@ def archive_worker(pool):
     file with the maps frozen, as the allocation round left them, and
     sends back the archive's counts, the misses, ``{map key: {item:
     path}}``, the names of the files it removed because they could not be
-    cleaned, the renames it made, see ``note_rename()``, and what it made
-    of each part, see ``FileEngine.join_parts()``.
+    cleaned, the renames it made, see ``note_rename()``, what it made of
+    each part, see ``FileEngine.join_parts()``, and every path it left an
+    item in.
     """
     arc = pool.archive
     engine = arc.engine
@@ -142,7 +148,9 @@ def archive_worker(pool):
                               arc.total_sub_count, arc.removed_file_count,
                               {p.map_file_key: p.mapping.misses
                                for p in engine.parsers if p.mapping.misses},
-                              engine.failed_files, arc.renames, written)
+                              engine.failed_files, arc.renames, written,
+                              set().union(*(p.mapping.missed_in
+                                            for p in engine.parsers)))
                 try:
                     pool.send(result)
                 except OSError as e:
@@ -240,9 +248,13 @@ class ArchiveRun():
         # takes the place of pass one and the round
         self.found = None
         self.md = None
+        # the compressed files pass two removes
+        self.compressed = []
         self.started = None
         # what end_pass_two() counted, for complete()
         self.counts = None
+        # the paths pass two and the renames left an item in
+        self.missed_in = set()
         self.size = 0
         # the threads its pack step compresses with, while it packs
         self.pack_threads = 0
@@ -358,6 +370,9 @@ class ArchiveRun():
         classification pass one gave each file, ``{path: FileAction}``.
         """
         self.archive.report_msg("Beginning obfuscation...")
+        self.compressed = sorted(
+            name for name, action in (files or {}).items()
+            if action.action == REMOVE and COMPRESSED.search(name))
         if not self.archive.is_tarfile:
             # cleaned where it is, not in an extraction of ours
             self.context.results.changed_in_place = True
@@ -386,11 +401,13 @@ class ArchiveRun():
         misses = {}
         failed = []
         written = []
-        for foc, tsc, rfc, found, dropped, renamed, made in parts:
+        self.missed_in = set()
+        for foc, tsc, rfc, found, dropped, renamed, made, left in parts:
             files_obfuscated_count += foc
             total_sub_count += tsc
             removed_file_count += rfc
             add_misses(misses, found)
+            self.missed_in.update(left)
             failed.extend(dropped)
             written.extend(made)
             # before the parent's own renames, which these parents predate
@@ -411,7 +428,8 @@ class ArchiveRun():
         self.counts = ArchiveCounts(
             files_obfuscated_count, total_sub_count, removed_file_count,
             self.report_misses(misses), self.report_unrenamed(unrenamed),
-            context.report_failed_files(archive, self.md, failed))
+            context.report_failed_files(archive, self.md, failed),
+            self.report_missed_in())
         return top_name, self.counts
 
     def rename(self, misses, unrenamed, written=()):
@@ -456,6 +474,8 @@ class ArchiveRun():
                 name = name.removesuffix('-obfuscated')
             return (self.context.obfuscate_string(name),) + joined
         finally:
+            for parser in frozen:
+                self.missed_in.update(parser.mapping.missed_in)
             add_misses(misses, {p.map_file_key: p.mapping.thaw()
                                 for p in frozen})
 
@@ -593,6 +613,23 @@ class ArchiveRun():
                                   caller=archive.archive_name)
         return total
 
+    def report_missed_in(self):
+        """Name in the log, at info, each file and name of the archive that
+        pass two left an item in, see ``report_misses()``: where to look
+        before the archive is sent, which a run at debug level is not
+        needed for. The archive's own name is named as it was given.
+
+        :returns:   How many there are
+        :rtype:     ``int``
+        """
+        context = self.context
+        archive = self.archive
+        for path in sorted(self.missed_in):
+            context.log_info(
+                f"incomplete obfuscation in '{path or archive.archive_name}'",
+                caller=archive.archive_name)
+        return len(self.missed_in)
+
     def report_unrenamed(self, unrenamed):
         """Report the directories and symlinks of the archive that could
         not be renamed and keep names that were to be obfuscated: their
@@ -642,6 +679,11 @@ class ArchiveRun():
         rmsg = ''
         if counts.removed_files:
             rmsg = f" [removed {counts.removed_files} unprocessable files]"
+            if self.compressed:
+                named = ', '.join(self.compressed[:3])
+                if len(self.compressed) > 3:
+                    named += f" and {len(self.compressed) - 3} more"
+                rmsg += f" [{len(self.compressed)} compressed: {named}]"
         self.archive.report_msg(f"Obfuscation completed{rmsg}")
 
     def give_up(self, why, said=False):

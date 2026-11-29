@@ -21,6 +21,7 @@ import codecs
 import contextlib
 import io
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -30,7 +31,7 @@ from collections import namedtuple
 
 from sos.cleaner.engine.audit import (hex_fields, is_audit_log,
                                       is_audit_record, rewrite_hex_fields)
-from sos.cleaner.mappings import LineTokens
+from sos.cleaner.mappings import LineTokens, SoSMap
 from sos.cleaner.engine.scan import (CERTIFICATE, CLEANED, FAILED, KEEP,
                                      PACKED, REMOVE, SCAN, SKIP, SYMLINK,
                                      UNPARSED, FileAction, ScanResult,
@@ -61,6 +62,9 @@ PART_SIZE = 8 * 1024 * 1024
 # process that started the run, so that what a stopped run left in a
 # directory target is known for its own, see FileEngine.remove_temps()
 TEMP_PREFIX = f'.sos-clean-{os.getpid()}-'
+# such a copy, of any run: what a run that was killed left, see
+# SoSObfuscationArchive.remove_stale_copies()
+STALE_COPY = re.compile(r'\.sos-clean-[0-9]+-[a-z0-9_]{8}')
 # how much is read at a time for the end of the line a cut falls in
 _CUT_READ = 64 * 1024
 # pass two remembers what it made of this many lines at most, and of this
@@ -499,8 +503,8 @@ class FileEngine():
         parsers alone, see ``SoSCleanerParser.cleaning_setup()``: a line
         cleaned before under the same setup, in this file or another, is
         given what it was made then, with its count, and not cleaned again.
-        All that cleaning it again would do besides is note its misses
-        again, which keeps the first, see ``SoSMap._miss()``.
+        One in which an item was left as written is not kept, so that each
+        file it stands in is noted, see ``SoSMap.missed_in``.
 
         :returns:   The number of matches, and whether a line changed
         :rtype:     ``tuple``
@@ -516,8 +520,9 @@ class FileEngine():
             remember = known is not None and len(line) <= CLEANED_LINE_MAX
             got = known.get(line) if remember else None
             if got is None:
+                noted = SoSMap.misses_noted
                 got = self.obfuscate_line(line, parsers)
-                if remember:
+                if remember and noted == SoSMap.misses_noted:
                     self._remember_cleaned(known, line, got)
             new_line, cnt = got
             if audit or is_audit_record(line):
@@ -644,6 +649,9 @@ class FileEngine():
         """
         audit = is_audit_log(rel_name)
         lineno = 0
+        for parser in parsers:
+            # only what this file holds
+            parser.mapping.take_shaped()
         with contextlib.ExitStack() as files:
             for parser in parsers:
                 files.enter_context(
@@ -664,6 +672,8 @@ class FileEngine():
                             result.add(parser.map_file_key, item,
                                        (rel_name, lineno, at + column),
                                        parser.match_kind(text, column))
+        for parser in parsers:
+            result.hold(parser.map_file_key, parser.mapping.take_shaped())
         return lineno
 
     def scan_name(self, name, rel_name, result, column=0):
@@ -677,10 +687,12 @@ class FileEngine():
         :param column:      Where ``name`` starts at that position
         """
         for parser in self.parsers:
+            parser.mapping.take_shaped()
             for item, col in parser.scan_name(name):
                 result.add(parser.map_file_key, item,
                            (rel_name, 0, column + col),
                            parser.match_kind(name, col))
+            result.hold(parser.map_file_key, parser.mapping.take_shaped())
 
     def _rel(self, filename):
         return os.path.relpath(filename, start=self.archive.extracted_path)

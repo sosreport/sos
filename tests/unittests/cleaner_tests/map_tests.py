@@ -6,6 +6,7 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import os
 import re
 import shutil
 import tempfile
@@ -42,8 +43,10 @@ class CleanerMapTests(unittest.TestCase):
         self.host_map.add('redhat.com')
         self.kw_map = SoSKeywordMap()
         self.ipv6_map = SoSIPv6Map()
-        # required for test_hostname_concurrently* tests
-        self.host_parser = SoSHostnameParser(config={})
+        # required for test_hostname_concurrently* tests: another run,
+        # which read what this one committed
+        self.host_parser = SoSHostnameParser(
+            config={'hostname_map': self.host_map.export_section()})
         self.host_parser.mapping.add('foobar.com')
 
     def test_mac_map_obfuscate_valid_v4(self):
@@ -946,6 +949,67 @@ class FoldInPlaceTests(unittest.TestCase):
                           {k: list(v) for k, v in mine._children.items()}),
                          state)
 
+    def test_a_value_held_here_for_another_item_is_not_taken_in(self):
+        # as where the mapping file was removed while this run held it, and
+        # another run gave its values out from the start again
+        for cls, ours, theirs in (
+                (SoSIPMap, '10.1.0.0/16', '10.2.0.0/16'),
+                (SoSIPv6Map, '2001:db8:1::/64', '2001:db8:2::/64'),
+                (SoSMacMap, '52:54:00:aa:00:01', '52:54:00:bb:00:01'),
+                (SoSHostnameMap, 'alpha.example.com', 'beta.example.com'),
+                (SoSKeywordMap, 'ellingson', 'davinci')):
+            with self.subTest(map=cls.__name__):
+                mine, other = cls(), cls()
+                if cls is SoSHostnameMap:
+                    mine.add_domain('example.com')
+                    other.add_domain('example.com')
+                self.assertEqual(mine.get(ours), other.get(theirs))
+                before = dict(mine.dataset)
+                with self.assertRaisesRegex(
+                        ValueError, 'where another item holds it') as err:
+                    mine.fold_in(merge_section(mine.export_section(),
+                                               other.export_section()))
+                self.assertEqual(mine.dataset, before)
+                # what is said names no item, as it reaches the console
+                self.assertNotIn(theirs.split('.', 1)[0].split('/')[0],
+                                 str(err.exception))
+
+    def test_a_value_inside_a_network_held_here_is_its_items_alone(self):
+        mine = SoSIPMap()
+        parent = ip_network(mine.get('10.20.0.0/16'))
+        blocks = list(parent.subnets(new_prefix=24))
+        held = mine.export_section()
+        for entry, why in (
+                # in the network as the item is in the real one
+                ({'10.20.6.0/24': str(blocks[6])}, None),
+                ({'10.20.0.9': str(parent[77])}, None),
+                # outside it
+                ({'10.30.5.0/24': str(blocks[5])},
+                 'meets that of a network it is not in'),
+                ({'10.30.0.9': str(parent[78])},
+                 'meets that of a network it is not in'),
+                # a block that holds it starts where it does
+                ({'10.0.0.0/8': '100.0.0.0/8'}, 'another item holds it')):
+            with self.subTest(entry=entry):
+                merged = merge_section(held, dict(
+                    held, entries=dict(held['entries'], **entry)))
+                folded = SoSIPMap(config=held)
+                if why is None:
+                    self.assertEqual(folded.fold_in(merged), 1)
+                else:
+                    with self.assertRaisesRegex(ValueError, why):
+                        folded.fold_in(merged)
+
+    def test_a_worker_asked_for_a_value_stops_before_a_round_opens(self):
+        # which would take the mapping file's lock, and read it
+        words = SoSKeywordMap()
+        words.allocator_pid = os.getpid() + 1
+        words.before_allocate = mock.Mock()
+        with self.assertRaises(CleanerFatalError):
+            words.add('zerocool')
+        words.before_allocate.assert_not_called()
+        self.assertNotIn('zerocool', words.dataset)
+
 
 class MapHookTests(unittest.TestCase):
     """What the cleaner once decided per map by its key, each map and
@@ -1196,6 +1260,37 @@ class ValueEqualItemTests(unittest.TestCase):
                                  (cleaned, {}))
                 self.assertEqual(self._frozen(parser, line, False),
                                  (line, {}))
+
+    def test_a_text_of_a_values_shape_is_one_only_where_cleaned(self):
+        # as an archive cleaned with another mapping file holds them
+        shaped = {
+            SoSHostnameMap: ('host0', 'host3.obfuscateddomain1.net',
+                             'OBFUSCATEDDOMAIN2.IO', 'host4.lan',
+                             'www.obfuscateddomain0.com',
+                             'unknown.obfuscateddomain0.com',
+                             'host1.host2.obfuscateddomain0.net'),
+            SoSUsernameMap: ('obfuscateduser4',),
+            SoSKeywordMap: ('obfuscatedword0', 'ObfuscatedWord12'),
+        }
+        real = ('gibson.example.com', 'hostess', 'host3x', 'host-3',
+                'obfuscateduser', 'obfuscatedworder1', 'dade')
+        for kind, texts in shaped.items():
+            with self.subTest(kind=kind.__name__):
+                mapping = kind()
+                with mapping.values_as_real(True):
+                    for item in texts + real:
+                        self.assertFalse(mapping.taken_as_fake(item), item)
+                self.assertEqual(mapping.take_shaped(), set())
+                with mapping.values_as_real(False):
+                    for item in texts:
+                        self.assertTrue(mapping.taken_as_fake(item), item)
+                    for item in real:
+                        self.assertFalse(mapping.taken_as_fake(item), item)
+                self.assertEqual(mapping.take_shaped(), set(texts))
+                self.assertEqual(mapping.take_shaped(), set())
+                self.assertEqual(len(mapping.dataset), 0)
+        # an address has no shape of its own
+        self.assertFalse(SoSIPMap().value_shaped('100.0.0.1'))
 
     def test_in_a_cleaned_report_a_value_is_given_nothing(self):
         ip_map = SoSIPMap()

@@ -71,7 +71,8 @@ os.register_at_fork(after_in_child=_signal_at_fork)
 def _check_signals_before_the_child_runs(test, start):
     """For a test: a signal that reaches a child started by ``start()``
     before its own code runs ends it before its work, never in the
-    parent's code. SIGTERM stops it as its default action does. SIGINT is
+    parent's code. SIGTERM and SIGHUP stop it as their default actions do.
+    SIGINT is
     raised in start_child()'s code, where the handler it inherited raises
     KeyboardInterrupt as Ctrl-C does, and the child exits 0. Without the
     signals held across the fork, that handler runs as fork() returns
@@ -91,6 +92,7 @@ def _check_signals_before_the_child_runs(test, start):
         os._exit(99)
 
     for signum, exitcode in ((signal.SIGTERM, -signal.SIGTERM),
+                             (signal.SIGHUP, -signal.SIGHUP),
                              (signal.SIGINT, 0)):
         with test.subTest(signal=signal.Signals(signum).name):
             previous = signal.signal(signum, inherited)
@@ -203,6 +205,19 @@ class WorkerPoolTests(unittest.TestCase):
     def test_a_signal_before_the_worker_runs_ends_it_there(self):
         _check_signals_before_the_child_runs(
             self, lambda: start_child(os._exit, (97,)))
+
+    def test_a_child_keeps_a_sighup_the_run_ignores(self):
+        # as under nohup: a SIGHUP, as at the fork, stops it no more than
+        # it stops the parent
+        self.addCleanup(signal.signal, signal.SIGHUP,
+                        signal.signal(signal.SIGHUP, signal.SIG_IGN))
+        _SIGNALS_AT_FORK[:] = [signal.SIGHUP]
+        try:
+            proc = start_child(os._exit, (97,))
+        finally:
+            _SIGNALS_AT_FORK.clear()
+        proc.join(30)
+        self.assertEqual(proc.exitcode, 97)
 
 
 def _crash_override(kind):

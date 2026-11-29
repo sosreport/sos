@@ -6,7 +6,9 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import bz2
 import errno
+import gzip
 import io
 import json
 import lzma
@@ -27,6 +29,7 @@ from sos.cleaner.archives import (SoSObfuscationArchive, extract_archive,
                                   top_directory)
 from sos.cleaner.engine.context import RunContext, RunOptions
 from sos.cleaner.engine import FileEngine
+from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.archives import NAME_MAX
 from sos.cleaner.archives.sos import SoSReportArchive
 from sos.cleaner.engine.pipeline import ArchiveRun
@@ -293,6 +296,53 @@ class LongNameRenameTests(unittest.TestCase):
                 self.assertTrue(os.path.exists(link))
 
 
+class CompressedNameTests(unittest.TestCase):
+    """A file named as a compressed one is removed as one only if its
+    content starts as one does; a text file so named is cleaned."""
+
+    def test_compression_is_told_by_content(self):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        root = join(workdir, 'sosreport-gibson')
+        text = b'gibson.example.com up\n'
+        files = {
+            'notes.gz': (text, False),
+            'notes.xz': (text, False),
+            'notes.bzip2': (text, False),
+            'notes.tgz': (text, False),
+            'notes.txz': (text, False),
+            'notes.tar.gz.sha256': (text, False),
+            'empty.gz': (b'', False),
+            'messages.gz': (gzip.compress(text), True),
+            'messages.xz': (lzma.compress(text), True),
+            'messages.bzip2': (bz2.compress(text), True),
+            'messages.tar.zst': (b'\x28\xb5\x2f\xfd' + text, True),
+            'messages.tgz': (gzip.compress(text), True),
+            # an uncompressed tarball so named
+            'packed.tar.gz': (None, True),
+            # removed by name whatever they hold
+            'firmware.bin': (text, True),
+            'system.journal': (text, True),
+        }
+        os.makedirs(root)
+        for name, (data, _) in files.items():
+            path = join(root, name)
+            if data is None:
+                with tarfile.open(path, 'w') as tar:
+                    info = tarfile.TarInfo('hosts')
+                    info.size = len(text)
+                    tar.addfile(info, io.BytesIO(text))
+                continue
+            with open(path, 'wb') as f:
+                f.write(data)
+        archive = DataDirArchive(root, workdir, False, 'obfuscate')
+        archive.extracted_path = root
+        for name, (_, removed) in files.items():
+            with self.subTest(name=name):
+                self.assertEqual(bool(archive.should_remove_file(name)),
+                                 removed)
+
+
 class ExtractArchiveSafetyTests(unittest.TestCase):
     """Out-of-tree symlink members must not write outside dest."""
 
@@ -375,8 +425,6 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
             self.assertEqual(len(os.listdir(root)), 30)
 
     def test_a_streamed_tarball_ends_where_its_compression_does(self):
-        import bz2
-        import gzip
         from sos.cleaner.archives import tarball_damage
         from sos.cleaner.engine.collect import _keep_last_read
         tar_path, _ = self._damaged('none')
@@ -653,7 +701,8 @@ def _craft_tarball(path, top, members, when, compression='xz'):
     """Write a tarball at ``path`` of ``members``, each ``(name, type,
     mode, uid, uname, data)`` under the directory ``top``, the ids and
     names standing for owner and group alike, all with the mtime
-    ``when``. ``data`` is a file's content or a link's target.
+    ``when``. ``data`` is a file's content or a link's target, a hard
+    link's as its path under ``top``.
     """
     mode = f"w:{compression}" if compression else 'w'
     with tarfile.open(path, mode, format=tarfile.PAX_FORMAT) as tar:
@@ -667,6 +716,8 @@ def _craft_tarball(path, top, members, when, compression='xz'):
             body = None
             if kind == tarfile.SYMTYPE:
                 info.linkname = data
+            elif kind == tarfile.LNKTYPE:
+                info.linkname = f"{top}/{data}"
             elif kind == tarfile.REGTYPE:
                 body = data if isinstance(data, bytes) else data.encode()
                 info.size = len(body)
@@ -988,6 +1039,34 @@ class MemberMetadataTests(unittest.TestCase):
             if os.geteuid() == 0:
                 self.assertEqual((now.st_uid, now.st_gid), (uid, uid), name)
 
+    def test_copies_a_killed_run_left_in_a_directory_are_removed(self):
+        workdir = self._workdir()
+        target = join(workdir, 'sosreport-gibson')
+        os.makedirs(join(target, 'sos_logs'))
+        os.makedirs(join(target, 'var', 'log'))
+        # what a run stopped by SIGKILL left beside the files it cleaned,
+        # and names that are no such copy
+        left = ('.sos-clean-4242-k3_x9zqa', '.sos-clean-7-abcdefgh')
+        kept = ('.sos-clean-notes', '.sos-clean-4242-short', 'messages',
+                'sos-clean-4242-abcdefgh')
+        for name in left + kept:
+            with open(join(target, 'var', 'log', name), 'w',
+                      encoding='utf-8') as f:
+                f.write('crash-override.example.com up\n')
+        # a dry run leaves the target as it is
+        dry = DataDirArchive(target, workdir, False, 'obfuscate')
+        dry.read_only = True
+        dry.extract()
+        self.assertEqual(len(os.listdir(join(target, 'var', 'log'))), 6)
+        cleaner = self._cleaner(workdir, target)
+        with self.assertLogs('sos', level='INFO') as logs:
+            self._clean(cleaner)
+        cleaner.finalize()
+        self.assertEqual(sorted(os.listdir(join(target, 'var', 'log'))),
+                         sorted(kept))
+        self.assertEqual(len([line for line in logs.output
+                              if 'Removed 2 cleaned copies' in line]), 1)
+
     def test_a_link_out_of_a_directory_target_is_not_followed(self):
         workdir = self._workdir()
         target = join(workdir, 'sosreport-gibson')
@@ -1235,6 +1314,59 @@ class MemberMetadataTests(unittest.TestCase):
                     text = tar.extractfile('fs/exports').read().decode()
                 self.assertRegex(text, r'^/srv host\d+\.obfuscateddomain'
                                        r'\d+\.com\(ro\)\n$')
+
+    def test_names_of_one_file_cleaned_alike_are_written_as_one(self):
+        members = (
+            ('', self.D, 0o750, 0, 'root', None),
+            ('var', self.D, 0o755, 0, 'root', None),
+            ('var/log', self.D, 0o755, 0, 'root', None),
+            ('var/log/peer', self.F, 0o644, 0, 'root',
+             '10.0.0.9 crash-override.example.com\n'),
+            # one renamed, and one --skip-cleaning-files leaves as it is
+            ('var/log/crash-override.example.com', tarfile.LNKTYPE, 0o644,
+             0, 'root', 'var/log/peer'),
+            ('installed-rpms', tarfile.LNKTYPE, 0o644, 0, 'root',
+             'var/log/peer'),
+        )
+        link = os.link
+
+        def across(source, dest):
+            if f"{os.sep}.sos-link-" in dest:
+                raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+            return link(source, dest)
+
+        for fails in (False, True):
+            workdir = self._workdir()
+            target = join(workdir, 'sosreport-gibson.tar.xz')
+            _craft_tarball(target, 'sosreport-gibson', members, self.WHEN)
+            cleaner = self._cleaner(workdir, target,
+                                    skip_cleaning_files=['installed-rpms'])
+            with self.subTest(fails=fails), \
+                    mock.patch('sos.cleaner.archives.os.link',
+                               across if fails else link):
+                _, written = self._clean(cleaner)
+                cleaner.finalize()
+                with tarfile.open(written[0]) as tar:
+                    infos = {m.name.split('/', 1)[1]: m
+                             for m in tar.getmembers() if '/' in m.name}
+                    text = {name: tar.extractfile(m).read().decode()
+                            for name, m in infos.items()
+                            if m.isfile() or m.islnk()}
+                renamed = [n for n in infos if n.startswith('var/log/host')]
+                self.assertEqual(len(renamed), 1, sorted(infos))
+                self.assertEqual(sorted(infos), sorted([
+                    'var', 'var/log', 'var/log/peer', renamed[0],
+                    'installed-rpms']))
+                self.assertNotIn('10.0.0.9', text['var/log/peer'])
+                self.assertEqual(text[renamed[0]], text['var/log/peer'])
+                self.assertNotEqual(text['installed-rpms'],
+                                    text['var/log/peer'])
+                self.assertTrue(infos['installed-rpms'].isfile())
+                links = {name: m.linkname.split('/', 1)[1]
+                         for name, m in infos.items() if m.islnk()}
+                # the name packed second is the link
+                self.assertEqual(links, {} if fails else
+                                 {'var/log/peer': renamed[0]})
 
     def _collect_of(self, workdir, members):
         """A sos collect tarball with one node, sosreport-gibson, of

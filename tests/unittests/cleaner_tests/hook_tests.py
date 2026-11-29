@@ -7,6 +7,7 @@
 # See the LICENSE file in the source distribution for further information.
 
 import json
+import logging
 import os
 import shutil
 import stat
@@ -425,8 +426,74 @@ class CleanerHookFatalTests(unittest.TestCase):
                 output = '\n'.join(logs.output)
                 for said in ("WARNING: sosreport-zerocool: 1 items found "
                              "only by the second pass",
-                             "1 items were found only by the second pass"):
+                             "1 items were found only by the second pass",
+                             "Obfuscated 1 report(s); the obfuscation is "
+                             "INCOMPLETE",
+                             "There is 1 file with incomplete obfuscations.",
+                             "Review what the log names before you send"):
                     self.assertEqual(said in output, virus, output)
+                for said in ("Successfully obfuscated 1 report(s)",
+                             "Please send the obfuscated archive"):
+                    self.assertEqual(said in output, not virus, output)
+
+    def test_an_incomplete_run_names_its_files_in_a_log_kept_private(self):
+        # the log beside the archive is named as the archive is, and names
+        # each file left with an item at info
+        with tempfile.TemporaryDirectory() as workdir:
+            root = join(workdir, 'sosreport-cereal')
+            for name, content in (
+                    ('sos_commands/host/hostname_-f', 'cereal.ellingson.com'),
+                    ('etc/sysconfig/network-scripts/ifcfg-eth0',
+                     'IPADDR=10.20.30.40\n'),
+                    ('etc/hosts', '10.20.30.40 cereal\n')):
+                os.makedirs(os.path.dirname(join(root, name)), exist_ok=True)
+                with open(join(root, name), 'w', encoding='utf-8') as f:
+                    f.write(content)
+            tarball = join(workdir, 'sosreport-cereal.tar.gz')
+            with tarfile.open(tarball, 'w:gz') as tar:
+                tar.add(root, arcname='sosreport-cereal')
+            shutil.rmtree(root)
+            cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                           jobs=1, quiet=True)
+            cleaner.in_place = False
+            cleaner.from_cmdline = False
+            cleaner.opts.target = tarball
+            # as the sos log of a run from the command line is kept
+            cleaner.sos_log_file = tempfile.TemporaryFile(mode='w+')
+            self.addCleanup(cleaner.sos_log_file.close)
+            handler = logging.StreamHandler(cleaner.sos_log_file)
+            handler.setFormatter(logging.Formatter(
+                '%(asctime)s %(levelname)s: %(message)s'))
+            handler.setLevel(logging.INFO)
+            soslog = logging.getLogger('sos')
+            soslog.addHandler(handler)
+            self.addCleanup(soslog.removeHandler, handler)
+            self.addCleanup(soslog.setLevel, soslog.level)
+            soslog.setLevel(logging.DEBUG)
+            with mock.patch.object(SoSIPParser, 'scan_line',
+                                   lambda *args: []), \
+                    mock.patch.object(SoSCleaner, 'cleanup'), \
+                    self.assertLogs('sos_ui', level='INFO') as logs, \
+                    self.assertRaises(SystemExit):
+                cleaner.execute()
+            cereal = {p.map_file_key: p.mapping for p in cleaner.parsers}[
+                'hostname_map'].known('cereal')
+            garbage_file = join(workdir,
+                                f"sosreport-{cereal}-obfuscation.log")
+            self.assertIn(f"There are 2 files with incomplete obfuscations. "
+                          f"See {garbage_file} for details, and keep it "
+                          f"private",
+                          '\n'.join(logs.output))
+            self.assertEqual([name for name in os.listdir(workdir)
+                              if 'cereal' in name],
+                             ['sosreport-cereal.tar.gz'])
+            with open(garbage_file, encoding='utf-8') as f:
+                named = [line.split('] ', 1)[1].strip() for line in f
+                         if 'incomplete obfuscation in' in line]
+            self.assertEqual(named, [
+                "incomplete obfuscation in 'etc/hosts'",
+                "incomplete obfuscation in "
+                "'etc/sysconfig/network-scripts/ifcfg-eth0'"])
 
     def test_the_tarball_is_named_for_its_top_directory_once(self):
         # a real host named as a value the prepper round gave another

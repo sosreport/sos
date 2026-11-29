@@ -71,6 +71,8 @@ class MemberLedger():
         # names written as they are whatever their id
         self.kept_names = set()
         self._written = {}
+        # path of a member that came as a hard link: path of its target
+        self.links = {}
 
     @classmethod
     def from_tar(cls, members, top):
@@ -84,6 +86,9 @@ class MemberLedger():
             parts = member_parts(member.name)
             if not parts or parts[0] != top:
                 continue
+            target = member_parts(member.linkname) if member.islnk() else ()
+            if target[1:] and target[0] == top:
+                table.links['/'.join(parts[1:])] = '/'.join(target[1:])
             table.members['/'.join(parts[1:])] = Meta(
                 member.mode, member.uid, member.gid, member.uname,
                 member.gname, member.mtime,
@@ -159,6 +164,15 @@ class MemberLedger():
         """
         for inner, meta in ledger.members.items():
             self.members[f"{rel}/{inner}" if inner else rel] = meta
+        for inner, target in ledger.links.items():
+            self.links[f"{rel}/{inner}"] = f"{rel}/{target}"
+
+    def hard_links(self):
+        """The members that came as hard links, each as ``(path, path of
+        its target)``, by the paths they have now.
+        """
+        return [(self.current(link), self.current(target))
+                for link, target in self.links.items()]
 
     def meta(self, rel):
         """What the member now at ``rel`` came with, or None for a path

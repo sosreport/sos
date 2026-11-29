@@ -983,6 +983,9 @@ class SoSHostnameMap(SoSMap):
     # value writes as it is
     _nested_value_re = re.compile(
         r'^(host\d+)\.(?:host\d+\.)+(obfuscateddomain\d+\.)?[^.]+$')
+    # a host's value under a domain of one label, which its value writes
+    # as it is
+    _labelled_value_re = re.compile(r'^host\d+\.[^.]+$')
     _filename_prefix_re = re.compile(
         rf'^(?:{"|".join(map(re.escape, filename_prefixes))})[-_.]'
         r'(?=[a-z0-9])', re.I)
@@ -1342,6 +1345,15 @@ class SoSHostnameMap(SoSMap):
         # or 'www.myhost.example.com', is a name of its own: deriving it from
         # 'myhost.example.com' would leave the rest of it as written
         return prefix + super().get(item) + rest + suffix
+
+    def value_shaped(self, item):
+        """A host's value, a domain's, or a name's made of them, as
+        'host3', 'obfuscateddomain1.net' and 'host3.obfuscateddomain1.net'
+        """
+        item = item.lower()
+        return any(shape.match(item) for shape in (
+            self._host_re, self._domain_value_re, self._fqdn_value_re,
+            self._nested_value_re, self._labelled_value_re))
 
     def real_forms(self, item):
         # the name, the short name it makes a key of, and the domain that

@@ -61,7 +61,10 @@ This utility may also be used in-line with \fBsos report\fR and \fB sos collect\
 When called directly via \fBsos clean\fR on a tarball, the obfuscated archive is written as an additional
 file, meaning the original unprocessed report still remains on the filesystem. A directory given to
 \fBsos clean\fR is obfuscated where it is and then moved, under its obfuscated name, to the temporary
-directory, such as /var/tmp, so no unprocessed copy of it remains: copy it first to keep one. When called
+directory, such as /var/tmp, so no unprocessed copy of it remains: copy it first to keep one. In a
+directory, a file with more than one name, a hard link, that cleaning changes gets a file of its own
+under each name; in a tarball, such names are written as hard links again where each was cleaned
+to the same bytes. When called
 via \fBreport\fR or
 \fBcollect\fR, the changes are done in-line and thus only an obfuscated archive is written and available.
 In either case, a mapping file containing the relationships between unprocessed and obfuscated elements will
@@ -296,6 +299,13 @@ a third party.
 
 Default: False (remove encountered binary files)
 
+Compressed files, such as the rotated logs logrotate compresses (\fB\%messages\-20210727.gz\fR,
+\fBsyslog.2.gz\fR), are removed as binary files are, as their content is not read. The line
+that ends the obfuscation of each archive counts them among the files removed and names the
+first three, and the obfuscation log names each one. A file is taken for compressed, or for a
+tarball, by how it starts, not by its name alone: a text file named so, as a checksum named
+after a tarball is, is obfuscated as any other.
+
 Note that uncompressed tarballs produced by the report \fB\-\-pack-dir\fR option
 (for example \fBproc.tar\fR or \fBsys.tar\fR) are an exception, with or without this
 option: each is unpacked where its directory was, obfuscated as the rest of the report
@@ -371,19 +381,26 @@ The obfuscation is incomplete. The archive was written, but items were left in i
 collected, a directory whose name holds an item could not be renamed, or the report of a node
 could not be obfuscated and was left out. For \fBsos collect\fR,
 it can also mean that a node's own sos report obfuscated its report and exited with status 3. The
-warnings printed say which.
+warnings printed say which, and the log names each file an item was left in: for \fBsos clean\fR,
+the obfuscation log written beside the archive and named as the obfuscated archive is, and for
+\fBsos report\fR and \fBsos collect\fR with \fB\-\-clean\fR, sos_logs/sos.log in the archive. The
+obfuscation log names the archive as it was given, so keep it private, as the mapping file.
 .TP
 .B 4
 The obfuscation failed. No obfuscated archive was written, and \fBsos report\fR and
 \fBsos collect\fR packaged and uploaded nothing. What they collected is kept, perhaps not
 obfuscated, where the error message says, so that \fBsos clean\fR can be run on it once the cause
-is fixed.
+is fixed. For \fBsos clean\fR, so it is when the obfuscated archive, its checksum or the
+obfuscation log could not be written where the archive goes: what was written of them is removed,
+and a directory given to it is left obfuscated where it is, as the error message says.
 .TP
 .B 130
 The run was canceled.
 .TP
 .B 143
-The run was stopped by a SIGTERM while it was reading, extracting or obfuscating archives. As
+The run was stopped by a SIGTERM while it was reading, extracting or obfuscating archives, or by
+a SIGHUP, as a dropped SSH session sends, unless the run ignores it, as one started with
+\fBnohup\fR does. As
 when it is canceled, its workers, an extraction among them, are stopped at once, nothing more is
 written to the mapping file, and the temporary directory is left in place and named; for
 \fBsos report\fR and \fBsos collect\fR, nothing is packaged.

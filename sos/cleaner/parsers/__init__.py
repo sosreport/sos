@@ -137,9 +137,15 @@ class SoSCleanerParser():
     8. Keep no state that changes what a later line or file yields: a
        file may be cut into parts, see ``FileEngine.cut()``, and the
        workers take files in any order, so what pass one and pass two see
-       differs. A cache that answers the same either way may stay, as the
-       hostname parser's memo of the line it was last asked about does. A
-       prepper keys its items by ``map_file_key`` without its '_map'.
+       differs. Pass two also gives a line it read before, in any file,
+       what it made of the line then while ``cleaning_setup()`` is the
+       same, so state a file sets, as in ``cleaning_file()``, belongs
+       there; a test cleans the test archive with and without that memo.
+       A cache that answers the same either way may stay, as the hostname
+       parser's memo of the line it was last asked about does. Pass one
+       asks the map with ``candidate()``, never ``get()``: a worker that
+       gives a value stops the run. A prepper keys its items by
+       ``map_file_key`` without its '_map'.
     """
 
     name = 'Undefined Parser'
@@ -195,8 +201,10 @@ class SoSCleanerParser():
         and answer the same text from that. This is for the worker
         processes of either pass only, in which a map never changes: pass
         one only reads it and pass two has it frozen, where the one thing
-        asking does is note a miss, which the first time does. A process
-        in which a map is still given items must not call this.
+        asking does is note a miss. An answer that noted one is not kept,
+        so that each file it stands in is noted too, see
+        ``SoSMap.missed_in``. A process in which a map is still given
+        items must not call this.
         """
         if self.remembers:
             self._answers = {}
@@ -219,9 +227,11 @@ class SoSCleanerParser():
         except KeyError:
             if len(answers) >= self.ANSWER_LIMIT:
                 answers.clear()
+            noted = SoSMap.misses_noted
             answer = (known if self.mapping.taken_as_fake(text)
                       else lookup(text))
-            answers[lookup, text] = answer
+            if noted == SoSMap.misses_noted:
+                answers[lookup, text] = answer
             return answer
 
     def _generate_skip_regexes(self):

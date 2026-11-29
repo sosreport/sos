@@ -181,6 +181,10 @@ class DefaultRemoveBinaryFilesTest(StageTwoReportTest):
     def test_binaries_removed_reported(self):
         self.assertOutputContains(r'\[removed .* unprocessable files\]')
 
+    def test_compressed_files_removed_named(self):
+        self.assertOutputContains(
+            r'\[[0-9]+ compressed: [^]]*var/log/binary_test\.tar\.xz')
+
 
 class KeepBinaryFilesTest(StageTwoReportTest):
     """Testing that --keep-binary-files will function as expected

@@ -16,6 +16,7 @@ one value to two items.
 
 import contextlib
 import itertools
+import os
 import sys
 
 from sos.cleaner.mapfile import merge_section
@@ -53,6 +54,10 @@ class AllocationRounds():
     def __init__(self, map_file, parsers, log_info, log_error):
         self.map_file = map_file
         self.parsers = parsers
+        # the one process that gives values, see SoSMap._allocate()
+        mainframe = os.getpid()
+        for parser in parsers:
+            parser.mapping.allocator_pid = mainframe
         self.log_info = log_info
         self.log_error = log_error
         # set by start() until stop()
@@ -317,6 +322,11 @@ class AllocationRounds():
                     if real is None or real(position)]
             if mine:
                 maps[key].reserve(mine)
+        for key, texts in result.held.items():
+            if key in maps:
+                # the values a node cleaned before holds, which the map
+                # does not, are given to no item either
+                maps[key].reserve(texts)
         summary = {}
         with contextlib.ExitStack() as stack:
             if real is not None:

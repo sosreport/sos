@@ -15,7 +15,7 @@ import logging
 import math
 
 from sos.cleaner.mappings import (OccupiedRanges, SoSMap, has_prefix_length,
-                                  no_prefix_length)
+                                  network_overlap, no_prefix_length)
 
 # single addresses, those outside every known network, are numbered from
 # 98.0.0.1 up to 99.255.255.254 so that they run straight into the fake
@@ -172,6 +172,12 @@ class SoSIPMap(OccupiedRanges, SoSMap):
     def value_key(self, value):
         # a fake address is the same address with or without its netmask
         return value.split('/', maxsplit=1)[0]
+
+    def fold_in_refusal(self, item, value):
+        """Also where the value meets that of a network the map holds
+        that the item is not in, see ``network_overlap()``."""
+        return super().fold_in_refusal(item, value) or \
+            network_overlap(self._networks.items(), item, value, 4)
 
     def insert_to_dataset(self, item, value):
         super().insert_to_dataset(item, value)

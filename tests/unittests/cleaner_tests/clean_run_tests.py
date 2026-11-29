@@ -26,7 +26,8 @@ from os.path import join
 from unittest import mock
 
 import sos.cleaner
-from sos.cleaner import SoSCleaner, move_out, put_in_place, tree_size
+from sos.cleaner import (SoSCleaner, move_out, put_in_place, tree_size,
+                         write_whole)
 from sos.cleaner.mapfile import MapFile, FORMAT
 from sos.cleaner.exceptions import (CleanerFatalError, CleanerTerminated,
                                     EXIT_FAILED, EXIT_TERMINATED)
@@ -655,8 +656,8 @@ class CleanerLifetimeTests(unittest.TestCase):
         """
         def interrupted(_archives, _at_once, _scan=None):
             cleaner.children.processes = workers
-            if signum == signal.SIGTERM:
-                raise CleanerTerminated
+            if signum in (signal.SIGTERM, signal.SIGHUP):
+                raise CleanerTerminated(signal.Signals(signum).name)
             raise KeyboardInterrupt
 
         cleaner.report_paths = [mock.Mock(archive_path='sosreport-zerocool')]
@@ -672,20 +673,28 @@ class CleanerLifetimeTests(unittest.TestCase):
         return _exit, logs
 
     def test_cancel_stops_workers_and_keeps_the_tmpdir(self):
-        with tempfile.TemporaryDirectory() as workdir:
-            cleaner, _ = self._cleaner(workdir, quiet=True)
-            workers = [multiprocessing.Process(target=time.sleep, args=(60,))
-                       for _ in range(2)]
-            for proc in workers:
-                proc.start()
-                # never signals a worker it has already reaped
-                self.addCleanup(proc.kill)
-            _exit, logs = self._cancel_during(cleaner, workers)
-            _exit.assert_called_once_with(130)
-            self.assertEqual([p.is_alive() for p in workers], [False, False])
-            self.assertTrue(os.path.isdir(cleaner.tmpdir))
-            self.assertIn(f"temporary directory {cleaner.tmpdir} was left "
-                          "in place", logs.output[-1])
+        for signum, status, said in (
+                (signal.SIGINT, 130, ''),
+                (signal.SIGTERM, EXIT_TERMINATED, 'Exiting on SIGTERM'),
+                (signal.SIGHUP, EXIT_TERMINATED, 'Exiting on SIGHUP')):
+            with self.subTest(signum=signum), \
+                    tempfile.TemporaryDirectory() as workdir:
+                cleaner, _ = self._cleaner(workdir, quiet=True)
+                workers = [multiprocessing.Process(target=time.sleep,
+                                                   args=(60,))
+                           for _ in range(2)]
+                for proc in workers:
+                    proc.start()
+                    # never signals a worker it has already reaped
+                    self.addCleanup(proc.kill)
+                _exit, logs = self._cancel_during(cleaner, workers, signum)
+                _exit.assert_called_once_with(status)
+                self.assertEqual([p.is_alive() for p in workers],
+                                 [False, False])
+                self.assertTrue(os.path.isdir(cleaner.tmpdir))
+                self.assertIn(said, logs.output[-1])
+                self.assertIn(f"temporary directory {cleaner.tmpdir} was "
+                              "left in place", logs.output[-1])
 
     def test_a_cancel_before_any_archive_is_cleaned_is_a_cancel(self):
         with tempfile.TemporaryDirectory() as workdir:
@@ -798,6 +807,121 @@ class CleanerLifetimeTests(unittest.TestCase):
             with open(join(target, 'etc', 'hosts'), encoding='utf-8') as f:
                 self.assertNotIn('10.20.30.40', f.read())
 
+    @staticmethod
+    def _as_sos_clean(cleaner, target):
+        cleaner.in_place = False
+        cleaner.from_cmdline = False
+        cleaner.opts.encrypt = False
+        cleaner.opts.encrypt_pass = cleaner.opts.encrypt_key = None
+        cleaner.opts.threads = 1
+        cleaner.sysroot = '/'
+        cleaner.sos_log_file = io.StringIO('cleaned\n')
+        # as the cleaner sos clean makes has, which cleanup() takes
+        cleaner.archive = cleaner.tempfile_util = None
+        cleaner.set_target_path(target)
+
+    def test_a_checksum_or_log_that_cannot_be_written_stops_the_run(self):
+        write = sos.cleaner.write_whole
+        for beside, what in (('.sha256', 'the checksum of the obfuscated '
+                                         'archive'),
+                             ('-obfuscation.log', 'the log of the run')):
+            with self.subTest(beside=beside), \
+                    tempfile.TemporaryDirectory() as workdir:
+                cleaner, _ = self._cleaner(workdir, start=False, jobs=1,
+                                           quiet=True)
+                source = join(workdir, 'src', 'sosreport-zerocool')
+                os.makedirs(join(source, 'etc'))
+                with open(join(source, 'etc', 'hosts'), 'w',
+                          encoding='utf-8') as f:
+                    f.write('10.20.30.40 gibson\n')
+                target = join(workdir, 'sosreport-zerocool.tar.xz')
+                with tarfile.open(target, 'w:xz') as tar:
+                    tar.add(source, arcname='sosreport-zerocool')
+                shutil.rmtree(join(workdir, 'src'))
+                self._as_sos_clean(cleaner, target)
+
+                def full(path, data, beside=beside):
+                    if path.endswith(beside):
+                        raise OSError(errno.ENOSPC,
+                                      os.strerror(errno.ENOSPC))
+                    return write(path, data)
+
+                with mock.patch('sos.cleaner.write_whole', full), \
+                        mock.patch.object(cleaner, '_exit',
+                                          side_effect=SystemExit) as fail, \
+                        self.assertLogs('sos_ui', level='ERROR') as logs:
+                    with self.assertRaises(SystemExit):
+                        cleaner.execute()
+                fail.assert_called_once_with(EXIT_FAILED)
+                self.assertRegex(
+                    '\n'.join(logs.output),
+                    f"{what} could not be written to {re.escape(workdir)}/"
+                    f"\\S+{beside}: \\[Errno 28\\] No space left on device")
+                # nor the obfuscated archive, where nothing names it
+                left = sorted(os.path.relpath(join(top, name), workdir)
+                              for top, _, files in os.walk(workdir)
+                              for name in files
+                              if not name.endswith('-private_map'))
+                self.assertEqual(left, ['cleaner/mapping',
+                                        'cleaner/mapping.lock',
+                                        'sosreport-zerocool.tar.xz'])
+
+    def test_a_directory_whose_log_cannot_be_written_is_said_cleaned(self):
+        write = sos.cleaner.write_whole
+        with tempfile.TemporaryDirectory() as workdir:
+            cleaner, _ = self._cleaner(workdir, start=False, jobs=1,
+                                       quiet=True)
+            target = join(workdir, 'sosreport-zerocool')
+            os.makedirs(join(target, 'etc'))
+            with open(join(target, 'etc', 'hosts'), 'w',
+                      encoding='utf-8') as f:
+                f.write('10.20.30.40 gibson\n')
+            self._as_sos_clean(cleaner, target)
+
+            def full(path, data):
+                if path.endswith('-obfuscation.log'):
+                    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+                return write(path, data)
+
+            with mock.patch('sos.cleaner.write_whole', full), \
+                    mock.patch.object(cleaner, '_exit',
+                                      side_effect=SystemExit) as fail, \
+                    self.assertLogs('sos_ui', level='ERROR') as logs:
+                with self.assertRaises(SystemExit):
+                    cleaner.execute()
+            fail.assert_called_once_with(EXIT_FAILED)
+            said = '\n'.join(logs.output)
+            self.assertRegex(
+                said, f"{re.escape(target)} is obfuscated where it is, but "
+                      f"the log of the run could not be written to "
+                      f"{re.escape(workdir)}/\\S+-obfuscation\\.log: "
+                      f"\\[Errno 28\\] No space left on device")
+            self.assertNotIn('not fully obfuscated', said)
+            with open(join(target, 'etc', 'hosts'), encoding='utf-8') as f:
+                self.assertNotIn('10.20.30.40', f.read())
+
+    def test_a_private_map_that_cannot_be_written_is_said(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            cleaner, _ = self._cleaner(workdir, start=False, jobs=1,
+                                       quiet=True)
+            target = join(workdir, 'sosreport-zerocool')
+            os.makedirs(join(target, 'etc'))
+            with open(join(target, 'etc', 'hosts'), 'w',
+                      encoding='utf-8') as f:
+                f.write('10.20.30.40 gibson\n')
+            self._as_sos_clean(cleaner, target)
+            denied = OSError(errno.EACCES, os.strerror(errno.EACCES))
+            with mock.patch.object(cleaner, 'write_map_to_file',
+                                   side_effect=denied), \
+                    mock.patch.object(cleaner, 'write_cleaner_log'), \
+                    self.assertLogs('sos_ui', level='INFO') as logs:
+                cleaner.execute()
+            said = '\n'.join(logs.output)
+            self.assertIn('WARNING: No mapping of obfuscated elements was '
+                          'written: [Errno 13] Permission denied', said)
+            self.assertNotIn('A mapping of obfuscated elements', said)
+            self.assertIn('The obfuscated archive is available at', said)
+
     def test_a_target_stopped_before_its_parts_are_joined_keeps_none(self):
         with tempfile.TemporaryDirectory() as workdir:
             cleaner, _ = self._cleaner(workdir, start=False, jobs=2,
@@ -834,33 +958,31 @@ class CleanerLifetimeTests(unittest.TestCase):
                               for name in names
                               if name.startswith(TEMP_PREFIX)], [])
 
-    def test_sigterm_stops_workers_and_keeps_the_tmpdir(self):
+    def test_sighup_is_a_cancel_unless_the_run_ignores_it(self):
         with tempfile.TemporaryDirectory() as workdir:
             cleaner, _ = self._cleaner(workdir, quiet=True)
-            workers = [multiprocessing.Process(target=time.sleep, args=(60,))
-                       for _ in range(2)]
-            for proc in workers:
-                proc.start()
-                self.addCleanup(proc.kill)
-            _exit, logs = self._cancel_during(cleaner, workers,
-                                              signal.SIGTERM)
-            _exit.assert_called_once_with(EXIT_TERMINATED)
-            self.assertEqual([p.is_alive() for p in workers], [False, False])
-            self.assertTrue(os.path.isdir(cleaner.tmpdir))
-            self.assertIn('Exiting on SIGTERM', logs.output[-1])
-            self.assertIn(f"temporary directory {cleaner.tmpdir} was left "
-                          "in place", logs.output[-1])
-
-    def test_sigterm_is_a_cancel_only_while_cleaning(self):
-        with tempfile.TemporaryDirectory() as workdir:
-            cleaner, _ = self._cleaner(workdir, quiet=True)
-            before = signal.getsignal(signal.SIGTERM)
-            with self.assertRaises(CleanerTerminated):
-                with cleaner.sigterm_cancels():
-                    os.kill(os.getpid(), signal.SIGTERM)
-                    # the handler raises before the next line runs
-                    time.sleep(5)
-            self.assertIs(signal.getsignal(signal.SIGTERM), before)
+            self.addCleanup(signal.signal, signal.SIGHUP,
+                            signal.getsignal(signal.SIGHUP))
+            signal.signal(signal.SIGHUP, signal.SIG_DFL)
+            # as a SIGTERM is one, in each only while it cleans
+            for signum in (signal.SIGTERM, signal.SIGHUP):
+                before = signal.getsignal(signum)
+                with self.subTest(signum=signum):
+                    with self.assertRaises(CleanerTerminated) as raised:
+                        with cleaner.sigterm_cancels():
+                            os.kill(os.getpid(), signum)
+                            # the handler raises before the next line runs
+                            time.sleep(5)
+                    self.assertEqual(raised.exception.signal_name,
+                                     signal.Signals(signum).name)
+                    self.assertIs(signal.getsignal(signum), before)
+            # as nohup starts a run
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            with cleaner.sigterm_cancels():
+                self.assertIs(signal.getsignal(signal.SIGHUP),
+                              signal.SIG_IGN)
+                os.kill(os.getpid(), signal.SIGHUP)
+            self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
             cleaner.finalize()
 
     def test_sigterm_outside_the_passes_exits_as_canceled(self):
@@ -1012,6 +1134,23 @@ class MoveOutTests(unittest.TestCase):
                 put_in_place(cleaned, dest)
         self.assertEqual(os.listdir(self.out), [])
         self.assertTrue(os.path.isfile(cleaned))
+
+    def test_a_file_is_written_whole_or_not_at_all(self):
+        dest = join(self.out, 'host0-obfuscated.tar.xz.sha256')
+        write_whole(dest, 'abc\n')
+        with open(dest, encoding='utf-8') as f:
+            self.assertEqual(f.read(), 'abc\n')
+        # fails once the file is open, as a full disk does
+        with self.assertRaises(UnicodeEncodeError):
+            write_whole(dest, 'abc\udcff\n')
+        self.assertEqual(os.listdir(self.out), [])
+        if os.geteuid() != 0:
+            write_whole(dest, b'abc\n')
+            os.chmod(dest, 0o400)
+            with self.assertRaises(PermissionError):
+                write_whole(dest, 'def\n')
+            with open(dest, 'rb') as f:
+                self.assertEqual(f.read(), b'abc\n')
 
     def test_a_tree_is_as_big_as_its_files(self):
         tree = self._tree()

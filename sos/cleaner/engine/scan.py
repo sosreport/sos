@@ -105,6 +105,9 @@ class ScanResult():
         # what pass one found in each part of a file cut in parts, by the
         # key of the file and the index of the part, until join_parts()
         self.parts = {}
+        # per map, the texts it took for its values by their shape alone,
+        # see SoSMap.take_shaped()
+        self.held = {}
 
     def add(self, key, item, position, kind=None):
         """Record ``item`` for map ``key`` at ``position``, keeping the
@@ -135,6 +138,12 @@ class ScanResult():
         """The kind of ``item`` of map ``key``, None for a plain one"""
         return self.kinds.get(key, {}).get(item)
 
+    def hold(self, key, texts):
+        """Record ``texts`` as values of map ``key`` that an archive holds
+        and the map does not, see ``SoSMap.take_shaped()``"""
+        if texts:
+            self.held.setdefault(key, set()).update(texts)
+
     def merge(self, other, source=None):
         """Fold another worker's result into this one.
 
@@ -145,6 +154,8 @@ class ScanResult():
         :type source:   ``int``
         """
         self.plugins |= other.plugins
+        for key, texts in other.held.items():
+            self.hold(key, texts)
         if source is None:
             self.files.update(other.files)
             for key, found in other.parts.items():
@@ -179,6 +190,8 @@ class ScanResult():
             before = 0
             for index in range(count):
                 _, _, lines, found = parts[index]
+                for key, texts in found.held.items():
+                    self.hold(key, texts)
                 for key, items in found.items.items():
                     for item, (path, line, column) in items.items():
                         self.add(key, item, (path, line + before, column),
