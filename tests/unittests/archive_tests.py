@@ -270,6 +270,32 @@ class CleanedTarFileArchiveTest(unittest.TestCase):
             members['gibson/checksums/sosreport-host0.tar.xz.md5'].mtime,
             self.WHEN)
 
+    def test_a_packed_directory_is_written_as_the_cleaner_writes(self):
+        archive = TarFileArchive('gibson', self.tmpdir, Policy(), 1,
+                                 {'encrypt': False}, '/')
+        archive.add_string('x\n', 'var/log/host0/messages')
+        archive.add_string('y\n', 'proc/fs/a')
+        ledger = MemberLedger()
+        ledger.note_rename('var/log', 'host0', 'zerocool')
+        ledger.obfuscate = lambda name: 'obfuscateduser0'
+        # the directory by the name cleaning gave it, recorded by the one
+        # it was collected from, which the manifest's cleaning translates
+        self.assertEqual(archive.tar_subdirs(
+            ['/var/log/zerocool', '/proc/fs/', '/etc/none'], ledger=ledger),
+            ['/var/log/zerocool', '/proc/fs/'])
+        root = archive.get_archive_path()
+        self.assertFalse(os.path.exists(os.path.join(root, 'var/log/host0')))
+        members = self._members(os.path.join(root, 'var/log/host0.tar'))
+        self.assertEqual(sorted(members), ['host0', 'host0/messages'])
+        self.assertEqual({(member.uname, member.gname)
+                          for member in members.values()},
+                         {('obfuscateduser0', 'obfuscateduser0')})
+        # without sos clean, as it was
+        archive.add_string('z\n', 'etc/sos/a')
+        self.assertEqual(archive.tar_subdirs(['/etc/sos/']), ['/etc/sos/'])
+        members = self._members(os.path.join(root, 'etc/sos.tar'))
+        self.assertNotIn('obfuscateduser0', members['sos/a'].uname)
+
 
 if __name__ == "__main__":
     unittest.main()

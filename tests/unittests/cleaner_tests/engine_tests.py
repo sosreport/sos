@@ -200,6 +200,57 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
                          f"{maps['hostname_map'].get('gibson')}\n")
         self.assertEqual(self._misses(cleaner), [{}])
 
+    def test_a_symlink_in_a_renamed_directory_keeps_its_path(self):
+        # as the iscsi plugin collects /var/lib/iscsi
+        iqn = 'iqn.2003-01.org.linux-iscsi:sn.0123456789ab'
+        node = f"var/lib/iscsi/nodes/{iqn}/10.77.13.21,3260,1"
+        sendto = 'var/lib/iscsi/send_targets/10.77.13.21,3260'
+        workdir, root = self._fixture({
+            f"{node}/default": 'node.conn[0].address = 10.77.13.21\n',
+            f"{sendto}/st_config": 'address = 10.77.13.21\n',
+            'etc/hosts': '10.77.13.21 plague.example.com\n',
+            'var/log/remote/plague.example.com/messages.tailed': 'x\n'})
+        link = f"{sendto}/{iqn},10.77.13.21,3260,1,default"
+        os.symlink(f"../../nodes/{iqn}/10.77.13.21,3260,1", join(root, link))
+        # a symlink to a directory, two that are given one name, and one
+        # whose name something has already
+        os.symlink('plague.example.com',
+                   join(root, 'var/log/remote/plague'))
+        os.symlink('plague.example.com',
+                   join(root, 'var/log/remote/PLAGUE'))
+        os.makedirs(join(root, 'sos_strings'))
+        os.symlink('../var/log/remote/plague.example.com',
+                   join(root, 'sos_strings/plague.example.com'))
+        cleaner, maps = self._clean_root(workdir, root)
+        self.assertEqual(self._misses(cleaner), [{}])
+        self.assertEqual(cleaner.results.unrenamed, 0)
+        fake = maps['ip_map'].get('10.77.13.21')
+        host = maps['hostname_map'].get('plague.example.com')
+        short = maps['hostname_map'].get('plague')
+        new_link = join(root, link.replace('10.77.13.21', fake))
+        self.assertEqual(os.readlink(new_link),
+                         f"../../nodes/{iqn}/{fake},3260,1")
+        self.assertTrue(os.path.isfile(join(new_link, 'default')))
+        remote = sorted(os.listdir(join(root, 'var/log/remote')))
+        self.assertEqual(remote, sorted([host, short, f"{short}-1"]))
+        for name in (short, f"{short}-1"):
+            self.assertEqual(os.readlink(join(root, 'var/log/remote', name)),
+                             host)
+        self.assertEqual(os.readlink(join(root, 'sos_strings', host)),
+                         f"../var/log/remote/{host}")
+
+    def test_a_symlink_that_cannot_be_made_keeps_the_old_one(self):
+        workdir, root = self._fixture({
+            'etc/hosts': '10.77.13.21 plague.example.com\n',
+            'var/log/remote/plague.example.com/messages': 'x\n'})
+        os.symlink('plague.example.com/messages',
+                   join(root, 'var/log/remote/plague.log'))
+        with mock.patch('os.symlink', side_effect=OSError(errno.EPERM, 'no')):
+            cleaner, _ = self._clean_root(workdir, root)
+        self.assertEqual(cleaner.results.unrenamed, 1)
+        self.assertEqual(os.readlink(join(root, 'var/log/remote/plague.log')),
+                         'plague.example.com/messages')
+
     def test_cleaning_a_cleaned_report_again_adds_nothing(self):
         workdir, root = self._fixture(
             {**self.FILES, MANIFEST: '{"components": {"report": {}}}'})

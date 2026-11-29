@@ -257,6 +257,15 @@ class MemberLedger():
         failed += not self._restore_path(root, '', as_root)
         return failed + len(unlisted)
 
+    def restore_one(self, path, rel):
+        """Give ``path`` what the member at ``rel`` came with, as
+        ``restore()`` gives every path of the archive.
+
+        :returns:   Whether it was given them, or is not a member
+        :rtype:     ``bool``
+        """
+        return self._restore_path(path, rel, os.geteuid() == 0)
+
     def _restore_path(self, path, rel, as_root):
         meta = self.meta(rel)
         if meta is None:

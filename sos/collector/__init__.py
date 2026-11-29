@@ -1464,7 +1464,8 @@ this utility or remote systems that it connects to.
                 'tmpdir': self.tmpdir,
                 'sys_tmp': self.sys_tmp,
                 'options': self.opts,
-                'manifest': self.manifest
+                'manifest': self.manifest,
+                'own_root': self.archive.get_archive_path()
             }
             try:
                 self.ui_log.info('')
@@ -1473,7 +1474,8 @@ this utility or remote systems that it connects to.
                 cleaner.set_target_path(self.tmpdir)
                 map_file, arc_paths = cleaner.execute()
                 do_clean = True
-                self.archive.ledger = cleaner.output_ledger()
+                # under its obfuscated name, and with the ledger
+                self.archive.rename_archive_root(cleaner)
             except CleanerFatalError as err:
                 self.exit(f"Unable to obfuscate the reports: {err}\n"
                           f"No archive was created. {self.kept_msg()}",
@@ -1492,7 +1494,8 @@ this utility or remote systems that it connects to.
                 # a cleaned report is packed under its obfuscated name
                 dest = fname.split('/')[-1]
                 name = os.path.join(self.tmpdir, fname)
-                self.archive.add_file(name, dest=dest)
+                # a report cut short is no report: the collect stops
+                self.archive.add_file(name, dest=dest, strict=True)
                 if map_file:
                     # regenerate the checksum for the obfuscated archive
                     checksum = cleaner.get_new_checksum(fname)
@@ -1522,13 +1525,13 @@ this utility or remote systems that it connects to.
                     os.path.join(_dir, 'sos_reports', 'manifest.json')
                 )
 
-            arc_name = self.archive.finalize(method=None)
+            arc_name = self.archive.finalize(method=None, strict=True)
             final_name = os.path.join(self.sys_tmp, os.path.basename(arc_name))
             map_name = None
             if do_clean:
-                final_name = cleaner.obfuscate_string(
-                    final_name.replace('.tar', '-obfuscated.tar')
-                )
+                # packed under the obfuscated name of its root: obfuscated
+                # again, a value may be another item's
+                final_name = final_name.replace('.tar', '-obfuscated.tar')
                 if map_file:
                     # name the map file after the collector archive, not
                     # the temp dir it was constructed in
@@ -1560,7 +1563,8 @@ this utility or remote systems that it connects to.
             return "Archive error"
         except Exception as err:
             msg = (f"Could not finalize archive: {err}\n\nData may still be "
-                   f"available uncompressed at {self.archive_path}")
+                   "available uncompressed at "
+                   f"{self.archive.get_archive_path()}")
             self.exit(msg, 2, keep=True)
             # Never gets here. This is to fix "inconsistent-return-statements
             return "Archive error"

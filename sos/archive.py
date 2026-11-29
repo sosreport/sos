@@ -609,7 +609,7 @@ class FileCacheArchive(Archive):
             replacements = 0
         return replacements
 
-    def tar_subdirs(self, paths):
+    def tar_subdirs(self, paths, ledger=None):
         """Replace one or more collected directories with a single tarball.
 
         For each host path in ``paths`` that was collected into this archive,
@@ -627,11 +627,20 @@ class FileCacheArchive(Archive):
         for verbose trees such as ``/proc/fs/``.
 
         :param paths: Iterable of host directory paths to pack in place
-        :returns: A list of the host paths that were successfully packed
+        :param ledger: For a report sos clean obfuscated, the cleaner's
+                       ``MemberLedger``: a directory is found by the name
+                       cleaning gave it, and its members' owner and group
+                       names are written as the cleaner writes them
+        :returns: A list of the host paths that were successfully packed,
+                  which sos clean writes as it writes the manifest
         """
         packed = []
+        names = None if ledger is None else ledger.name_only
         for path in paths:
-            dest = self.dest_path(path.rstrip(os.sep))
+            name = path.rstrip(os.sep)
+            if ledger is not None:
+                name = f"/{ledger.current(name.strip(os.sep))}"
+            dest = self.dest_path(name)
             if not os.path.isdir(dest):
                 self.log_info(f"skipping --pack-dir '{path}': not collected"
                               " as a directory in the archive")
@@ -639,10 +648,11 @@ class FileCacheArchive(Archive):
             tarpath = f"{dest}.tar"
             try:
                 with tarfile.open(tarpath, mode="w") as tar:
-                    tar.add(dest, arcname=os.path.basename(dest))
+                    tar.add(dest, arcname=os.path.basename(dest),
+                            filter=names)
                 shutil.rmtree(dest)
                 self.log_info(f"packed collected directory '{path}' into "
-                              f"'{tarpath}'")
+                              f"'{path.rstrip(os.sep)}.tar'")
                 packed.append(path)
             except Exception as err:
                 self.log_error(f"Could not pack directory '{path}': {err}")

@@ -152,6 +152,32 @@ class CleanerHookFatalTests(unittest.TestCase):
                 collector.archive.add_file.assert_not_called()
                 collector.archive.finalize.assert_not_called()
 
+    def test_collector_stops_when_it_cannot_package_a_report(self):
+        # as on a disk that fills: the reports, removed from the nodes, are
+        # kept where they were collected
+        def full(*_args, strict=False, **_kwargs):
+            if strict:
+                raise OSError(28, 'No space left on device')
+            return '/var/tmp/sos-collector-phreak/sos-collector-phreak.tar'
+
+        for failing in ('add_file', 'finalize'):
+            collector = mock.Mock()
+            collector.client_list = [
+                mock.Mock(file_list=['sosreport-joey.tar.xz'])]
+            collector.opts.clean = False
+            collector.tmpdir = '/var/tmp/sos-collector-phreak'
+            collector.exit.side_effect = SystemExit
+            getattr(collector.archive, failing).side_effect = full
+            with self.subTest(failing=failing), \
+                    mock.patch('os.rename') as rename, \
+                    self.assertRaises(SystemExit):
+                SoSCollector.create_cluster_archive(collector)
+            rename.assert_not_called()
+            said, status = collector.exit.call_args[0]
+            self.assertEqual(status, 2)
+            self.assertIn('No space left on device', said)
+            self.assertTrue(collector.exit.call_args[1]['keep'])
+
     def test_collector_exit_keeps_what_was_collected_when_asked(self):
         for keep, error, cleaned in ((True, EXIT_FAILED, False),
                                      (False, EXIT_FAILED, True),
@@ -302,10 +328,11 @@ class CleanerHookFatalTests(unittest.TestCase):
             self.assertEqual(err.exception.code, EXIT_FAILED)
 
     @staticmethod
-    def _rename_dirs(root, paths, names):
+    def _rename_dirs(root, paths, names, kept=()):
         """rename_directories() over a tree of ``paths`` under ``root``,
         with ``names`` as what obfuscate_name() gives, or raises if it is
-        an exception."""
+        an exception, and the archive's ``kept_dirs`` as ``kept`` names
+        them under ``root``."""
         for path in paths:
             os.makedirs(join(root, path))
 
@@ -317,7 +344,8 @@ class CleanerHookFatalTests(unittest.TestCase):
 
         context = mock.Mock()
         context.obfuscate_name.side_effect = obfuscated
-        archive = mock.Mock(extracted_path=root)
+        archive = mock.Mock(extracted_path=root,
+                            kept_dirs=tuple(join(root, path) for path in kept))
         # the names here are short enough to keep as they are
         archive.fit_name_max.side_effect = lambda name: name
         archive.get_directory_list.return_value = [
@@ -372,6 +400,18 @@ class CleanerHookFatalTests(unittest.TestCase):
             self.assertEqual(unrenamed, [join('net', 'gibson')])
             self.assertEqual(sorted(os.listdir(root)), ['host1', 'net'])
             self.assertEqual(os.listdir(join(root, 'net')), ['gibson'])
+
+    def test_a_collects_own_root_is_left_for_it_to_rename(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._rename_dirs(
+                root, ('sos-collector-gibson-2026/sos_logs/gibson', 'gibson'),
+                {'gibson': 'host0', 'sos-collector-gibson-2026':
+                 'sos-collector-host0-2026'},
+                kept=('sos-collector-gibson-2026',))
+            self.assertEqual(sorted(os.listdir(root)),
+                             ['host0', 'sos-collector-gibson-2026'])
+            self.assertEqual(os.listdir(join(root, 'sos-collector-gibson-2026',
+                                             'sos_logs')), ['host0'])
 
     def test_a_directory_name_a_parser_fails_on_is_not_renamed(self):
         with tempfile.TemporaryDirectory() as root:
@@ -511,36 +551,43 @@ class CleanerHookFatalTests(unittest.TestCase):
     def test_clean_takes_an_archive_it_wrote_again(self):
         # as sos clean names what it writes, and notes in its manifest:
         # the top directory has no '-obfuscated'
-        with tempfile.TemporaryDirectory() as workdir:
-            root = join(workdir, 'sosreport-zerocool')
-            os.makedirs(join(root, 'sos_logs'))
-            os.makedirs(join(root, 'sos_reports'))
-            _write_tree(root, {'ifcfg-eth0': 'IPADDR=10.20.30.40\n'})
-            with open(join(root, 'sos_reports/manifest.json'), 'w',
-                      encoding='utf-8') as f:
-                json.dump({'components': {'report': {}, 'cleaner': {
-                    'cleaned_by': 'sos clean'}}}, f)
-            os.chmod(join(root, 'ifcfg-eth0'), 0o640)
-            tarball = join(workdir, 'sosreport-zerocool-obfuscated.tar.gz')
-            _pack(root, tarball, 'w:gz')
-            cleaner = _as_sos_clean(_in_place_cleaner(
-                self, workdir, start=False, jobs=1, quiet=True)[0], tarball)
-            with mock.patch.object(SoSCleaner, 'cleanup'), \
-                    mock.patch.object(SoSCleaner, 'write_cleaner_log'), \
-                    self.assertLogs('sos_ui', level='INFO'):
-                self.assertIsNone(cleaner.execute())
-            # beside the archive it was given, which is left as it was
-            again = join(workdir,
-                         'sosreport-zerocool-obfuscated-obfuscated.tar.gz')
-            with tarfile.open(again) as tar:
-                member = tar.getmember(
-                    'sosreport-zerocool-obfuscated/ifcfg-eth0')
-                content = tar.extractfile(member).read()
-            self.assertNotIn(b'10.20.30.40', content)
-            self.assertEqual(member.mode, 0o640)
-            with tarfile.open(tarball) as tar:
-                self.assertIn(b'10.20.30.40', tar.extractfile(
-                    'sosreport-zerocool/ifcfg-eth0').read())
+        for given, written in (('', 'sosreport-zerocool-obfuscated-1'),
+                               ('given', 'sosreport-zerocool-obfuscated')):
+            with self.subTest(given=given), \
+                    tempfile.TemporaryDirectory() as workdir:
+                root = join(workdir, 'sosreport-zerocool')
+                os.makedirs(join(root, 'sos_logs'))
+                os.makedirs(join(root, 'sos_reports'))
+                _write_tree(root, {'ifcfg-eth0': 'IPADDR=10.20.30.40\n'})
+                with open(join(root, 'sos_reports/manifest.json'), 'w',
+                          encoding='utf-8') as f:
+                    json.dump({'components': {'report': {}, 'cleaner': {
+                        'cleaned_by': 'sos clean'}}}, f)
+                os.chmod(join(root, 'ifcfg-eth0'), 0o640)
+                os.makedirs(join(workdir, given), exist_ok=True)
+                tarball = join(workdir, given,
+                               'sosreport-zerocool-obfuscated.tar.gz')
+                _pack(root, tarball, 'w:gz')
+                cleaner = _as_sos_clean(_in_place_cleaner(
+                    self, join(workdir, 'run'), start=False, jobs=1,
+                    quiet=True)[0], tarball)
+                cleaner.sys_tmp = workdir
+                with mock.patch.object(SoSCleaner, 'cleanup'), \
+                        mock.patch.object(SoSCleaner, 'write_cleaner_log'), \
+                        self.assertLogs('sos_ui', level='INFO'):
+                    self.assertIsNone(cleaner.execute())
+                # named as the archive it was given, never written over it,
+                # and under the top directory it had
+                again = join(workdir, f"{written}.tar.gz")
+                self.assertTrue(os.path.isfile(f"{again}.sha256"))
+                with tarfile.open(again) as tar:
+                    member = tar.getmember('sosreport-zerocool/ifcfg-eth0')
+                    content = tar.extractfile(member).read()
+                self.assertNotIn(b'10.20.30.40', content)
+                self.assertEqual(member.mode, 0o640)
+                with tarfile.open(tarball) as tar:
+                    self.assertIn(b'10.20.30.40', tar.extractfile(
+                        'sosreport-zerocool/ifcfg-eth0').read())
 
     def test_clean_says_why_it_failed_under_quiet(self):
         for quiet in (False, True):
@@ -717,6 +764,33 @@ class CleanerHookFatalTests(unittest.TestCase):
                        'sha256')])
         cleaner.finalize.assert_called_once()
 
+    def test_collector_renames_its_own_root_once(self):
+        # the cleaner leaves it, see kept_dirs, and the label in its name
+        # is obfuscated as report obfuscates its root's name
+        collector = mock.Mock(tmpdir='/gibson/tmp', sys_tmp='/gibson',
+                              manifest=None)
+        collector.client_list = []
+        collector.opts.clean = True
+        collector.archive.get_archive_path.return_value = \
+            '/gibson/tmp/sos-collector-gibson-2026'
+        # as rename_archive_root() leaves it
+        collector.archive._name = 'sos-collector-host0-2026'
+        collector.archive.finalize.return_value = \
+            '/gibson/tmp/sos-collector-host0-2026.tar'
+        with mock.patch('sos.collector.SoSCleaner') as cleaner, \
+                mock.patch('sos.collector.os.rename') as rename:
+            cleaner.return_value.execute.return_value = (None, [])
+            cleaner.return_value.incomplete = False
+            cleaner.return_value.obfuscate_string.side_effect = self._again
+            SoSCollector.create_cluster_archive(collector)
+        self.assertEqual(cleaner.call_args[1]['hook_commons']['own_root'],
+                         '/gibson/tmp/sos-collector-gibson-2026')
+        collector.archive.rename_archive_root.assert_called_once_with(
+            cleaner.return_value)
+        rename.assert_called_once_with(
+            '/gibson/tmp/sos-collector-host0-2026.tar',
+            '/gibson/sos-collector-host0-2026-obfuscated.tar')
+
     def test_collector_names_its_cleaned_reports_once(self):
         collector = mock.Mock(tmpdir='/gibson/tmp', sys_tmp='/gibson',
                               manifest=None)
@@ -733,4 +807,5 @@ class CleanerHookFatalTests(unittest.TestCase):
             cleaner.return_value.obfuscate_string.side_effect = self._again
             SoSCollector.create_cluster_archive(collector)
         collector.archive.add_file.assert_any_call(
-            cleaned, dest='sosreport-host0-2026-obfuscated.tar.xz')
+            cleaned, dest='sosreport-host0-2026-obfuscated.tar.xz',
+            strict=True)

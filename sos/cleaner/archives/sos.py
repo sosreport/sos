@@ -34,8 +34,14 @@ def node_tarballs(path):
     return found
 
 
-# named as a node's report tarball is, its checksum files excluded
-_NODE_TARBALL = re.compile(r'sosreport-.*\.tar(\.[a-z0-9]+)?$')
+# named as a node's report tarball is, encrypted or not, its checksum
+# files excluded
+_NODE_TARBALL = re.compile(r'sosreport-.*\.tar(\.[a-z0-9]+)?(\.gpg)?$')
+# a checksum of such a tarball in a sos collect archive, beside it or under
+# checksums/, which no longer holds once the report is cleaned
+_NODE_CHECKSUM = re.compile(
+    r'(?:checksums/)?sosreport-[^/]*\.tar(?:\.[a-z0-9]+)?(?:\.gpg)?'
+    r'\.(?:md5|sha[0-9]+)')
 # what such a name, or that of a report's directory, starts with, before
 # the time it was made: the node's short name, and any label and case id
 # after it, as the options of its command line name them
@@ -44,6 +50,15 @@ _NODE_NAME = re.compile(
     r'\.[^-]*-[0-9]{14}|-[0-9]{14})(?:\.tar|$)')
 _NAMED_AFTER = (re.compile(r'--case[a-z-]*[= ](.+?)(?= -|$)'),
                 re.compile(r'--(?:label|name)[= ](.+?)(?= -|$)'))
+
+
+def is_node_checksum(rel_name):
+    """Whether the file at ``rel_name`` in a sos collect archive is the
+    checksum of a node's report tarball, see _NODE_CHECKSUM: the cleaned
+    report is given one anew where the collect is written again, so it
+    is neither cleaned nor written.
+    """
+    return bool(_NODE_CHECKSUM.fullmatch(rel_name))
 
 
 def unreadable_node_tarballs(path):
@@ -145,6 +160,13 @@ class SoSCollectorArchive(SoSObfuscationArchive):
 
     def get_unreadable_nodes(self):
         return unreadable_node_tarballs(self.extracted_path)
+
+    def should_skip_file(self, filename):
+        if is_node_checksum(filename):
+            self.log_debug(f"{filename} is the checksum of a node's report, "
+                           f"which is written anew")
+            return True
+        return super().should_skip_file(filename)
 
     def node_names(self, left_out=None):
         """The names the collect gives its nodes: the addresses and host

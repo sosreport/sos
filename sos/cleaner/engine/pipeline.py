@@ -55,11 +55,14 @@ def renamed_directories(archive):
     as ``(dirpath, name)``, in the order it renames them: the deepest
     first, and those of one directory in name order, so that of two names
     that obfuscate to one the same one is given it on every run. Pass one
-    scans the same names.
+    scans the same names. A symlink to a directory is renamed as a
+    symlink, see ``renamed_symlinks()``.
     """
     for dirpath in sorted(archive.get_directory_list(), reverse=True):
         for name in sorted(os.listdir(dirpath)):
-            if os.path.isdir(os.path.join(dirpath, name)):
+            path = os.path.join(dirpath, name)
+            if os.path.isdir(path) and not os.path.islink(path) and \
+                    path not in archive.kept_dirs:
                 yield dirpath, name
 
 
@@ -77,8 +80,8 @@ def renamed_symlinks(archive, parsers):
 
 def scan_names(archive, parsers, result):
     """Pass one over the names the parent renames after pass two: the
-    archive's own name, every directory name, and each symlink's path and
-    target, as ``ArchiveRun.rename()`` hands them to the maps.
+    archive's own name, every directory name, and each symlink's own name
+    and target, as ``ArchiveRun.rename()`` hands them to the maps.
 
     :param parsers:     The run's parsers
     :type parsers:      ``list``
@@ -98,7 +101,8 @@ def scan_names(archive, parsers, result):
     for symlink, _sym, skipped in renamed_symlinks(archive, parsers):
         if skipped:
             continue
-        engine.scan_name(_sym, _sym, result)
+        base = os.path.basename(_sym)
+        engine.scan_name(base, _sym, result, column=len(_sym) - len(base))
         engine.scan_name(os.readlink(symlink), _sym, result,
                          column=len(_sym) + 1)
 
@@ -466,11 +470,12 @@ class ArchiveRun():
             unrenamed.extend(self.rename_symlinks())
             self.archive.engine.set_miss_context('')
             name = self.archive.archive_name
-            if self.node and self.archive.cleaned_before:
+            if self.archive.cleaned_before:
                 # named for the tarball sos clean wrote, to which the
-                # repack adds '-obfuscated' again, and which it replaces
-                # in the collect. A report given alone keeps both, so it
-                # is written beside the archive it was given, not over it
+                # repack adds '-obfuscated' again: its top directory keeps
+                # the name it had. A node's replaces it in the collect, and
+                # a report given alone is never written over the archive
+                # it was given, see SoSCleaner.beside_target()
                 name = name.removesuffix('-obfuscated')
             return (self.context.obfuscate_string(name),) + joined
         finally:
@@ -506,30 +511,8 @@ class ArchiveRun():
                     continue
                 context.log_debug(f"Obfuscating symlink {_sym}",
                                   caller=archive.archive_name)
-                # current target of symlink, again relative to the archive
-                _target = os.readlink(symlink)
                 archive.engine.set_miss_context(_sym)
-                # get the potentially renamed symlink name, this time the full
-                # path as it exists on disk
-                _ob_sym_name = os.path.join(
-                    archive.extracted_path,
-                    archive.fit_path_name_max(context.obfuscate_name(_sym),
-                                              _sym)
-                )
-                # get the potentially renamed relative target filename
-                _ob_target = archive.fit_path_name_max(
-                    context.obfuscate_name(_target), _target
-                )
-
-                # if either the symlink name or the target name has changed,
-                # recreate the symlink
-                if (_ob_sym_name != symlink) or (_ob_target != _target):
-                    os.remove(symlink)
-                    os.symlink(_ob_target, _ob_sym_name)
-                    # where the directory renames have left it
-                    archive.note_rename(os.path.dirname(_sym),
-                                        os.path.basename(_ob_sym_name),
-                                        os.path.basename(_sym), current=True)
+                self._rename_symlink(symlink, _sym)
             except CleanerFatalError:
                 raise
             except Exception as err:
@@ -537,6 +520,38 @@ class ArchiveRun():
                 context.log_debug(f"could not rename symlink '{_sym}': {err}",
                                   caller=archive.archive_name)
         return unrenamed
+
+    def _rename_symlink(self, symlink, rel_path):
+        """Give ``symlink``, at ``rel_path`` in the archive, the obfuscated
+        form of its own name, the directories it is in being renamed
+        already, and of its target: a new link, made before the old one
+        is removed, so that a link that cannot be made leaves the old one.
+        A name something beside it has already is given the first free
+        one of that name with -1, -2 and so on appended.
+        """
+        archive = self.archive
+        obfuscate = self.context.obfuscate_name
+        dirpath, name = os.path.split(symlink)
+        target = os.readlink(symlink)
+        new_name = archive.fit_name_max(obfuscate(name))
+        new_target = archive.fit_path_name_max(obfuscate(target), target)
+        if new_name == name:
+            if new_target != target:
+                # replaced where it is, in one step
+                rollerblade = free_path(dirpath, ".sos-clean-link")
+                os.symlink(new_target, rollerblade)
+                try:
+                    os.replace(rollerblade, symlink)
+                except OSError:
+                    os.remove(rollerblade)
+                    raise
+            return
+        new_path = free_path(dirpath, new_name)
+        os.symlink(new_target, new_path)
+        os.remove(symlink)
+        # where the directory renames have left it
+        archive.note_rename(os.path.dirname(rel_path),
+                            os.path.basename(new_path), name, current=True)
 
     def rename_directories(self):
         """For all directories that exist within the archive, obfuscate the
@@ -819,9 +834,11 @@ class ArchivePipeline():
         self.results.completed_reports.extend(
             run.archive for run in self.runs if run.cleaned)
         if len(self.runs) > 1:
+            nodes = ('1 node was' if self.peak_nodes == 1 else
+                     f"{self.peak_nodes} nodes were")
             self.context.log_info(
-                f"At most {self.peak_nodes} nodes were extracted at one "
-                f"time, with {get_human_readable(self.peak_bytes)} of files")
+                f"At most {nodes} extracted at one time, with "
+                f"{get_human_readable(self.peak_bytes)} of files")
 
     # what moves the archives on
 

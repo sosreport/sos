@@ -59,11 +59,21 @@ This utility may also be used in-line with \fBsos report\fR and \fB sos collect\
 \fB\-\-clean\fR or \fB\-\-mask\fR option.
 .LP
 When called directly via \fBsos clean\fR on a tarball, the obfuscated archive is written as an additional
-file, meaning the original unprocessed report still remains on the filesystem. A directory given to
+file, meaning the original unprocessed report still remains on the filesystem. Its name ends with
+\-obfuscated before the extension, once: an archive \fBsos clean\fR wrote, given again, keeps its
+name and its top directory's, and where it lies in the temporary directory already, the new one is
+written beside it with \-1, \-2 and so on before the extension. A directory given to
 \fBsos clean\fR is obfuscated where it is and then moved, under its obfuscated name, to the temporary
-directory, such as /var/tmp, so no unprocessed copy of it remains: copy it first to keep one. In a
-directory, a file with more than one name, a hard link, that cleaning changes gets a file of its own
-under each name; in a tarball, such names are written as hard links again where each was cleaned
+directory, such as /var/tmp, so no unprocessed copy of it remains: copy it first to keep one. A
+symbolic link to a directory names the directory, which is cleaned and moved in its place, and a
+directory the user running sos cannot list and enter stops the run before anything is read. An
+extracted \fBsos collect\fR archive is the exception: it is obfuscated where it is and stays there,
+with its nodes' reports replaced by their obfuscated copies and its modes as they were, and its
+obfuscated archive is written to the temporary directory. That archive, as that of a \fBsos collect\fR
+tarball, holds a checksum of each obfuscated report under checksums/; the checksums of the reports
+as collected are dropped, from the directory too. In a directory, a file with more than one
+name, a hard link, that cleaning changes gets a file of its own under each name; in a tarball, such
+names are written as hard links again where each was cleaned
 to the same bytes. When called
 via \fBreport\fR or
 \fBcollect\fR, the changes are done in-line and thus only an obfuscated archive is written and available.
@@ -280,7 +290,8 @@ node is extracted while the current one is rewritten and packed, which is faster
 directory then needs room for two extracted nodes at once. Before that, while every node is
 scanned, it holds the first two nodes extracted and, from each node read whose files are not all
 scanned yet, up to four of its files for each job; up to one more node than \fB\-\-jobs\fR is
-read at a time. With this option one node is extracted and one read at a time, and the next node
+read at a time. Where those files are large, the scan needs more room than the cleaning does.
+With this option one node is extracted and one read at a time, and the next node
 is read only once every file of the one before is scanned, so that no more than four files for
 each job are held. What is written is the same either way. The option is also accepted by
 \fBsos collect \-\-clean\fR, and makes no difference to a single report.

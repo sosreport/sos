@@ -27,7 +27,7 @@ from argparse import ArgumentTypeError
 from pwd import getpwuid
 
 from sos import __version__
-from sos.archive import P_LINK
+from sos.archive import P_FILE, P_LINK
 from sos.component import SoSComponent
 from sos.cleaner.mapfile import MapFile, check_kind
 from sos.cleaner.archives.members import MemberLedger
@@ -50,7 +50,8 @@ from sos.cleaner.parsers.username_parser import SoSUsernameParser
 from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser
 from sos.cleaner.archives.sos import (SoSReportArchive, SoSReportDirectory,
                                       SoSCollectorArchive,
-                                      SoSCollectorDirectory)
+                                      SoSCollectorDirectory,
+                                      is_node_checksum)
 from sos.cleaner.archives.generic import DataDirArchive, TarballArchive
 from sos.cleaner.archives.insights import InsightsArchive
 from sos.utilities import get_human_readable, is_executable, reader_gone
@@ -344,6 +345,9 @@ class SoSCleaner(SoSComponent):
     def __init__(self, parser=None, args=None, cmdline=None, in_place=False,
                  hook_commons=None):
         self.in_place = in_place
+        # the root of the archive sos collect packs, in the directory it
+        # cleans: left as it is, see rename_archive_root()
+        self.own_root = (hook_commons or {}).get('own_root')
         if not in_place:
             # we are running `sos clean` directly
             super().__init__(parser, args, cmdline)
@@ -386,6 +390,9 @@ class SoSCleaner(SoSComponent):
         self.left_out = []
         # files named as a nested archive's reports are that cannot be read
         self.unreadable_nodes = []
+        # the names of the reports of a nested target left out before any
+        # value was given, see incomplete_msg()
+        self.unscanned = []
         # the reports of a nested target still there as collected, while
         # _replace_obfuscated_archives() puts their cleaned copies in
         self.unmoved = []
@@ -737,6 +744,8 @@ third party.
             self.nested_archive = _arc
         if self.in_place and self.manifest is not None:
             _arc.given_manifest = self.manifest.get_json()
+        if self.in_place and self.own_root:
+            _arc.kept_dirs = (self.own_root,)
         if self.nested_archive:
             self.nested_archive.ui_name = self.nested_archive.description
 
@@ -1012,6 +1021,11 @@ third party.
     def _execute(self):
         """The body of execute(), which handles fatal errors."""
         self.opts.target = self.opts.target.rstrip('/')
+        if os.path.islink(self.opts.target) and \
+                os.path.isdir(self.opts.target):
+            # the directory a link names is cleaned, named and moved, not
+            # the link, which may name it from where the link is
+            self.opts.target = os.path.realpath(self.opts.target)
         self.arc_name = self.opts.target.split('/')[-1].split('.tar')[0]
         if self.from_cmdline:
             self.print_disclaimer()
@@ -1019,6 +1033,11 @@ third party.
         if not os.path.exists(self.opts.target):
             self.ui_error("Invalid target: no such file or directory "
                           f"{self.opts.target}")
+            self._exit(1)
+        if os.path.isdir(self.opts.target) and \
+                not os.access(self.opts.target, os.R_OK | os.X_OK):
+            self.ui_error("Invalid target: permission denied reading "
+                          f"directory {self.opts.target}")
             self._exit(1)
 
         self.inspect_target_archive()
@@ -1042,6 +1061,11 @@ third party.
         if single_tarball:
             self.log_debug("Single tarball detected, extracting before prep.")
             self.report_paths[0].extract()
+        for archive in self.report_paths:
+            if not archive.is_tarfile:
+                # its files made readable before prep reads them, as a
+                # tarball's are as it is extracted
+                archive.extract()
 
         if self.nested_archive:
             self.prep.read_ahead(self.report_paths)
@@ -1063,6 +1087,9 @@ third party.
                     + ''.join(f"\n\t{crash}"
                               for crash in results.report_errors))
             self.ui_error("No reports obfuscated, aborting...\n")
+            # a directory target given up may have been changed where it is
+            self.restore_targets()
+            self.say_partly_cleaned()
             # with whatever was extracted, which is not obfuscated
             self.cleanup()
             self._exit(EXIT_FAILED)
@@ -1091,7 +1118,9 @@ third party.
         chksum_path = None
         if self.nested_archive:
             arc_path = self.rebuild_nested_archive()
-            arc_name = os.path.basename(arc_path)
+            arc_name = self.beside_target(os.path.basename(arc_path))
+            # a collect directory stays where it is
+            self.restore_tree(self.nested_archive)
         else:
             arc = results.completed_reports[0]
             arc_path = arc.final_archive_path
@@ -1101,6 +1130,8 @@ third party.
             arc_name = os.path.basename(arc_path)
             if arc_path == arc.archive_path:
                 arc_name = self.obfuscate_string(arc_name)
+            else:
+                arc_name = self.beside_target(arc_name)
             checksum = self.get_new_checksum(arc.final_archive_path)
             if checksum is not None:
                 chksum_path = os.path.join(self.sys_tmp,
@@ -1226,6 +1257,25 @@ third party.
             return os.path.join('sos_logs', 'sos.log')
         return self._log_beside()
 
+    def beside_target(self, name):
+        """``name``, the obfuscated archive's, or where that is the name of
+        the target in the tmp dir, as a tarball sos clean wrote there and
+        is given again has, the first name free there with -1, -2 and so
+        on before its '.tar': the archive given is never written over.
+        """
+        try:
+            if not os.path.samefile(os.path.join(self.sys_tmp, name),
+                                    self.opts.target):
+                return name
+        except OSError:
+            return name
+        stem, dot, ext = name.partition('.tar')
+        taken = 1
+        while os.path.lexists(os.path.join(self.sys_tmp,
+                                           f"{stem}-{taken}{dot}{ext}")):
+            taken += 1
+        return f"{stem}-{taken}{dot}{ext}"
+
     def _log_beside(self):
         """Where ``write_cleaner_log()`` writes the log of a run from the
         command line."""
@@ -1250,14 +1300,21 @@ third party.
         said = []
         results = self.results
         if self.left_out:
+            unscanned = ''
+            if self.unscanned:
+                one = len(self.unscanned) == 1
+                unscanned = (
+                    f" Values were given without what could not be read of "
+                    f"{', '.join(self.unscanned)}, so a name or address that "
+                    f"only {'it writes' if one else 'they write'} in full "
+                    f"may remain in the other reports and in the collect's "
+                    f"own files.")
             said.append(
                 f"{len(self.left_out)} of "
                 f"{len(self.report_paths) + len(self.unreadable_nodes)} "
                 f"reports "
                 f"could not be obfuscated and were left out of what was "
-                f"written: {', '.join(self.left_out)}. The collect's own "
-                f"files were cleaned with what could be read of them, so "
-                f"names and addresses of theirs may remain there.")
+                f"written: {', '.join(self.left_out)}.{unscanned}")
         if results.missed:
             said.append(
                 f"{results.missed} items were found only by the second pass "
@@ -1286,8 +1343,11 @@ third party.
         copies of the reports, log files, manifest, etc...
         """
         # we have an archive of archives, so repack the obfuscated tarball,
-        # under an obfuscated top directory as the tarball's own name is
-        arc_name = self.obfuscate_string(self.arc_name) + '-obfuscated'
+        # under an obfuscated top directory as the tarball's own name is,
+        # which a collect cleaned before ends with already
+        arc_name = self.obfuscate_string(self.arc_name)
+        if not arc_name.endswith('-obfuscated'):
+            arc_name += '-obfuscated'
         self.setup_archive(name=arc_name)
         # what another host collected: no file of this one is its source
         self.archive.ledger = self.context.dress_ledger(
@@ -1312,6 +1372,13 @@ third party.
                 fname = os.path.join(dirn, filename)
                 dname = fname.split(self.nested_archive.extracted_path)[-1]
                 dname = dname.lstrip('/')
+                if is_node_checksum(dname):
+                    # of a node's report as collected, which a directory
+                    # target no longer holds either: the report, cleaned,
+                    # was given one above
+                    with contextlib.suppress(OSError):
+                        os.remove(fname)
+                    continue
                 self._add_to_archive(fname, dname)
                 if ours:
                     # remove it now so we don't balloon our fs space needs
@@ -1333,15 +1400,23 @@ third party.
     def _add_to_archive(self, path, dest):
         """Copy ``path`` into the archive being built, as ``dest``, and a
         link as a link, to where it points, whether anything is there or
-        not. A copy that fails ends the run: the archive would be written
-        without the file, and with a node's report cut short, as complete.
+        not. A FIFO is made anew, as ``_copy_member()`` makes one, and a
+        socket or device node is left out. A copy that fails ends the run:
+        the archive would be written without the file, and with a node's
+        report cut short, as complete.
         """
         try:
-            if os.path.islink(path):
+            mode = os.lstat(path).st_mode
+            if stat.S_ISLNK(mode):
                 link = self.archive.check_path(dest, P_LINK)
                 if link:
                     os.symlink(os.readlink(path), link)
-            else:
+            elif stat.S_ISFIFO(mode):
+                fifo = self.archive.check_path(dest, P_FILE)
+                if fifo:
+                    os.mkfifo(fifo)
+                    shutil.copystat(path, fifo)
+            elif stat.S_ISREG(mode):
                 self.archive.add_file(path, dest=dest, strict=True)
         except OSError as err:
             raise CleanerFatalError(
@@ -1537,6 +1612,9 @@ third party.
                     readers=1 if lauren_murphy else None,
                     one_node=lauren_murphy)
                 scan.run()
+                self.unscanned = sorted(
+                    os.path.basename(path) for path in self.unreadable_nodes
+                    + [arc.archive_path for arc in scan.failed])
                 # by the name each was collected under, where the manifest
                 # names no node
                 self.prep.name_left_out(
@@ -1594,7 +1672,14 @@ third party.
                     if kept_dir is None:
                         kept_dir = tempfile.mkdtemp(prefix='sos-left-out-',
                                                     dir=self.sys_tmp)
-                    shutil.move(path, kept_dir)
+                    rel = os.path.relpath(
+                        path, self.nested_archive.extracted_path)
+                    moved = shutil.move(path, kept_dir)
+                    # without the owner bits this run added to read it,
+                    # which a copy to another file system needs
+                    ledger = self.nested_archive.ledger
+                    if ledger is not None:
+                        ledger.restore_one(moved, rel)
                     msg += (f"; it was moved, as collected, to "
                             f"{os.path.join(kept_dir, name)}")
             self.ui_log.warning(f"WARNING: {msg}")
