@@ -1621,7 +1621,9 @@ class SoSReport(SoSComponent):
         # relies on that list to know which tarballs to keep. The tarball is
         # left uncompressed since the whole report is compressed when packaged.
         if self.opts.pack_dir:
-            packed = self.archive.tar_subdirs(self.opts.pack_dir)
+            packed = self.archive.tar_subdirs(
+                self.opts.pack_dir,
+                ledger=cleaner.output_ledger() if do_clean else None)
             if packed:
                 self.report_md.add_list('packed_dirs', packed)
 

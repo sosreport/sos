@@ -452,6 +452,9 @@ class SoSObfuscationArchive():
     # the text of the manifest where the archive does not hold it yet: sos
     # report --clean and sos collect --clean write it after cleaning
     given_manifest = None
+    # the directories, by their paths, whose names the run leaves as they
+    # are: the root of sos collect's own archive, which it renames itself
+    kept_dirs = ()
 
     def __init__(self, archive_path, tmpdir, keep_binary_files,
                  treat_certificates):
@@ -813,7 +816,9 @@ class SoSObfuscationArchive():
                     f"could not extract {self.archive_name}: {err}"
                 ) from err
             self.set_extracted(*extracted)
-        else:
+        elif self.ledger is None:
+            # once: again, the ledger would be read from the modes the
+            # first call gave the tree
             self.set_extracted(None)
 
     def set_extracted(self, path, ledger=None):
@@ -1075,7 +1080,10 @@ class SoSObfuscationArchive():
                             ``BlockXZFile``
         :type threads:      ``int``
         """
-        tarpath = self.extracted_path + '-obfuscated.tar'
+        tarpath = self.extracted_path
+        if not tarpath.endswith('-obfuscated'):
+            tarpath += '-obfuscated'
+        tarpath += '.tar'
         if method:
             tarpath += f".{method}"
         self.log_debug(f"Building tar file {tarpath}")

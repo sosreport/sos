@@ -16,6 +16,7 @@ import logging
 import lzma
 import multiprocessing
 import os
+import stat
 import re
 import shutil
 import signal
@@ -138,12 +139,80 @@ class NestedArchiveTests(unittest.TestCase):
             sorted(os.listdir(cleaner.nested_archive.extracted_path)),
             ['sos_logs'] + sorted(map(os.path.basename, written)))
 
+    def test_the_checksums_of_collected_nodes_are_written_anew(self):
+        # a collect's checksums no longer hold once its nodes are cleaned
+        for packed in (True, False):
+            workdir = _workdir(self)
+            outer = self._collect_dir(workdir)
+            _write_tree(outer, {
+                'sosreport-acidburn.tar.xz.sha256': 'a' * 64 + '\n',
+                'checksums/sosreport-plague.tar.xz.sha256': 'b' * 64 + '\n',
+                'checksums/sosreport-zerocool.tar.xz.md5': 'c' * 32 + '\n'})
+            target = outer
+            if packed:
+                target = f"{outer}.tar.xz"
+                _pack(outer, target)
+            cleaner = _as_sos_clean(
+                self._clean(workdir, target, compression_type='xz'), target)
+            with self.subTest(packed=packed), \
+                    mock.patch.object(SoSCleaner, 'cleanup'), \
+                    mock.patch.object(SoSCleaner, 'write_cleaner_log'), \
+                    self.assertLogs('sos_ui', level='INFO') as logs:
+                cleaner.execute()
+            self.assertEqual(cleaner.results.failed_files, [])
+            self.assertFalse([line for line in logs.output
+                              if 'could not' in line or 'removed' in line])
+            written, = [name for name in os.listdir(join(workdir, 'run'))
+                        if name.endswith('-obfuscated.tar.xz')]
+            with tarfile.open(join(workdir, 'run', written)) as tar:
+                names = [member.name.split('/', 1)[1]
+                         for member in tar.getmembers() if member.isfile()]
+            nodes = sorted(name for name in names
+                           if name.endswith('.tar.xz'))
+            self.assertEqual(len(nodes), 3)
+            self.assertEqual(
+                sorted(name for name in names if 'sha256' in name or
+                       name.endswith('.md5')),
+                [f"checksums/{node}.sha256" for node in nodes])
+            if not packed:
+                self.assertEqual(os.listdir(join(outer, 'checksums')), [])
+                self.assertFalse([name for name in os.listdir(outer)
+                                  if name.endswith('.sha256')])
+
+    def test_a_collect_cleaned_before_keeps_its_name(self):
+        # its top directory too; it is never written over
+        for where, written in (('run', 'sos-collector-gibson-obfuscated-1'),
+                               ('', 'sos-collector-gibson-obfuscated')):
+            with self.subTest(where=where):
+                workdir = _workdir(self)
+                outer = self._collect_dir(workdir)
+                os.makedirs(join(workdir, 'run'))
+                target = join(workdir, where,
+                              'sos-collector-gibson-obfuscated.tar.xz')
+                _pack(outer, target)
+                cleaner = self._clean(join(workdir, 'staging'), target,
+                                      compression_type='xz')
+                cleaner.sys_tmp = join(workdir, 'run')
+                _as_sos_clean(cleaner, target)
+                with mock.patch.object(SoSCleaner, 'cleanup'), \
+                        mock.patch.object(SoSCleaner, 'write_cleaner_log'), \
+                        self.assertLogs('sos_ui', level='INFO'):
+                    cleaner.execute()
+                again = join(workdir, 'run', f"{written}.tar.xz")
+                with tarfile.open(again) as tar:
+                    tops = {member.name.split('/')[0]
+                            for member in tar.getmembers()}
+                self.assertEqual(tops, {'sos-collector-gibson-obfuscated'})
+                self.assertTrue(os.path.isfile(target))
+
     def test_a_node_that_fails_is_not_written_as_collected(self):
         workdir, cleaner, written, logs = self._clean_without_plague()
         self.assertEqual(cleaner.left_out, ['sosreport-plague.tar.xz'])
         self.assertTrue(cleaner.incomplete)
         self.assertIn('1 of 3 reports could not be obfuscated',
                       cleaner.incomplete_msg())
+        # every value was given before the node failed
+        self.assertNotIn('may remain', cleaner.incomplete_msg())
         self.assertTrue(any('sosreport-plague.tar.xz could not be '
                             'obfuscated'
                             in line for line in logs.output))
@@ -227,7 +296,7 @@ class NestedArchiveTests(unittest.TestCase):
                          r'^samba: share up\nconnected to host\d+\.'
                          r'obfuscateddomain\d+\.com\n$')
 
-    def test_links_among_the_collects_own_files_are_kept_as_links(self):
+    def test_links_and_fifos_among_the_collects_own_files_are_kept(self):
         from sos.archive import TarFileArchive
         from sos.policies import Policy
         workdir = _workdir(self)
@@ -237,6 +306,7 @@ class NestedArchiveTests(unittest.TestCase):
         os.symlink('../nothing/here', join(outer, 'sos_logs/dangling'))
         os.symlink('../sosreport-plague.tar.xz', join(outer, 'sos_logs/node'))
         os.symlink('sos_logs', join(outer, 'logs'))
+        os.mkfifo(join(outer, 'sos_logs/pipe'))
         target = f"{outer}.tar.xz"
         _pack(outer, target)
         cleaner = self._clean(workdir, target)
@@ -259,10 +329,46 @@ class NestedArchiveTests(unittest.TestCase):
         with tarfile.open(join(workdir, 'run', rebuilt[0])) as tar:
             links = {member.name.split('/', 1)[1]: member.linkname
                      for member in tar.getmembers() if member.issym()}
+            fifos = [member.name.split('/', 1)[1]
+                     for member in tar.getmembers() if member.isfifo()]
+        self.assertEqual(fifos, ['sos_logs/pipe'])
         self.assertEqual(links['sos_logs/dangling'], '../nothing/here')
         self.assertRegex(links['sos_logs/node'],
                          r'^\.\./sosreport-host\d+\.tar\.xz$')
         self.assertEqual(links['logs'], 'sos_logs')
+
+    @unittest.skipIf(os.getuid() == 0, 'root reads any file')
+    def test_a_collect_directory_keeps_the_modes_it_came_with(self):
+        # in the archive written, and where it stays, see sos-clean(1)
+        from sos.archive import TarFileArchive
+        from sos.policies import Policy
+        workdir = _workdir(self)
+        outer = self._collect_dir(workdir)
+        os.chmod(join(outer, 'sos_logs', 'sos.log'), 0o400)
+        os.chmod(join(outer, 'sos_logs'), 0o500)
+        self.addCleanup(os.chmod, join(outer, 'sos_logs'), 0o700)
+        cleaner = self._clean(workdir, outer)
+
+        def setup_archive(name=''):
+            cleaner.archive = TarFileArchive(name, cleaner.tmpdir, Policy(),
+                                             1, {'encrypt': False}, '/')
+
+        cleaner.in_place = False
+        cleaner.opts.compression_type = 'auto'
+        with mock.patch.object(cleaner, 'setup_archive', setup_archive), \
+                mock.patch.object(cleaner, 'write_cleaner_log'):
+            cleaner.execute()
+        rebuilt, = [name for name in os.listdir(join(workdir, 'run'))
+                    if name.startswith('sos-collector') and
+                    name.endswith('.tar.xz')]
+        with tarfile.open(join(workdir, 'run', rebuilt)) as tar:
+            modes = {member.name.split('/', 1)[1]: member.mode
+                     for member in tar.getmembers() if '/' in member.name}
+        for at in (modes, {name: stat.S_IMODE(os.stat(join(outer, name))
+                                              .st_mode)
+                           for name in ('sos_logs', 'sos_logs/sos.log')}):
+            self.assertEqual(at['sos_logs'], 0o500)
+            self.assertEqual(at['sos_logs/sos.log'], 0o400)
 
     def test_collect_keeps_its_failed_nodes(self):
         compress = SoSReportArchive.compress
@@ -280,6 +386,8 @@ class NestedArchiveTests(unittest.TestCase):
         node = join(outer, 'sosreport-plague.tar.xz')
         with open(node, 'rb') as f:
             collected = f.read()
+        os.chmod(node, 0o400)
+        mtime = os.stat(node).st_mtime
         cleaner = self._clean(workdir, outer)
         with mock.patch.object(SoSReportArchive, 'compress', crash), \
                 self.assertLogs('sos_ui', level='WARNING') as logs:
@@ -295,6 +403,8 @@ class NestedArchiveTests(unittest.TestCase):
             self.assertEqual(f.read(), collected)
         self.assertTrue(any(kept[0] in line for line in logs.output))
         self.assertFalse(os.path.exists(node))
+        self.assertEqual(os.stat(kept[0]).st_mode & 0o777, 0o400)
+        self.assertEqual(os.stat(kept[0]).st_mtime, mtime)
         # the permission bits alone
         self.assertEqual(
             os.stat(os.path.dirname(kept[0])).st_mode & 0o777, 0o700)
@@ -319,6 +429,41 @@ class NestedArchiveTests(unittest.TestCase):
                           if d.startswith('sos-left-out-')])
         with open(join(outer, 'sos_logs/sos.log'), encoding='utf-8') as f:
             self.assertIn('plague.example.com', f.read())
+
+    def test_a_failed_node_is_copied_out_as_collected(self):
+        # where it is moved to another file system, it is read before it
+        # is given the mode it came with
+        compress = SoSReportArchive.compress
+        rename = os.rename
+
+        def plague_tanker(archive, method, threads=1):
+            if 'plague' in archive.archive_path:
+                raise PermissionError(13, 'Permission denied')
+            return compress(archive, method, threads)
+
+        def cross_device(src, dest, *args, **kwargs):
+            if 'sos-left-out-' in str(dest):
+                raise OSError(errno.EXDEV, 'Invalid cross-device link')
+            return rename(src, dest, *args, **kwargs)
+
+        workdir = _workdir(self)
+        outer = self._collect_dir(workdir)
+        node = join(outer, 'sosreport-plague.tar.xz')
+        os.chmod(node, 0o200)
+        mtime = os.stat(node).st_mtime
+        cleaner = self._clean(workdir, outer)
+        with mock.patch.object(SoSReportArchive, 'compress', plague_tanker), \
+                mock.patch.object(os, 'rename', cross_device), \
+                self.assertLogs('sos_ui', level='WARNING'):
+            cleaner.execute()
+        cleaner.finalize()
+        run = join(workdir, 'run')
+        kept = [join(run, d, 'sosreport-plague.tar.xz')
+                for d in os.listdir(run) if d.startswith('sos-left-out-')]
+        self.assertEqual(len(kept), 1)
+        self.assertFalse(os.path.exists(node))
+        self.assertEqual(os.stat(kept[0]).st_mode & 0o777, 0o200)
+        self.assertAlmostEqual(os.stat(kept[0]).st_mtime, mtime, delta=0.001)
 
     def test_a_truncated_node_is_left_out_and_kept(self):
         # one whose list of members breaks off, and one that cannot be
@@ -357,6 +502,25 @@ class NestedArchiveTests(unittest.TestCase):
                 self.assertEqual(len(kept), 1, logs.output)
                 with open(kept[0], 'rb') as f:
                     self.assertEqual(f.read(), collected)
+
+    def test_an_encrypted_node_is_left_out_by_name(self):
+        workdir = _workdir(self)
+        outer = self._collect_dir(workdir, nodes=self.NODES[:2])
+        node = 'secured-sosreport-zerocool-2026-11-25-abcdefg.tar.xz.gpg'
+        # as gpg writes a symmetrically encrypted file
+        pump_it_up = b'\x8c\x0d' + os.urandom(3000)
+        with open(join(outer, node), 'wb') as f:
+            f.write(pump_it_up)
+        # and its checksum, which is no node
+        with open(join(outer, f"{node}.sha256"), 'w', encoding='utf-8') as f:
+            f.write('0' * 64 + '\n')
+        cleaner = self._clean(workdir, outer)
+        with self.assertLogs('sos_ui', level='WARNING'):
+            _, written = cleaner.execute()
+        cleaner.finalize()
+        self.assertEqual(cleaner.left_out, [node])
+        self.assertTrue(cleaner.incomplete)
+        self.assertEqual(len(written), 2)
 
     def test_the_name_of_a_node_left_out_is_cleaned_from_the_collect(self):
         # the collect's own files name a node that cannot be read, or that
@@ -419,7 +583,9 @@ class NestedArchiveTests(unittest.TestCase):
                     cleaner.execute()
                 cleaner.finalize()
                 self.assertEqual(cleaner.left_out, [node])
-                self.assertIn('names and addresses of theirs may remain',
+                self.assertIn(f"what could not be read of {node}, so a "
+                              f"name or address that only it writes in full "
+                              f"may remain in the other reports",
                               cleaner.incomplete_msg())
                 self.assertNotIn('at least', cleaner.incomplete_msg())
                 packed = cleaner.nested_archive.extracted_path

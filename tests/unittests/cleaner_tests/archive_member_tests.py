@@ -1084,6 +1084,78 @@ class MemberMetadataTests(unittest.TestCase):
         self.assertEqual(len([line for line in logs.output
                               if 'Removed 2 cleaned copies' in line]), 1)
 
+    @unittest.skipIf(os.getuid() == 0, 'root reads any file')
+    def test_a_directory_target_is_read_before_prep_as_it_is_cleaned(self):
+        # its only file that names the domain lacks owner read
+        workdir = _workdir(self)
+        target = join(workdir, 'sosreport-gibson')
+        os.makedirs(join(target, 'sos_logs'))
+        _write_tree(target, {
+            'hostname': 'gibson\n',
+            'etc/hosts': '10.77.13.21 gibson.ellingson.com gibson\n',
+            'var/log/messages': 'dade from gibson.ellingson.com\n'})
+        os.chmod(join(target, 'etc', 'hosts'), 0)
+        self.addCleanup(_writable, target)
+        cleaner = self._cleaner(workdir, target)
+        self._clean(cleaner, as_sos_clean=True)
+        # moved under its obfuscated name, with its modes
+        moved, = [join(workdir, 'run', name)
+                  for name in os.listdir(join(workdir, 'run'))
+                  if name.startswith('sosreport-') and
+                  os.path.isdir(join(workdir, 'run', name))]
+        self.addCleanup(_writable, moved)
+        self.assertNotIn('gibson', moved)
+        self.assertEqual(
+            stat.S_IMODE(os.stat(join(moved, 'etc', 'hosts')).st_mode), 0)
+        os.chmod(join(moved, 'etc', 'hosts'), 0o600)
+        for name in ('etc/hosts', 'var/log/messages'):
+            with open(join(moved, name), encoding='utf-8') as f:
+                self.assertNotIn('ellingson', f.read(), name)
+        self.assertIn('ellingson.com',
+                      cleaner.parsers[0].mapping.dataset)
+
+    @unittest.skipIf(os.getuid() == 0, 'root reads any file')
+    def test_a_directory_target_is_set_up_once(self):
+        # as a collect directory is, for its nodes and again for itself:
+        # its ledger has the modes it came with, not those the cleaner gave
+        workdir = _workdir(self)
+        target = join(workdir, 'sos-collector-gibson')
+        _write_tree(target, {'sos_logs/ui.log': 'collected\n'})
+        os.chmod(join(target, 'sos_logs', 'ui.log'), 0o400)
+        self.addCleanup(_writable, target)
+        archive = DataDirArchive(target, workdir, False, 'obfuscate')
+        archive.extract()
+        archive.extract()
+        self.assertEqual(
+            stat.S_IMODE(archive.ledger.meta('sos_logs/ui.log').mode),
+            0o400)
+        self.assertEqual(
+            stat.S_IMODE(os.stat(join(target, 'sos_logs', 'ui.log')).st_mode),
+            0o600)
+
+    def test_a_directory_target_given_up_is_given_back_its_modes(self):
+        # an error no step catches, after pass two rewrote its files
+        workdir = _workdir(self)
+        target = join(workdir, 'sosreport-gibson')
+        os.makedirs(join(target, 'sos_logs'))
+        _write_tree(target, {
+            'etc/hosts': '10.0.0.1 crash-override.example.com\n'})
+        os.chmod(join(target, 'etc', 'hosts'), 0o444)
+        self.addCleanup(_writable, target)
+        cleaner = self._cleaner(workdir, target)
+        with mock.patch.object(ArchiveRun, 'report_misses',
+                               side_effect=ValueError('cookie')), \
+                mock.patch.object(cleaner, 'ui_error') as mr_the_plague, \
+                self.assertRaises(SystemExit):
+            self._clean(cleaner, as_sos_clean=True)
+        with open(join(target, 'etc', 'hosts'), encoding='utf-8') as f:
+            self.assertNotIn('crash-override', f.read())
+        self.assertEqual(
+            stat.S_IMODE(os.stat(join(target, 'etc', 'hosts')).st_mode),
+            0o444)
+        self.assertIn('is only partly cleaned',
+                      mr_the_plague.call_args.args[0])
+
     def test_a_link_out_of_a_directory_target_is_not_followed(self):
         workdir = _workdir(self)
         target = join(workdir, 'sosreport-gibson')

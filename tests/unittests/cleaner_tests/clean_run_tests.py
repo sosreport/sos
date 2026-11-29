@@ -916,6 +916,53 @@ class CleanerLifetimeTests(unittest.TestCase):
             handler.handle(record)
         said.assert_called_once_with(record)
 
+    def test_a_link_to_a_directory_target_cleans_the_directory(self):
+        # as 'sos clean sosreport-link', a link relative to where it is
+        with tempfile.TemporaryDirectory() as workdir:
+            cleaner, _ = self._cleaner(workdir, start=False, jobs=1,
+                                       quiet=True)
+            target = join(workdir, 'reports', 'sosreport-zerocool')
+            _write_tree(target, {'etc/hosts': '10.20.30.40 gibson\n'})
+            link = join(workdir, 'sosreport-link')
+            os.symlink(join('reports', 'sosreport-zerocool'), link)
+            self._as_sos_clean(cleaner, link)
+            with self.assertLogs('sos_ui', level='INFO'):
+                cleaner.execute()
+            self.assertEqual(os.readlink(link),
+                             join('reports', 'sosreport-zerocool'))
+            self.assertFalse(os.path.lexists(target))
+            moved = join(workdir, 'sosreport-zerocool', 'etc', 'hosts')
+            self.assertNotIn('10.20.30.40', _content(moved))
+
+    def test_a_directory_target_that_cannot_be_read_stops_at_once(self):
+        if os.geteuid() == 0:
+            # root reads it all the same
+            return
+        # one that cannot be listed, and one whose files cannot be opened
+        for mode in (0o300, 0o600):
+            with self.subTest(mode=oct(mode)), \
+                    tempfile.TemporaryDirectory() as workdir:
+                cleaner, _ = self._cleaner(workdir, start=False, jobs=1,
+                                           quiet=True)
+                target = join(workdir, 'sosreport-zerocool')
+                _write_tree(target, {'sos_logs/sos.log': 'quiet\n'})
+                self._as_sos_clean(cleaner, target)
+                os.chmod(target, mode)
+                try:
+                    with mock.patch.object(cleaner, '_exit',
+                                           side_effect=SystemExit) as fail, \
+                            self.assertLogs('sos_ui', level='ERROR') as logs:
+                        with self.assertRaises(SystemExit):
+                            cleaner.execute()
+                finally:
+                    os.chmod(target, 0o700)
+                fail.assert_called_once_with(1)
+                self.assertEqual(logs.output, [
+                    "ERROR:sos_ui:Invalid target: permission denied reading "
+                    f"directory {target}"])
+                self.assertEqual(_content(join(target, 'sos_logs/sos.log')),
+                                 'quiet\n')
+
     def test_a_checksum_or_log_that_cannot_be_written_stops_the_run(self):
         write = sos.cleaner.write_whole
         for beside, what in (('.sha256', 'the checksum of the obfuscated '
