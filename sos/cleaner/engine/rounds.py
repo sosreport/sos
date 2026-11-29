@@ -63,6 +63,8 @@ class AllocationRounds():
         # set by start() until stop()
         self.started = False
         self._enabled = False
+        # whether start() was to have the mapping file updated
+        self._update = False
         # the open round, as the ExitStack that holds its lock
         self._open = None
         # why the rounds stopped updating the mapping file, and whether for
@@ -75,12 +77,20 @@ class AllocationRounds():
         """Whether a round is open."""
         return self._open is not None
 
+    @property
+    def file_updated(self):
+        """Whether the mapping file takes this run's values: ``start()``
+        was to update it, and the rounds never gave up on it.
+        """
+        return self._update and self.gave_up is None
+
     def start(self, update):
         """From here on the run gives out values, until ``stop()``. With
         ``update``, each is given inside a round on the mapping file, see
         ``locked()``.
         """
         self.started = True
+        self._update = bool(update)
         if update:
             self._enabled = True
             for parser in self.parsers:
@@ -202,8 +212,9 @@ class AllocationRounds():
         in, as with ``refused``: go on without rounds and leave the file
         alone. The reason names no item, as the log ships in the archive.
         """
-        self.log_error(f"Could not update mapping config file "
-                       f"{self.map_file.path}: {plague}")
+        self.log_error(self.map_file.for_log(
+            f"Could not update mapping config file {self.map_file.path}: "
+            f"{plague}"))
         self.gave_up = plague
         self.refused = refused
         self._enabled = False
@@ -265,8 +276,9 @@ class AllocationRounds():
                 f"They are left as they are, and this run's values for those "
                 f"maps are not written to the file: {', '.join(newer)}")
         if gained:
-            self.log_info(f"Took in entries other runs committed to "
-                          f"{self.map_file.path}: {gained}")
+            self.log_info(self.map_file.for_log(
+                f"Took in entries other runs committed to "
+                f"{self.map_file.path}: {gained}"))
         if changed:
             self._replace_changed(changed)
         if garbage:

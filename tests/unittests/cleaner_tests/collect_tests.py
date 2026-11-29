@@ -233,6 +233,20 @@ class NestedArchiveTests(unittest.TestCase):
         self.assertNotIn('plague', log)
         self.assertNotIn('10.0.0.4', log)
 
+    def test_the_log_a_collect_ships_names_no_tmp_dir(self):
+        tmpdir = join(_workdir(self), 'sos.q1w2e3r4')
+        os.makedirs(tmpdir)
+        cleaner = mock.Mock(tmpdir=tmpdir, sos_log_file=io.StringIO(
+            "initialised empty FileCacheArchive at "
+            f"'{tmpdir}/sos-collector-obfuscated'\n"))
+        cleaner._log_beside.return_value = join(tmpdir, 'beside.log')
+        SoSCleaner.write_cleaner_log(cleaner, archive=True)
+        shipped, = cleaner._add_to_archive.call_args[0][:1]
+        for path in (shipped, join(tmpdir, 'beside.log')):
+            self.assertEqual(_content(path),
+                             "initialised empty FileCacheArchive at "
+                             "'sos-collector-obfuscated'\n")
+
     def test_a_stop_after_the_nodes_are_moved_restores_no_node(self):
         workdir = _workdir(self)
         outer = self._collect_dir(workdir)
@@ -401,7 +415,11 @@ class NestedArchiveTests(unittest.TestCase):
         self.assertEqual(len(kept), 1)
         with open(kept[0], 'rb') as f:
             self.assertEqual(f.read(), collected)
-        self.assertTrue(any(kept[0] in line for line in logs.output))
+        # named in the tmp dir, as the console ships with the logs
+        told = os.path.relpath(kept[0], run)
+        self.assertTrue(any(f"to {told} in the temporary directory" in line
+                            for line in logs.output))
+        self.assertFalse(any(run in line for line in logs.output))
         self.assertFalse(os.path.exists(node))
         self.assertEqual(os.stat(kept[0]).st_mode & 0o777, 0o400)
         self.assertEqual(os.stat(kept[0]).st_mtime, mtime)
@@ -1138,19 +1156,30 @@ class NodePipelineTests(unittest.TestCase):
 
     def test_a_damaged_node_is_left_out_of_a_dry_run(self):
         # no node is extracted: the stream alone can tell
-        with mock.patch.object(SoSCleaner, 'dry_run', return_value=True,
-                               new_callable=mock.PropertyMock):
-            cleaner = self._cleaner(_workdir(self), self.FEW)
-            self._damage(cleaner, 'joey')
-            with self.assertLogs('sos_ui', level='INFO') as logs, \
-                    self.assertRaises(SystemExit) as stop:
-                cleaner.execute()
-        self.assertEqual(stop.exception.code, 1)
-        self.assertEqual(cleaner.results.unscanned, ['sosreport-joey'])
-        said = '\n'.join(logs.output)
-        self.assertIn('the tarball is damaged', said)
-        self.assertIn('1 of 3 archives could not be scanned', said)
-        self._no_children_left()
+        for damaged, what in ((['joey'], '1 of 3 archives could not be '
+                                         'scanned, so the proposed mapping '
+                                         'leaves out what it holds'),
+                              (['cereal', 'joey'], '2 of 3 archives could '
+                                                   'not be scanned, so the '
+                                                   'proposed mapping leaves '
+                                                   'out what they hold')):
+            with self.subTest(damaged=damaged), \
+                    mock.patch.object(SoSCleaner, 'dry_run',
+                                      return_value=True,
+                                      new_callable=mock.PropertyMock):
+                cleaner = self._cleaner(_workdir(self), self.FEW)
+                for name in damaged:
+                    self._damage(cleaner, name)
+                with self.assertLogs('sos_ui', level='INFO') as logs, \
+                        self.assertRaises(SystemExit) as stop:
+                    cleaner.execute()
+                self.assertEqual(stop.exception.code, 1)
+                self.assertEqual(cleaner.results.unscanned,
+                                 [f"sosreport-{name}" for name in damaged])
+                said = '\n'.join(logs.output)
+                self.assertIn('the tarball is damaged', said)
+                self.assertIn(what, said)
+                self._no_children_left()
 
     def test_two_nodes_extracted_and_jobs_workers_at_most(self):
         for jobs in (1, 3):
@@ -1441,7 +1470,7 @@ class NodePipelineTests(unittest.TestCase):
                 (OSError(27, 'File too large'), 'File too large', 3),
                 (SystemExit(0), 'workers stopped before finishing', 3),
                 # the one there is, gone without a result
-                (SystemExit(0), '1 of 1 workers stopped before finishing',
+                (SystemExit(0), '1 of 1 worker stopped before finishing',
                  1)):
             with self.subTest(said=said):
                 cleaner = self._cleaner(_workdir(self), self.FEW, jobs=jobs)

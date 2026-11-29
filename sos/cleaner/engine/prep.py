@@ -21,7 +21,8 @@ import re
 import sos.cleaner.preppers
 
 from sos.cleaner.engine import MANIFEST
-from sos.cleaner.exceptions import CleanerFatalError
+from sos.cleaner.exceptions import (CleanerFatalError, error_text,
+                                    file_failure)
 from sos.cleaner.engine.harvest import NodeHarvest, PrepPaths
 from sos.cleaner.engine.rounds import added_keys
 from sos.cleaner.engine.scan import ScanResult
@@ -324,7 +325,7 @@ class Prepping():
                 except Exception as err:
                     self.context.log_debug(
                         f"Failed to prep {parser_kind(parser)} map from "
-                        f"{path}: {err}")
+                        f"{path}: {file_failure(err)}")
         self.context.rounds.allocate(result)
 
     def keep_items(self, preppers):
@@ -428,7 +429,8 @@ class Prepping():
                 raise
             except Exception as err:
                 self.context.log_debug(
-                    f"Failed to prep content from {_file}: {err}"
+                    f"Failed to prep content from {_file}: "
+                    f"{file_failure(err)}"
                 )
 
     def note_first_seen(self, parsers, sizes, archive, path=None,
@@ -464,7 +466,7 @@ class Prepping():
                 prep_material(self.parsers, wanted, prepper)
             except Exception as err:
                 context.log_debug(f"Could not list what the {prepper.name} "
-                                  f"prepper reads: {err}")
+                                  f"prepper reads: {error_text(err)}")
             if prepper.audit_logs_re:
                 wanted.audit.append(prepper)
         # for cleaned_before and packed_dirs, which are read before the
@@ -572,10 +574,12 @@ class Prepping():
         named = ', '.join(phreaks[:10])
         if len(phreaks) > 10:
             named += f" and {len(phreaks) - 10} more"
-        msg = (f"{len(phreaks)} host or user names of three characters or "
-               f"fewer are left as written wherever they stand alone. Name "
-               f"a user with --usernames, or any of them with --keywords, "
-               f"to have it obfuscated.")
+        one = len(phreaks) == 1
+        msg = (f"{len(phreaks)} host or user {'name' if one else 'names'} "
+               f"of three characters or fewer {'is' if one else 'are'} left "
+               f"as written wherever {'it stands' if one else 'they stand'} "
+               f"alone. Name a user with --usernames, or any name with "
+               f"--keywords, to have it obfuscated.")
         self.context.ui_log.warning(f"WARNING: {msg}")
         self.context.log_info(msg)
         if not self.context.options.quiet:

@@ -42,7 +42,8 @@ from sos.cleaner.archives import (extract_archive,
                                   make_safer_extract_filter,
                                   tarball_damage, unpack_dir)
 from sos.cleaner.engine import MANIFEST, SPLIT_SIZE, FilePart, part_count
-from sos.cleaner.exceptions import CleanerFatalError, system_failure
+from sos.cleaner.exceptions import (CleanerFatalError, error_text,
+                                    system_failure)
 from sos.cleaner.archives.members import member_parts
 from sos.cleaner.engine.pipeline import scan_names
 from sos.cleaner.engine.scan import ScanResult
@@ -244,7 +245,8 @@ def _unpack(scan, index, root, rel_tar, seen):
     except Exception as err:
         if system_failure(err):
             raise CleanerFatalError(
-                f"'{rel_tar}' could not be unpacked: {err}") from err
+                f"'{rel_tar}' could not be unpacked: "
+                f"{error_text(err)}") from err
         with _slot(scan, index):
             scan.hand(index, root, path)
         return
@@ -424,7 +426,8 @@ class CollectScan():
             except Exception as err:
                 if system_failure(err):
                     raise CleanerFatalError(
-                        f"'{path}' could not be read: {err!r}") from err
+                        f"'{os.path.relpath(path, root)}' could not be read: "
+                        f"{error_text(err)}") from err
         if not parts:
             send_up((HAND, (index, root, path, size, owned)))
             return

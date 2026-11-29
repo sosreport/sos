@@ -11,6 +11,7 @@
 import ipaddress
 import re
 
+from sos.cleaner.exceptions import error_text
 from sos.cleaner.mappings.hostname_map import (COUNTRY_SECOND_LEVELS,
                                                PUBLIC_TLDS, VENDOR_DOMAINS)
 from sos.cleaner.preppers import SoSPrepper
@@ -179,7 +180,8 @@ class HostnamePrepper(SoSPrepper):
                             items.append(self._domain(domain))
         except Exception as pump_up_the_jam:
             self.log_debug(
-                f"Failed to parse etc/resolv.conf: {pump_up_the_jam}"
+                f"Failed to parse etc/resolv.conf: "
+                f"{error_text(pump_up_the_jam)}"
             )
         return items
 
@@ -254,7 +256,7 @@ class HostnamePrepper(SoSPrepper):
                             items.append(host)
             except Exception as hackers:
                 self.log_debug(
-                    f"Failed to parse {path}: {hackers}"
+                    f"Failed to parse {path}: {error_text(hackers)}"
                 )
         return items
 
@@ -307,7 +309,7 @@ class HostnamePrepper(SoSPrepper):
                             items.append(self._domain(domain))
             except Exception as exc:
                 self.log_debug(
-                    f"Failed to parse {path}: {exc}"
+                    f"Failed to parse {path}: {error_text(exc)}"
                 )
         return items
 
@@ -342,7 +344,7 @@ class HostnamePrepper(SoSPrepper):
                             items.append(host)
         except Exception as exc:
             self.log_debug(
-                f"Failed to parse etc/samba/smb.conf: {exc}"
+                f"Failed to parse etc/samba/smb.conf: {error_text(exc)}"
             )
         return items
 
@@ -375,7 +377,7 @@ class HostnamePrepper(SoSPrepper):
                         self._domain(value)
         except Exception as exc:
             self.log_debug(
-                f"Failed to parse etc/ipa/default.conf: {exc}"
+                f"Failed to parse etc/ipa/default.conf: {error_text(exc)}"
             )
         return items
 
@@ -412,7 +414,7 @@ class HostnamePrepper(SoSPrepper):
                     items.append(value)
         except Exception as exc:
             self.log_debug(
-                f"Failed to parse etc/rhsm/rhsm.conf: {exc}"
+                f"Failed to parse etc/rhsm/rhsm.conf: {error_text(exc)}"
             )
         return items
 

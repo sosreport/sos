@@ -7,6 +7,7 @@
 # See the LICENSE file in the source distribution for further information.
 
 import contextlib
+import errno
 import fcntl
 import json
 import logging
@@ -512,7 +513,10 @@ class LockedRoundTests(unittest.TestCase):
                       'version 1', said)
         backup = cleaner.map_file.backup_path
         self.assertNotEqual(backup, eugene)
-        self.assertIn(backup, said)
+        # by its base name, as the log ships
+        self.assertIn(f"backed up to {os.path.basename(backup)} because",
+                      said)
+        self.assertNotIn(os.path.dirname(backup), said)
         with open(backup, encoding='utf-8') as mf:
             self.assertEqual(json.load(mf)['maps']['ip_map'], theirs)
         # this run's section takes its place, and is told of once
@@ -569,6 +573,7 @@ class LockedRoundTests(unittest.TestCase):
                 self.assertIn('nikon.ellingson.net', hosts)
                 self.assertIsNone(cleaner.map_file.backup_path)
                 self.assertFalse(cleaner.rounds.gave_up)
+                self.assertTrue(cleaner.rounds.file_updated)
 
     def test_a_file_this_run_must_leave_alone_is_reported_once(self):
         legacy = json.dumps({'hostname_map': {'plague.ellingson.net': 'h0'}})
@@ -896,6 +901,7 @@ class LockedRoundTests(unittest.TestCase):
         cleaner.obfuscate_string('10.0.0.7')
         cleaner.finalize()
         self.assertEqual(os.listdir(join(workdir, 'cleaner')), [])
+        self.assertFalse(cleaner.rounds.file_updated)
 
     @unittest.skipIf(os.getuid() == 0, 'root can write anywhere')
     def test_unwritable_mapping_file_is_left_alone(self):
@@ -918,9 +924,41 @@ class LockedRoundTests(unittest.TestCase):
         self.assertIn('could not be locked or written', said.output[-1])
         self.assertNotIn('Clean the original report again', said.output[-1])
         self.assertEqual(os.listdir(join(workdir, 'cleaner')), [])
+        self.assertFalse(cleaner.rounds.file_updated)
         with open(map_path, encoding='utf-8') as mf:
             self.assertIn('10.0.0.1',
                           json.load(mf)['maps']['ip_map']['entries'])
+
+    def test_a_full_or_failing_disk_at_a_commit_is_named(self):
+        real_write = MapFile.write
+        for code in (errno.ENOSPC, errno.EIO):
+            with self.subTest(code=errno.errorcode[code]):
+                workdir = _workdir(self)
+                cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                               quiet=True)
+                _write_tree(join(workdir, 'target'),
+                            {'etc/hosts': '10.0.0.1 phreak\n'})
+                cleaner.set_target_path(join(workdir, 'target'))
+
+                def full(map_file, sections, path=None, extra=None, *,
+                         failure=code):
+                    if path is None:
+                        raise OSError(failure, os.strerror(failure),
+                                      map_file.path)
+                    return real_write(map_file, sections, path, extra)
+
+                with mock.patch.object(MapFile, 'write', full), \
+                        self.assertLogs('sos', level='ERROR'):
+                    map_path, _ = cleaner.execute()
+                with self.assertLogs('sos_ui', level='WARNING') as said:
+                    cleaner.finalize()
+                self.assertIn(f"was not updated with this run's values, as "
+                              f"updating it failed: {os.strerror(code)}. "
+                              f"Later runs", said.output[-1])
+                self.assertNotIn('could not be locked or written',
+                                 said.output[-1])
+                self.assertFalse(cleaner.rounds.file_updated)
+                self.assertTrue(os.path.isfile(map_path))
 
     def test_a_run_that_refuses_another_runs_entries_says_so(self):
         cleaner, parsers = _in_place_cleaner(self, _workdir(self))

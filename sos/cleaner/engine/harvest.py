@@ -24,7 +24,8 @@ from pathlib import PurePosixPath
 
 from sos.cleaner.archives import top_directory
 from sos.cleaner.engine.audit import is_audit_log
-from sos.cleaner.exceptions import CleanerFatalError, system_failure
+from sos.cleaner.exceptions import (CleanerFatalError, error_text,
+                                    system_failure)
 from sos.cleaner.archives.members import member_parts
 from sos.cleaner.engine.workers import Step
 
@@ -183,8 +184,10 @@ def harvest_node(archive, wanted):
             except Exception as err:
                 if system_failure(err):
                     raise CleanerFatalError(
-                        f"'{rel_name}' could not be read: {err!r}") from err
-                archive.log_info(f"could not read '{rel_name}' ahead: {err}")
+                        f"'{rel_name}' could not be read: "
+                        f"{error_text(err)}") from err
+                archive.log_info(f"could not read '{rel_name}' ahead: "
+                                 f"{error_text(err)}")
                 continue
             if audit:
                 prep_files[path] = audit_records(wanted.audit, content)

@@ -30,15 +30,31 @@ SYSTEM_ERRNOS = frozenset((errno.ENOSPC, errno.EDQUOT, errno.EFBIG,
                            errno.EIO, errno.EROFS, errno.ENOMEM))
 
 
+def error_text(err):
+    """``err`` as a line of the log may give it. An ``OSError`` of the
+    system is given by its errno and reason alone: its text names the files
+    it was about by their full paths, which the log, shipped in a report or
+    collect, must not hold. Any other is given by its text, or by its type
+    where it has none, as a ``MemoryError``.
+    """
+    if isinstance(err, OSError) and err.strerror:
+        if err.errno is None:
+            return err.strerror
+        return f"[Errno {err.errno}] {err.strerror}"
+    return str(err) or type(err).__name__
+
+
 def file_failure(err):
     """``err``, which a file was removed for, as the log names it. A
-    reason the cleaner gives as text, or an ``OSError``, the file's, is
-    given whole. Any other error is one in sos, named by its type and the
-    last place in sos it passed through, not by its message, which can
-    hold what the file holds.
+    reason the cleaner gives as text is given whole, and an ``OSError``,
+    the file's, as ``error_text()`` gives it. Any other error is one in
+    sos, named by its type and the last place in sos it passed through,
+    not by its message, which can hold what the file holds.
     """
-    if isinstance(err, (str, OSError)):
-        return str(err)
+    if isinstance(err, str):
+        return err
+    if isinstance(err, OSError):
+        return error_text(err)
     capsize = os.path.dirname(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))))
     frames = [frame for frame in traceback.extract_tb(err.__traceback__)

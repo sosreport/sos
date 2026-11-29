@@ -18,7 +18,8 @@ import unittest
 from os.path import join
 from unittest import mock
 
-from sos.cleaner.mapfile import MapFile, FORMAT, check_kind, merge_section
+from sos.cleaner.mapfile import (MapFile, FORMAT, check_kind, log_text,
+                                 merge_section)
 from sos.cleaner.exceptions import MappingLockError
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from tests.unittests.cleaner_tests.cleaner_utils import (_commit, _content,
@@ -491,6 +492,15 @@ class MapFileTests(unittest.TestCase):
                          ['default_mapping', 'mapping'])
         with self.assertRaises(OSError):
             check_kind(os.devnull)
+
+    def test_the_log_names_a_mapping_file_by_its_base_name(self):
+        self.assertEqual(
+            log_text('read /srv/maps/map.json, lock /srv/maps/map.json.lock',
+                     '/srv/maps/map.json'),
+            'read map.json, lock map.json.lock')
+        # of one in '/', no '/' is cut, as of a network's prefix length
+        for text in ('bad value 534f::/64 in /map.json', 'read /map.json'):
+            self.assertEqual(log_text(text, '/map.json'), text)
 
 
 class MapFileCommitTests(unittest.TestCase):

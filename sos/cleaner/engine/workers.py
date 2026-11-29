@@ -17,7 +17,8 @@ import time
 
 from collections import deque, namedtuple
 
-from sos.cleaner.exceptions import CleanerFatalError, system_failure
+from sos.cleaner.exceptions import (CleanerFatalError, error_text,
+                                    system_failure)
 
 # held from before a fork until the child is ready for them, see
 # start_child()
@@ -161,7 +162,7 @@ class Step():
         except Exception as err:
             # a full disk is no fault of the node's: the run cannot go on
             end = (cls.FATAL if system_failure(err) else cls.FAILED,
-                   f"{err.__class__.__name__}: {err}")
+                   f"{err.__class__.__name__}: {error_text(err)}")
         except KeyboardInterrupt:
             # the parent is told of the same interrupt
             return
@@ -465,13 +466,16 @@ class WorkerPool():
         said, or has workers that exited ``unheard``.
         """
         failed = self.failed
+        rabbits = len(self.processes)
+        workers = f"{rabbits} {'worker' if rabbits == 1 else 'workers'}"
         if failed:
-            why = (f"{len(failed)} of {len(self.processes)} workers failed "
-                   f"on {self.archive.archive_name} (exit codes {failed})")
+            codes = 'exit code' if len(failed) == 1 else 'exit codes'
+            why = (f"{len(failed)} of {workers} failed on "
+                   f"{self.archive.archive_name} ({codes} {failed})")
             if self.errors:
                 why += f": {'; '.join(dict.fromkeys(self.errors))}"
             return why
-        return (f"{self.unheard} of {len(self.processes)} workers stopped "
-                f"before finishing {self.archive.archive_name}")
+        return (f"{self.unheard} of {workers} stopped before finishing "
+                f"{self.archive.archive_name}")
 
 # vim: set et ts=4 sw=4 :

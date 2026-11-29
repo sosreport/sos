@@ -26,7 +26,8 @@ import zlib
 
 from pathlib import PurePosixPath
 from sos.cleaner.engine import MANIFEST, STALE_COPY, FileEngine, is_binary
-from sos.cleaner.exceptions import CleanerFatalError, system_failure
+from sos.cleaner.exceptions import (CleanerFatalError, error_text,
+                                    system_failure)
 from sos.cleaner.archives.members import MemberLedger, member_parts
 from sos.cleaner.engine.workers import Children
 from sos.utilities import BlockXZFile
@@ -751,11 +752,11 @@ class SoSObfuscationArchive():
         except Exception as err:
             if system_failure(err):
                 raise CleanerFatalError(
-                    f"{self.archive_name} could not be read: {err!r}"
+                    f"{self.archive_name} could not be read: {error_text(err)}"
                 ) from err
             # a truncated tarball: prepping finds nothing in it, and
             # cleaning it fails and leaves it out
-            self.log_debug(f"could not list members: {err!r}")
+            self.log_debug(f"could not list members: {error_text(err)}")
             return []
         return [member.name[len(prefix):]
                 for member in listed
@@ -796,7 +797,8 @@ class SoSObfuscationArchive():
             )
         except Exception as err:
             # as from a tarball that is cut short
-            self.log_debug(f"Failed to get contents of {fname}: {err}")
+            self.log_debug(f"Failed to get contents of {fname}: "
+                           f"{error_text(err)}")
         return ''
 
     def extract(self, quiet=False):
@@ -816,7 +818,7 @@ class SoSObfuscationArchive():
                 extracted = self.extract_self()
             except Exception as err:
                 raise CleanerFatalError(
-                    f"could not extract {self.archive_name}: {err}"
+                    f"could not extract {self.archive_name}: {error_text(err)}"
                 ) from err
             self.set_extracted(*extracted)
         elif self.ledger is None:
@@ -892,10 +894,12 @@ class SoSObfuscationArchive():
                     os.remove(os.path.join(dirname, name))
                     trashed += 1
                 except OSError as err:
-                    self.log_debug(f"Could not remove {name}: {err}")
+                    self.log_debug(f"Could not remove {name}: "
+                                   f"{error_text(err)}")
         if trashed:
-            self.log_info(f"Removed {trashed} cleaned copies that an "
-                          "earlier run was stopped before it removed")
+            self.log_info(f"Removed {trashed} cleaned "
+                          f"{'copy' if trashed == 1 else 'copies'} that an "
+                          f"earlier run was stopped before it removed")
 
     def _add_owner_bits(self, path, bits):
         """Add the owner permission ``bits`` to ``path``, unless it is a
@@ -913,7 +917,7 @@ class SoSObfuscationArchive():
         except OSError as err:
             rel = os.path.relpath(path, self.extracted_path)
             self.log_warn(f"Could not give the cleaner access to '{rel}': "
-                          f"{err}")
+                          f"{error_text(err)}")
 
     def walk(self, top=None):
         """``os.walk()`` over the archive, or ``top`` in it, that notes in
@@ -961,7 +965,8 @@ class SoSObfuscationArchive():
             except OSError as crash:
                 raise CleanerFatalError(
                     f"'{rel}' could not be listed, so nothing in it could "
-                    f"be obfuscated, and it could not be removed ({crash})"
+                    f"be obfuscated, and it could not be removed "
+                    f"({error_text(crash)})"
                 ) from crash
             self.log_warn(f"Removed '{rel}', as it could not be listed")
             self.engine.failed_files.append(f"{rel}/")
@@ -993,10 +998,11 @@ class SoSObfuscationArchive():
             except Exception as err:
                 if system_failure(err):
                     raise CleanerFatalError(
-                        f"'{rel_tar}' could not be unpacked: {err}"
+                        f"'{rel_tar}' could not be unpacked: "
+                        f"{error_text(err)}"
                     ) from err
                 self.log_info(f"'{rel_tar}' could not be unpacked to be "
-                              f"obfuscated: {err}")
+                              f"obfuscated: {error_text(err)}")
                 continue
             self.unpacked_dirs.append(rel_dir)
 
@@ -1030,10 +1036,11 @@ class SoSObfuscationArchive():
                     os.remove(f"{path}.tar")
                 if system_failure(err):
                     raise CleanerFatalError(
-                        f"'{now}' could not be packed again: {err}"
+                        f"'{now}' could not be packed again: "
+                        f"{error_text(err)}"
                     ) from err
                 self.log_warn(f"'{now}' could not be packed again, and is "
-                              f"left a directory: {err}")
+                              f"left a directory: {error_text(err)}")
                 continue
             self.ledger.note_rename(os.path.dirname(rel_dir),
                                     f"{os.path.basename(now)}.tar",
@@ -1090,7 +1097,7 @@ class SoSObfuscationArchive():
         tarpath += '.tar'
         if method:
             tarpath += f".{method}"
-        self.log_debug(f"Building tar file {tarpath}")
+        self.log_debug(f"Building tar file {os.path.basename(tarpath)}")
         if method == 'xz':
             with BlockXZFile(tarpath, threads, preset=3) as packed, \
                     tarfile.open(tarpath, mode='w', fileobj=packed) as tar:
@@ -1135,7 +1142,8 @@ class SoSObfuscationArchive():
                         os.replace(part, here)
                 except OSError as err:
                     self.log_debug(f"'{link}' is written as a file of its "
-                                   f"own, not a link to '{hal}': {err}")
+                                   f"own, not a link to '{hal}': "
+                                   f"{error_text(err)}")
         finally:
             shutil.rmtree(spare, ignore_errors=True)
 
@@ -1154,14 +1162,16 @@ class SoSObfuscationArchive():
         try:
             self.final_archive_path = self.build_tar_file(method, threads)
         except Exception as err:
-            self.log_debug(f"Exception while re-compressing archive: {err}")
+            self.log_debug(f"Exception while re-compressing archive: "
+                           f"{error_text(err)}")
             raise
         self.log_debug(
             f"Compressed to {os.path.basename(self.final_archive_path)}")
         try:
             self.remove_extracted_path()
         except Exception as err:
-            self.log_debug(f"Failed to remove extraction directory: {err}")
+            self.log_debug(f"Failed to remove extraction directory: "
+                           f"{error_text(err)}")
             self.report_msg('Failed to remove temporary extraction directory')
 
     def remove_extracted_path(self):
@@ -1395,9 +1405,9 @@ class SoSObfuscationArchive():
                     os.unlink(tmp)
             if system_failure(err):
                 raise CleanerFatalError(
-                    f"could not write {MANIFEST}: {err}") from err
+                    f"could not write {MANIFEST}: {error_text(err)}") from err
             self.log_info(f"Could not note the cleaning in {MANIFEST}: "
-                          f"{err}")
+                          f"{error_text(err)}")
 
     def load_packed_dirs(self):
         """Load the list of directories the report '--pack-dir' option packed
@@ -1419,7 +1429,8 @@ class SoSObfuscationArchive():
             report_md = manifest['components']['report']
             listed = [str(path) for path in report_md.get('packed_dirs', [])]
         except Exception as err:
-            self.log_debug(f"Could not load packed_dirs from manifest: {err}")
+            self.log_debug(f"Could not load packed_dirs from manifest: "
+                           f"{error_text(err)}")
             return []
         rel_tars = []
         for path in listed:

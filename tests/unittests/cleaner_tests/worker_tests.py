@@ -188,7 +188,7 @@ class WorkerPoolTests(unittest.TestCase):
         # with why, as the worker said
         self.assertEqual(pool.why_broken(),
                          '1 of 2 workers failed on sosreport-zerocool '
-                         '(exit codes [3]): the Da Vinci virus')
+                         '(exit code [3]): the Da Vinci virus')
         # a worker that exits cleanly without a result, while another
         # still works
         quiet = self._pool(files=[('gibson', 1)])

@@ -430,6 +430,10 @@ warnings printed say which, and the log names each file an item was left in: for
 the obfuscation log written beside the archive and named as the obfuscated archive is, and for
 \fBsos report\fR and \fBsos collect\fR with \fB\-\-clean\fR, sos_logs/sos.log in the archive. The
 obfuscation log names the archive as it was given, so keep it private, as the mapping file.
+Unless \fB\-\-no-update\fR or \fB\-\-dry-run\fR was given, or the run said that the mapping
+file was not updated, a second run with the same mapping file may replace the items found only
+by the second pass, as that run knows from the start the names and domains this one gave values
+to.
 .TP
 .B 4
 The obfuscation failed. No obfuscated archive was written, and \fBsos report\fR and

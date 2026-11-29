@@ -1345,9 +1345,10 @@ this utility or remote systems that it connects to.
                         "Aborting...", 1
                     )
 
+            nodes = 'node' if self.report_num == 1 else 'nodes'
             self.ui_log.info("\nBeginning collection of sos reports from "
-                             f"{self.report_num} nodes, collecting a maximum "
-                             f"of {self.opts.jobs} concurrently\n")
+                             f"{self.report_num} {nodes}, collecting a "
+                             f"maximum of {self.opts.jobs} concurrently\n")
 
             npool = ThreadPoolExecutor(self.opts.jobs)
             npool.map(self._finalize_sos_cmd, self.client_list, chunksize=1)
@@ -1369,7 +1370,8 @@ this utility or remote systems that it connects to.
                 self.primary.collect_extra_cmd(files)
         self.log_info(
             f'\nSuccessfully captured {self.retrieved} of '
-            f'{self.report_num} sos reports'
+            f'{self.report_num} sos '
+            f"{'report' if self.report_num == 1 else 'reports'}"
         )
         self.close_all_connections()
         if self.retrieved > 0:
