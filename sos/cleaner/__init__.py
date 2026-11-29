@@ -276,8 +276,9 @@ class SoSCleaner(SoSComponent):
     written to FILE since, gives values to the items still without one, and
     writes FILE before releasing the lock. Runs sharing one mapping file
     therefore never give one value to two items, and an item both runs find
-    gets one value. A run that cannot take the lock within five minutes fails
-    and names the process holding it.
+    gets one value. A run that waits more than ten seconds for the lock says
+    so, naming the process holding it, and one that cannot take it within ten
+    minutes fails.
 
     The nodes of an archive from 'sos collect' are all scanned before any is
     cleaned: each node's tarball is read once while --jobs processes scan
@@ -318,7 +319,10 @@ class SoSCleaner(SoSComponent):
     is kept as FILE.<timestamp>.malformed.bak in the same way. A run that
     does not write the mapping file, with --no-update or --dry-run, makes
     no backup. A file from a later release of sos is not loaded either,
-    and is left as it is: the run goes on without updating it.
+    and is left as it is: the run goes on without updating it. A section
+    a later release wrote in a newer version is left as it is, with a
+    warning, and its map starts fresh, while the others are loaded and
+    updated.
     """
 
     desc = "Obfuscate sensitive networking information in a report"
@@ -396,6 +400,9 @@ class SoSCleaner(SoSComponent):
         # the reports of a nested target still there as collected, while
         # _replace_obfuscated_archives() puts their cleaned copies in
         self.unmoved = []
+        # where what was cleaned is moved, once that starts: a directory
+        # target is there once it is, see say_partly_cleaned()
+        self.moved_to = None
         # the target, see set_target_path()
         self.main_archive = None
         os.umask(0o77)
@@ -561,8 +568,24 @@ class SoSCleaner(SoSComponent):
     def report_discarded_sections(self):
         """Back the mapping file up once and say which sections the maps
         could not load, so the user knows those maps start fresh. This
-        run's sections take their place in the file.
+        run's sections take their place in the file, but those a newer
+        release wrote, which it carries as they are, see
+        ``SoSMap.newer_section()``.
         """
+        newer = [p for p in self.parsers if p.mapping.section_newer]
+        if newer:
+            detail = '; '.join(f"{p.map_file_key}: {p.mapping.section_error}"
+                               for p in newer)
+            self._map_file_log(
+                'warning',
+                f"Mapping file {self.map_file.path} holds sections a newer "
+                f"release of sos wrote, which this one cannot read: "
+                f"{detail}. Those maps start fresh, and this run's values "
+                f"for them are not written to the file, which keeps the "
+                f"sections as they are. What they alone hold is not looked "
+                f"for, as keywords, domains or user names given in earlier "
+                f"runs: give them again, as with --keywords."
+            )
         discarded = [p for p in self.parsers if p.mapping.section_discarded]
         if not discarded:
             return
@@ -865,12 +888,13 @@ third party.
                     raise
                 if isinstance(err, CleanerMoveError):
                     self.ui_error(f"\nUnable to write {self.opts.target}: "
-                                  f"{err}\n")
+                                  f"{err}\n{self.private_map_left()}")
                 else:
                     self.ui_error(
                         f"\nUnable to obfuscate {self.opts.target}: {err}\n"
                         "The target was not fully obfuscated and no "
                         "obfuscated archive was written.\n"
+                        f"{self.private_map_left()}"
                     )
                     self.say_partly_cleaned()
                 self.cleanup()
@@ -936,12 +960,15 @@ third party.
 
     def say_partly_cleaned(self):
         """Say that a directory target the run stopped on is changed where
-        it is and only partly cleaned, and how to finish it.
+        it is and only partly cleaned, and how to finish it: by the path it
+        was moved to, once it is there.
         """
         if not self.results.changed_in_place or self.in_place:
             return
-        msg = (f"{self.opts.target} was changed in place and is only partly "
-               "cleaned. ")
+        where = self.opts.target
+        if self.moved_to is not None and os.path.isdir(self.moved_to):
+            where = self.moved_to
+        msg = f"{where} was changed in place and is only partly cleaned. "
         if self.opts.no_update:
             msg += ("As --no-update was given, the values it was given are "
                     "in no mapping file: restore it from a copy, if there "
@@ -950,6 +977,16 @@ third party.
             msg += ("Run sos clean on it again with --map-file "
                     f"{self.opts.map_file} to finish cleaning it.")
         self.ui_error(msg)
+
+    def private_map_left(self):
+        """A line naming the private map the run wrote before it failed,
+        which is left where it is, or '' where it wrote none.
+        """
+        if self.private_map is None or \
+                not os.path.exists(self.private_map[0]):
+            return ''
+        return (f"A mapping of obfuscated elements was left at "
+                f"{self.private_map[0]}; keep it private.\n")
 
     def get_exit_handler(self):
         """sos clean exits with EXIT_TERMINATED on a SIGTERM, from the
@@ -1094,22 +1131,13 @@ third party.
             self.cleanup()
             self._exit(EXIT_FAILED)
 
-        if self.incomplete:
-            self.ui_log.info(f"\nObfuscated {len(results.completed_reports)} "
-                             f"report(s); the obfuscation is INCOMPLETE")
-            if results.missed_files:
-                self.ui_log.info(self.missed_files_msg())
-            self.ui_log.info('')
-        else:
-            self.ui_log.info("\nSuccessfully obfuscated "
-                             f"{len(results.completed_reports)} report(s)\n")
-
         _map = self.rounds.mapping_dict()
         map_path = self.write_map_for_archive(_map)
         self.write_stats_to_manifest()
 
         if self.in_place:
             self.restore_tree(self.main_archive)
+            self.say_obfuscated(results)
             arc_paths = [a.final_archive_path
                          for a in results.completed_reports]
             return map_path, arc_paths
@@ -1162,10 +1190,12 @@ third party.
                                    os.path.basename(final_path))
         # commits what was obfuscated after the maps were written, the
         # archive names included
-        self.finalize()
+        self.finalize(say_not_updated=False)
+        self.moved_to = final_path
         try:
             left = move_out(arc_path, final_path)
         except OSError as err:
+            self.say_map_not_updated()
             for written in (chksum_path, self._log_beside()):
                 if written is not None:
                     with contextlib.suppress(OSError):
@@ -1191,6 +1221,7 @@ third party.
         # while these messages won't be included in the log file in the archive
         # some facilities, such as our avocado test suite, will sometimes not
         # capture print() output, so leverage the ui_log to print to console
+        self.say_obfuscated(results)
         if map_path is not None:
             self.ui_log.info(
                 f"A mapping of obfuscated elements is available at\n\t"
@@ -1215,6 +1246,7 @@ third party.
                 "Please send the obfuscated archive to your support\n"
                 "representative and keep the mapping file, the log and this\n"
                 "output private.")
+        self.say_map_not_updated()
 
         if self.incomplete:
             # said before cleanup() closes the logs
@@ -1440,12 +1472,18 @@ third party.
         """
         self.children.stop()
 
-    def finalize(self):
+    def finalize(self, say_not_updated=True):
         """Commit a round still open, and rewrite the private map if
         anything was allocated after execute() wrote it, such as names
         first seen in sos.log, the manifest or an archive name. Report,
         collect and clean call this last; calling it again does nothing,
         and neither does calling it after a fatal error or a cancel.
+
+        :param say_not_updated: Whether to say here, at the end, that the
+                                mapping file was not updated, see
+                                ``say_map_not_updated()``; sos clean says
+                                it after its closing lines
+        :type say_not_updated:  ``bool``
         """
         if not self.rounds.started:
             return
@@ -1456,6 +1494,55 @@ third party.
                 self.rewrite_private_map(_map)
         finally:
             self.rounds.stop()
+        if say_not_updated:
+            self.say_map_not_updated()
+
+    def say_map_not_updated(self):
+        """Say, last, that the mapping file was not updated, where the
+        rounds gave up on a file the user named or on what another run
+        wrote: only the log says it when it happens.
+        """
+        if self.rounds.gave_up is not None and \
+                (self.rounds.refused or self.map_file.explicit):
+            self.ui_log.warning(self.map_not_updated_msg())
+
+    def say_obfuscated(self, results):
+        """Say how many reports were obfuscated, and whether in full, once
+        what the run writes after its passes is written: a write that fails
+        then ends the run before it says so.
+        """
+        if self.incomplete:
+            self.ui_log.info(f"\nObfuscated {len(results.completed_reports)} "
+                             f"report(s); the obfuscation is INCOMPLETE")
+            if results.missed_files:
+                self.ui_log.info(self.missed_files_msg())
+            self.ui_log.info('')
+        else:
+            self.ui_log.info("\nSuccessfully obfuscated "
+                             f"{len(results.completed_reports)} report(s)\n")
+
+    def map_not_updated_msg(self):
+        """What a run whose rounds gave up says at its end, see
+        ``AllocationRounds._give_up()``: its values are not in the mapping
+        file, and runs made with the file may give them to other items. A
+        run that refused what another run wrote is cured by a run after
+        that one.
+        """
+        rounds = self.rounds
+        if rounds.refused:
+            why = "it holds entries of another run this run cannot take in"
+        else:
+            why = f"it could not be locked or written: {rounds.gave_up}"
+        msg = (f"WARNING: The mapping file {self.map_file.path} was not "
+               f"updated with this run's values, as {why}. Later runs with "
+               f"it may give the same values to other items, so this "
+               f"archive's values may not match those of archives made "
+               f"with it.")
+        if rounds.refused:
+            plague_cure = ("Clean the original report again once the other "
+                           "run has finished.")
+            msg = f"{msg} {plague_cure}"
+        return msg
 
     def rewrite_private_map(self, _map):
         """Write the private map again with what was allocated after

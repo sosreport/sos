@@ -499,8 +499,11 @@ class SoSObfuscationArchive():
         self.size_read = None
         # see cleaned_before
         self._cleaned_before = None
+        # by base names: the log ships in a collect's cleaned archive, and
+        # a path may name the customer or this machine's user
         self.log_info(
-            f"Loaded {self.archive_path} as type {self.description}"
+            f"Loaded {os.path.basename(self.archive_path)} as type "
+            f"{self.description}"
         )
 
     @property
@@ -871,7 +874,8 @@ class SoSObfuscationArchive():
                                          stat.S_IRUSR | stat.S_IWUSR)
         if self.is_extracted or not self.read_only:
             self.unpack_dirs()
-        self.log_debug(f"Extracted path is {self.extracted_path}")
+        self.log_debug(
+            f"Extracted path is {os.path.basename(self.extracted_path)}")
 
     def remove_stale_copies(self):
         """Remove from a directory target the cleaned copies that a run
@@ -1152,7 +1156,8 @@ class SoSObfuscationArchive():
         except Exception as err:
             self.log_debug(f"Exception while re-compressing archive: {err}")
             raise
-        self.log_debug(f"Compressed to {self.final_archive_path}")
+        self.log_debug(
+            f"Compressed to {os.path.basename(self.final_archive_path)}")
         try:
             self.remove_extracted_path()
         except Exception as err:
@@ -1165,7 +1170,8 @@ class SoSObfuscationArchive():
         execution
         """
         try:
-            self.log_debug(f"Removing {self.extracted_path}")
+            self.log_debug(
+                f"Removing {os.path.basename(self.extracted_path)}")
             shutil.rmtree(self.extracted_path)
         except OSError:
             if os.path.isfile(self.extracted_path):
@@ -1370,10 +1376,23 @@ class SoSObfuscationArchive():
             return
         components['cleaner'] = {'cleaned_by': 'sos clean',
                                  'version': __version__}
+        tmp = None
         try:
-            with open(path, 'w', encoding='utf-8') as technotronic:
+            # beside it, then in its place, so that a full disk leaves the
+            # manifest as it was
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path),
+                                       prefix='.manifest-')
+            with os.fdopen(fd, 'w', encoding='utf-8') as technotronic:
                 json.dump(manifest, technotronic, indent=4)
+            old = os.stat(path)
+            os.chmod(tmp, stat.S_IMODE(old.st_mode))
+            with contextlib.suppress(PermissionError):
+                os.chown(tmp, old.st_uid, old.st_gid)
+            os.replace(tmp, path)
         except OSError as err:
+            if tmp is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
             if system_failure(err):
                 raise CleanerFatalError(
                     f"could not write {MANIFEST}: {err}") from err

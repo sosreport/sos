@@ -12,8 +12,8 @@ import ipaddress
 import itertools
 import re
 
-from sos.cleaner.mappings import (BASIC_SPLIT, ESCAPE_END, LineTokens,
-                                  SoSMap)
+from sos.cleaner.mappings import (BASIC_SPLIT, ESCAPE_END, WORD_VALUE,
+                                  LineTokens, SoSMap)
 
 # second-level labels under a country's domain, as in ellingson.co.uk: the
 # organization's own domain then has three labels, not two
@@ -1558,12 +1558,14 @@ class SoSHostnameMap(SoSMap):
 
     def value_shaped(self, item):
         """A host's value, a domain's, or a name's made of them, as
-        'host3', 'obfuscateddomain1.net' and 'host3.obfuscateddomain1.net'
+        'host3', 'obfuscateddomain1.net' and 'host3.obfuscateddomain1.net',
+        or one of a map of words, see WORD_VALUE, as an organization's
+        label's 'obfuscateddomain1' in /etc/hosts
         """
         item = item.lower()
         return any(shape.match(item) for shape in (
             self._host_re, self._domain_value_re, self._fqdn_value_re,
-            self._nested_value_re, self._labelled_value_re))
+            self._nested_value_re, self._labelled_value_re, WORD_VALUE))
 
     def real_forms(self, item):
         # the name, the short name it makes a key of, and the domain that

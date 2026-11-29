@@ -65,6 +65,10 @@ class AllocationRounds():
         self._enabled = False
         # the open round, as the ExitStack that holds its lock
         self._open = None
+        # why the rounds stopped updating the mapping file, and whether for
+        # refusing what another run wrote there, see _give_up()
+        self.gave_up = None
+        self.refused = False
 
     @property
     def is_open(self):
@@ -175,7 +179,7 @@ class AllocationRounds():
         except ValueError as err:
             # release the lock without writing
             self.close(sys.exc_info())
-            self._give_up(err)
+            self._give_up(err, refused=True)
         except BaseException:
             self.close(sys.exc_info())
             raise
@@ -192,12 +196,16 @@ class AllocationRounds():
         except OSError as err:
             self._give_up(err)
 
-    def _give_up(self, plague):
+    def _give_up(self, plague, refused=False):
         """The mapping file cannot be locked or written, as for the default
-        file without root: go on without rounds and leave the file alone.
+        file without root, or what another run wrote there cannot be taken
+        in, as with ``refused``: go on without rounds and leave the file
+        alone. The reason names no item, as the log ships in the archive.
         """
         self.log_error(f"Could not update mapping config file "
                        f"{self.map_file.path}: {plague}")
+        self.gave_up = plague
+        self.refused = refused
         self._enabled = False
         for parser in self.parsers:
             parser.mapping.before_allocate = None
@@ -211,16 +219,25 @@ class AllocationRounds():
         :param disk:    The file's sections, as read in the round
         :type disk:     ``dict``
 
+        A section of a newer version than its map's, see
+        ``SoSMap.newer_section()``, is left as it is, and said once.
+
         :raises ValueError: when a section another run left holds an entry
                             its map cannot read
         """
         gained = {}
         garbage = {}
         changed = {}
+        newer = []
         for parser in self.parsers:
             key = parser.map_file_key
             held = parser.get_map_contents()
             committed = disk.get(key)
+            if parser.mapping.newer_section(committed):
+                if not parser.mapping.section_newer:
+                    parser.mapping.section_newer = True
+                    newer.append(key)
+                continue
             if not isinstance(committed, dict) or \
                     not isinstance(committed.get('entries'), dict):
                 continue
@@ -240,6 +257,13 @@ class AllocationRounds():
                 gained[key] = parser.mapping.fold_in(merged)
             except ValueError as err:
                 garbage[key] = str(err)
+        if newer:
+            self.map_file.log(
+                'warning',
+                f"Another run, of a newer release of sos, wrote sections of "
+                f"mapping file {self.map_file.path} this one cannot read. "
+                f"They are left as they are, and this run's values for those "
+                f"maps are not written to the file: {', '.join(newer)}")
         if gained:
             self.log_info(f"Took in entries other runs committed to "
                           f"{self.map_file.path}: {gained}")

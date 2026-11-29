@@ -1243,6 +1243,10 @@ class UsernameTests(unittest.TestCase):
         self.assertEqual(ledger.written_name('gibsonos', FIRST_USER_ID),
                          'gibsonos')
         self.assertEqual(ledger.written_name('GIBSONOS', FIRST_USER_ID), '')
+        # as does one a map gave, as an archive cleaned before has it
+        self.assertEqual(
+            ledger.written_name(users.get('samantha'), FIRST_USER_ID),
+            users.get('samantha'))
 
     def test_the_login_name_of_a_domain_user_however_it_is_written(self):
         for name, login in (

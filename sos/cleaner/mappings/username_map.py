@@ -48,6 +48,7 @@ class SoSUsernameMap(SoSMap):
     shown_width = 8
 
     _value_re = re.compile(r'^obfuscateduser(\d+)$')
+    takes_word_values = True
     # the names given with --usernames, in lower case, which are never kept
     named = frozenset()
 

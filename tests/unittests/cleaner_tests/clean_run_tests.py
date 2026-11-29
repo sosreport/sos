@@ -90,6 +90,28 @@ class NoteCleanedTests(unittest.TestCase):
         again.note_cleaned()
         self.assertEqual(_content(path), written)
 
+    def test_a_write_that_fails_leaves_the_manifest_whole(self):
+        manifest = json.dumps({'components': {'report': {
+            'devices': ['x' * 60] * 3000}}}, indent=4)
+        archive, path = self._archive(manifest)
+        os.chmod(path, 0o640)
+
+        def disk_full(data, out, **_kwargs):
+            out.write(json.dumps(data)[:4096])
+            raise OSError(errno.ENOSPC, 'No space left on device')
+
+        with mock.patch('sos.cleaner.archives.json.dump',
+                        side_effect=disk_full):
+            with self.assertRaises(CleanerFatalError):
+                archive.note_cleaned()
+        self.assertEqual(_content(path), manifest)
+        self.assertEqual(os.listdir(os.path.dirname(path)), ['manifest.json'])
+        # and once there is room, it is replaced whole, with its mode
+        archive.note_cleaned()
+        self.assertIn('cleaner', json.loads(_content(path))['components'])
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o640)
+        self.assertEqual(os.listdir(os.path.dirname(path)), ['manifest.json'])
+
     def test_what_is_no_manifest_is_left_alone(self):
         for manifest, link in (('{"components": {"report": {}}}', True),
                                ('not json', False), ('[]', False),
@@ -304,7 +326,7 @@ class DryRunTests(_ArchiveFixture, unittest.TestCase):
         workdir, root = self._fixture({'etc/hosts': '10.0.0.1 phreak\n'})
         mapping = join(workdir, 'mapping')
         content = json.dumps({'format': FORMAT, 'maps': {'hostname_map': {
-            'version': 99, 'entries': {'phreak.example.com': 'host0'}}}})
+            'version': 0, 'entries': {'phreak.example.com': 'host0'}}}})
         with open(mapping, 'w', encoding='utf-8') as f:
             f.write(content)
         with self.assertLogs('sos_ui', level='WARNING') as logs:
@@ -489,7 +511,7 @@ class CleanerLifetimeTests(unittest.TestCase):
         hosts.get('cereal.example.com')
         ips.get('10.0.0.1')
         words.get('ellingson')
-        stale = dict(hosts.export_section(), version=99)
+        stale = dict(hosts.export_section(), version=0)
 
         def upgrade(_self, section):
             if section.get('version') != 1:
@@ -882,6 +904,35 @@ class CleanerLifetimeTests(unittest.TestCase):
             self.assertNotIn('partly cleaned', said)
             with open(join(target, 'etc', 'hosts'), encoding='utf-8') as f:
                 self.assertNotIn('10.20.30.40', f.read())
+            # the private map written before stays, and is named
+            private = cleaner.private_map[0]
+            self.assertTrue(os.path.isfile(private))
+            self.assertIn(f"A mapping of obfuscated elements was left at "
+                          f"{private}; keep it private", said)
+
+    def test_a_cancel_once_a_directory_target_is_moved_names_it_there(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            cleaner, _ = self._cleaner(workdir, start=False, jobs=1,
+                                       quiet=True)
+            cleaner.in_place = False
+            cleaner.sos_log_file = io.StringIO('cleaned\n')
+            target = join(workdir, 'sosreport-zerocool')
+            _write_tree(target, {'etc/hosts': '10.20.30.40 gibson\n'})
+            cleaner.set_target_path(target)
+            # a Ctrl-C once the cleaned directory is where it is written
+            with mock.patch('sos.cleaner.tree_size',
+                            side_effect=KeyboardInterrupt), \
+                    _leaving() as _exit, \
+                    self.assertLogs('sos_ui', level='ERROR') as logs:
+                with self.assertRaises(SystemExit):
+                    cleaner.execute()
+            _exit.assert_called_once_with(130)
+            moved = cleaner.moved_to
+            self.assertFalse(os.path.exists(target))
+            self.assertTrue(os.path.isdir(moved))
+            said = logs.output[-1]
+            self.assertIn(f"{moved} was changed in place", said)
+            self.assertNotIn(f"{target} was", said)
 
     @staticmethod
     def _as_sos_clean(cleaner, target):

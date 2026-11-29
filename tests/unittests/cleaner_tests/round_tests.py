@@ -483,14 +483,14 @@ class LockedRoundTests(unittest.TestCase):
         finally:
             mapping.thaw()
 
-    def test_a_section_another_release_rewrote_meanwhile_is_backed_up(self):
+    def test_a_section_an_older_release_rewrote_meanwhile_is_backed_up(self):
         workdir = _workdir(self)
         path = join(workdir, 'shared', 'mapping')
         os.makedirs(os.path.dirname(path))
         # backed up once at start-up already, for a section of its own
         with open(path, 'w', encoding='utf-8') as mf:
             json.dump({'format': 2, 'maps': {'mac_map': {
-                'version': 9, 'entries': {}}}}, mf)
+                'version': 0, 'entries': {}}}}, mf)
         cleaner, parsers = _in_place_cleaner(self, workdir, map_file=path)
         eugene = cleaner.map_file.backup_path
         self.assertIsNotNone(eugene)
@@ -499,8 +499,8 @@ class LockedRoundTests(unittest.TestCase):
             addresses.get('10.1.1.1')
         with open(path, encoding='utf-8') as mf:
             content = json.load(mf)
-        # a later release writes the section in a version of its own
-        theirs = {'version': 2, 'entries': {'10.9.9.9': {'v': '98.0.0.2'}}}
+        # an earlier release writes the section in a version of its own
+        theirs = {'version': 0, 'entries': {'10.9.9.9': {'v': '98.0.0.2'}}}
         content['maps']['ip_map'] = theirs
         with open(path, 'w', encoding='utf-8') as mf:
             json.dump(content, mf)
@@ -508,7 +508,7 @@ class LockedRoundTests(unittest.TestCase):
             with cleaner.rounds.locked():
                 addresses.get('10.2.2.2')
         said = '\n'.join(logs.output)
-        self.assertIn('ip_map: section version 2 does not match map '
+        self.assertIn('ip_map: section version 0 does not match map '
                       'version 1', said)
         backup = cleaner.map_file.backup_path
         self.assertNotEqual(backup, eugene)
@@ -526,6 +526,49 @@ class LockedRoundTests(unittest.TestCase):
             with cleaner.rounds.locked():
                 addresses.get('10.3.3.3')
         again.assert_not_called()
+
+    def test_a_section_a_newer_release_wrote_is_left_as_it_is(self):
+        theirs = {'version': 2, 'entries': {'10.9.9.9': {'v': '98.0.0.2'}},
+                  'networks': []}
+        hal_stiles = SoSHostnameMap()
+        hal_stiles.add_domain('ellingson.net')
+        for meanwhile in (False, True):
+            with self.subTest(meanwhile=meanwhile):
+                workdir = _workdir(self)
+                path = join(workdir, 'shared', 'mapping')
+                os.makedirs(os.path.dirname(path))
+                maps = {'hostname_map': hal_stiles.export_section()}
+                if not meanwhile:
+                    maps['ip_map'] = theirs
+                with open(path, 'w', encoding='utf-8') as mf:
+                    json.dump({'format': FORMAT, 'maps': maps}, mf)
+                with self.assertLogs('sos', level='INFO') as logs:
+                    cleaner, parsers = _in_place_cleaner(self, workdir,
+                                                         map_file=path)
+                    if meanwhile:
+                        with open(path, encoding='utf-8') as mf:
+                            content = json.load(mf)
+                        content['maps']['ip_map'] = theirs
+                        with open(path, 'w', encoding='utf-8') as mf:
+                            json.dump(content, mf)
+                    for host in ('acid.ellingson.net', 'nikon.ellingson.net'):
+                        with cleaner.rounds.locked():
+                            parsers['ip_map'].mapping.get('10.1.1.1')
+                            parsers['hostname_map'].mapping.get(host)
+                said = [line for line in logs.output
+                        if 'newer release' in line]
+                self.assertEqual(len(said), 1, logs.output)
+                self.assertIn('ip_map', said[0])
+                # the section is carried as it is, the other maps are
+                # loaded and written, and nothing is backed up
+                with open(path, encoding='utf-8') as mf:
+                    content = json.load(mf)
+                self.assertEqual(content['maps']['ip_map'], theirs)
+                hosts = content['maps']['hostname_map']['entries']
+                self.assertIn('ellingson.net', hosts)
+                self.assertIn('nikon.ellingson.net', hosts)
+                self.assertIsNone(cleaner.map_file.backup_path)
+                self.assertFalse(cleaner.rounds.gave_up)
 
     def test_a_file_this_run_must_leave_alone_is_reported_once(self):
         legacy = json.dumps({'hostname_map': {'plague.ellingson.net': 'h0'}})
@@ -866,13 +909,39 @@ class LockedRoundTests(unittest.TestCase):
         cleaner.set_target_path(join(workdir, 'target'))
         with self.assertLogs('sos', level='ERROR') as logs:
             map_path, _ = cleaner.execute()
-        cleaner.finalize()
+        # and the run says so again at its end
+        with self.assertLogs('sos_ui', level='WARNING') as said:
+            cleaner.finalize()
         self.assertTrue(any('Could not update mapping config file' in line
                             for line in logs.output))
+        self.assertIn('was not updated with this run', said.output[-1])
+        self.assertIn('could not be locked or written', said.output[-1])
+        self.assertNotIn('Clean the original report again', said.output[-1])
         self.assertEqual(os.listdir(join(workdir, 'cleaner')), [])
         with open(map_path, encoding='utf-8') as mf:
             self.assertIn('10.0.0.1',
                           json.load(mf)['maps']['ip_map']['entries'])
+
+    def test_a_run_that_refuses_another_runs_entries_says_so(self):
+        cleaner, parsers = _in_place_cleaner(self, _workdir(self))
+        other, others = _in_place_cleaner(self, _workdir(self),
+                                          map_file=cleaner.opts.map_file)
+        with other.rounds.locked():
+            given = others['ip_map'].mapping.get('203.0.113.1')
+        other.finalize()
+        # a real item of this run, which the other run gave out as a value
+        parsers['ip_map'].mapping.reserve([given])
+        with self.assertLogs('sos', level='ERROR'):
+            with cleaner.rounds.locked():
+                parsers['ip_map'].mapping.get('192.0.2.77')
+        self.assertTrue(cleaner.rounds.refused)
+        with self.assertLogs('sos_ui', level='WARNING') as said:
+            cleaner.finalize()
+        self.assertIn('another run this run cannot take in. Later runs',
+                      said.output[-1])
+        self.assertIn('Clean the original report again', said.output[-1])
+        self.assertNotIn('203.0.113.1', '\n'.join(said.output))
+        self.assertNotIn('192.0.2.77', _content(cleaner.opts.map_file))
 
 
 class RealItemValueTests(_ArchiveFixture, unittest.TestCase):
