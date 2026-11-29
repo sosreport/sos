@@ -426,6 +426,9 @@ class SoSObfuscationArchive():
     type_name = 'undetermined'
     description = 'undetermined'
     is_nested = False
+    # the text of the manifest where the archive does not hold it yet: sos
+    # report --clean and sos collect --clean write it after cleaning
+    given_manifest = None
 
     def __init__(self, archive_path, tmpdir, keep_binary_files,
                  treat_certificates):
@@ -1293,6 +1296,14 @@ class SoSObfuscationArchive():
             self.log_debug(f"Could not read the manifest: {err}")
             return {}
         return manifest if isinstance(manifest, dict) else {}
+
+    def latest_manifest(self):
+        """The archive's manifest, or that of the ``sos report --clean`` or
+        ``sos collect --clean`` that makes it, see ``given_manifest``."""
+        manifest = self._manifest()
+        if not manifest and self.given_manifest:
+            manifest = json.loads(self.given_manifest)
+        return manifest
 
     @property
     def cleaned_before(self):

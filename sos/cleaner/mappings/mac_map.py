@@ -8,6 +8,7 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import collections
 import itertools
 import re
 
@@ -157,6 +158,34 @@ class SoSMacMap(SoSMap):
                 table.setdefault(re.sub('[:_]', '', real),
                                  re.sub('[:_]', '', fake))
         return table
+
+    def iaid_values(self):
+        """The last four octets of each 48-bit address the map knows, real
+        to fake, as 8 hex digits in lower case: dhclient makes the IAID of
+        an interface's DHCPv6 lease of them. Four that two addresses end
+        with are those of the first address's value, in order.
+
+        :rtype: ``dict``
+        """
+        return self.lookup_table('iaid', self._iaid_table)
+
+    def _iaid_table(self):
+        table = {}
+        for real, fake in sorted(self.bare_values().items()):
+            table.setdefault(real[4:], fake[4:])
+        return table
+
+    def shared_iaids(self):
+        """The last four octets, as in ``iaid_values()``, that more than
+        one 48-bit address the map knows ends with.
+
+        :rtype: ``frozenset``
+        """
+        return self.lookup_table('shared_iaids', self._shared_iaids)
+
+    def _shared_iaids(self):
+        ends = collections.Counter(real[4:] for real in self.bare_values())
+        return frozenset(end for end, count in ends.items() if count > 1)
 
     def guid_values(self):
         """The 64-bit addresses the map knows, real to fake, as 16 hex

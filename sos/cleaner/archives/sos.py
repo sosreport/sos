@@ -8,7 +8,6 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
-import json
 import os
 import re
 import tarfile
@@ -37,11 +36,14 @@ def node_tarballs(path):
 
 # named as a node's report tarball is, its checksum files excluded
 _NODE_TARBALL = re.compile(r'sosreport-.*\.tar(\.[a-z0-9]+)?$')
-# what such a name starts with, before the time it was made: the node's
-# short name, and any label and case id after it
+# what such a name, or that of a report's directory, starts with, before
+# the time it was made: the node's short name, and any label and case id
+# after it, as the options of its command line name them
 _NODE_NAME = re.compile(
     r'^sosreport-([^.]+?)(?:-[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z]{7}|'
-    r'\.[^-]*-[0-9]{14}|-[0-9]{14})\.tar')
+    r'\.[^-]*-[0-9]{14}|-[0-9]{14})(?:\.tar|$)')
+_NAMED_AFTER = (re.compile(r'--case[a-z-]*[= ](.+?)(?= -|$)'),
+                re.compile(r'--(?:label|name)[= ](.+?)(?= -|$)'))
 
 
 def unreadable_node_tarballs(path):
@@ -77,6 +79,26 @@ class SoSReportArchive(SoSObfuscationArchive):
         except Exception:
             return False
 
+    def host_in_name(self):
+        """The host's short name in the name of the report's directory, or
+        of its tarball, see _NODE_NAME, or '' where neither gives one. The
+        case id and label ``sos report`` was given are not part of it.
+        """
+        top = self.top_read or os.path.basename(
+            self.extracted_path if self.is_extracted else '')
+        grand_central = (_NODE_NAME.match(top) or
+                         _NODE_NAME.match(self.archive_name))
+        if not grand_central:
+            return ''
+        name = grand_central.group(1)
+        cmdline = str(self.latest_manifest().get('cmdline', ''))
+        for option in _NAMED_AFTER:
+            for value in option.findall(cmdline):
+                # as the policy's get_archive_name() writes it
+                name = name.removesuffix(
+                    '-' + re.sub('[^-a-z,A-Z.0-9]', '', value))
+        return name
+
 
 class SoSReportDirectory(SoSReportArchive):
     """This is the archive class representing a build directory, or in other
@@ -105,9 +127,6 @@ class SoSCollectorArchive(SoSObfuscationArchive):
     type_name = 'collect'
     description = 'sos collect tarball'
     is_nested = True
-    # the text of the collect's manifest where the archive does not hold
-    # it yet: sos collect --clean writes it after the cleaner runs
-    given_manifest = None
 
     @classmethod
     def check_is_type(cls, arc_path):
@@ -140,10 +159,7 @@ class SoSCollectorArchive(SoSObfuscationArchive):
 
         :rtype:     ``list``
         """
-        manifest = self._manifest()
-        if not manifest and self.given_manifest:
-            manifest = json.loads(self.given_manifest)
-        collect = manifest.get('components', {})
+        collect = self.latest_manifest().get('components', {})
         collect = collect.get('collect') if isinstance(collect, dict) else {}
         names = []
         if isinstance(collect, dict):

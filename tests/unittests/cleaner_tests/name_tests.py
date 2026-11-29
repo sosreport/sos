@@ -9,7 +9,9 @@
 import io
 import json
 import os
+import string
 import tarfile
+import time
 import unittest
 from os.path import join
 from unittest import mock
@@ -18,19 +20,23 @@ from sos.cleaner.archives.members import FIRST_USER_ID, MemberLedger
 from sos.cleaner.engine.context import RunContext
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
+from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.keyword_parser import SoSKeywordParser
+from sos.cleaner.parsers.mac_parser import SoSMacParser
 from sos.cleaner.parsers.username_parser import SoSUsernameParser
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
-from sos.cleaner.mappings.username_map import SoSUsernameMap
+from sos.cleaner.mappings.username_map import SoSUsernameMap, bare_name
 from sos.cleaner.engine.scan import plugins_in, plugins_of
 from sos.cleaner.preppers.hostname import HostnamePrepper
 from sos.cleaner.preppers.usernames import UsernamePrepper
 from sos.cleaner.archives.sos import SoSReportArchive
 from sos.cleaner.engine.prep import Prepping
+from sos.cleaner.engine.rounds import AllocationRounds
 from sos.options import SoSOptions
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _clean_in_place,
                                                          _content,
+                                                         _fold_in,
                                                          _in_place_cleaner,
                                                          _pack, _stub_report,
                                                          _workdir, _write_tree)
@@ -248,7 +254,8 @@ class ReportWordTests(_ArchiveFixture, unittest.TestCase):
         # the logs ship in the archive, so the names are printed alone
         for line in console.output + logs.output:
             self.assertNotIn('samba,', line)
-        self.assertIn('The names, which no log holds: samba, system\n',
+        self.assertIn('Names kept as words, listed here and in no log: '
+                      'samba, system\n',
                       out.getvalue())
         hosts = _content(join(root, 'etc/hosts')).splitlines()
         self.assertRegex(hosts[0], r'^\S+ (host\d+)\.obfuscateddomain0\.com '
@@ -315,6 +322,37 @@ class AuditNameTests(unittest.TestCase):
         again.generate_item_regexes()
         self.assertEqual(again.parse_line('proto static')[0],
                          f"proto {value.split('.', maxsplit=1)[0]}")
+
+    def test_its_short_name_keeps_its_value_from_a_host_so_named(self):
+        mapping = SoSHostnameParser(config={}).mapping
+        value = mapping.add_item('plague.ellingson.com', 'audit')
+        short = value.split('.', maxsplit=1)[0]
+        # a real host whose name is that value, in this run or a later one
+        mapping.add(short)
+        again = SoSHostnameParser(
+            config={'hostname_map': mapping.export_section()}).mapping
+        for names in (mapping, again):
+            with self.subTest(loaded=names is again):
+                names.add('plague.corp.ellingson.com')
+                self.assertEqual(names.get('plague'), short)
+                self.assertEqual(
+                    names.get('plague.corp.ellingson.com').split('.')[0],
+                    short)
+                self.assertNotEqual(names.get(short), short)
+                self.assertEqual(names.unallocated, {})
+        # and where another run on the mapping file gave the short name its
+        # key, which a round takes in
+        first = SoSHostnameParser(config={}).mapping
+        first.add_item('plague.ellingson.com', 'audit')
+        kernel_rabbit = SoSHostnameParser(
+            config={'hostname_map': first.export_section()}).mapping
+        kernel_rabbit.add('plague.corp.ellingson.com')
+        first.add(short)
+        _fold_in(first, kernel_rabbit)
+        self.assertEqual(first.known('plague'), short)
+        self.assertEqual(first.known('plague.corp.ellingson.com'),
+                         kernel_rabbit.get('plague.corp.ellingson.com'))
+        self.assertEqual(first.unallocated, {})
 
     def test_a_login_line_names_its_client_as_an_audit_record_does(self):
         parser = SoSHostnameParser(config={})
@@ -395,6 +433,30 @@ class AuditNameTests(unittest.TestCase):
 class CutShortNameTests(_ArchiveFixture, unittest.TestCase):
     """The forms ps, w and the like cut a long user name to are that name
     in their output alone"""
+
+    def test_a_line_is_read_once_however_many_names_are_cut(self):
+        # a domain may list tens of thousands of long logins, and ps has a
+        # line per thread, some of them a Java command line of 19 KB
+        def login(count):
+            letters = ''
+            for _ in range(7):
+                count, rest = divmod(count, 26)
+                letters += string.ascii_lowercase[rest]
+            return letters + 'adm'
+
+        many, one = SoSUsernameMap(), SoSUsernameMap()
+        for count in range(20000):
+            many.add(login(count))
+        one.add(login(7345))
+        short = f"{login(7345)[:7]}+  812  0.0  0.1 sshd: {login(7345)}\n"
+        java = f"{login(7345)[:7]}+  812  java {'-Dkey=value ' * 1600}\n"
+        for users, line in ((many, short), (one, java)):
+            started = time.process_time()
+            for _ in range(1000):
+                forms = users.cut_forms_on(line, plus_only=True)
+            self.assertLess(time.process_time() - started, 0.5)
+            self.assertEqual([form for form, _ in forms],
+                             [f"{login(7345)[:7]}+"])
 
     def test_a_cut_form_that_is_a_word_stays_a_word_elsewhere(self):
         workdir, root = self._fixture({
@@ -494,13 +556,32 @@ class ShortNameTests(unittest.TestCase):
         self.assertNotIn('joe', parsers['username_map'].mapping.dataset)
         # the names are on the console, and in no log, which ships in the
         # archive with them as written
-        self.assertIn('names, which no log holds: db1, joe\n', self.printed)
+        self.assertIn('left as written, listed here and in no log: db1, joe\n',
+                      self.printed)
         logged = [line for line in self.logged if 'three char' in line]
         self.assertEqual(len(logged), 2)
         self.assertNotRegex('\n'.join(logged), r'\b(db1|joe)\b')
         # nor under --quiet
         self._clean(quiet=True)
         self.assertNotIn('db1', self.printed)
+
+    def test_a_later_run_on_the_mapping_file_warns_of_them_again(self):
+        # the mapping file holds 'mx1' from the first run, which the next
+        # meets in its full name again
+        files = {'sos_logs/sos.log': '',
+                 'etc/hosts': '10.48.13.25 mx1.halvorsen-mfg.com\n',
+                 'var/log/maillog': 'relay=mx1[10.48.13.25]:25\n'}
+        shared = join(_workdir(self), 'mapping')
+        for _ in range(2):
+            printed = io.StringIO()
+            with mock.patch('sys.stdout', printed), \
+                    self.assertLogs('sos_ui', level='INFO'):
+                _, _, cleaned = _clean_in_place(
+                    self, files, jobs=1, quiet=False, map_file=shared)
+            self.assertTrue(cleaned['var/log/maillog'].startswith(
+                'relay=mx1['))
+            self.assertIn('left as written, listed here and in no log: '
+                          'mx1\n', printed.getvalue())
 
     def test_short_username_given_is_obfuscated(self):
         secure, said, parsers = self._clean(usernames=['joe', 'al', 'q'])
@@ -516,7 +597,8 @@ class ShortNameTests(unittest.TestCase):
         # one character is never a name, and is said to be left
         self.assertNotIn('q', users)
         self.assertTrue([line for line in said if 'three characters' in line])
-        self.assertIn('names, which no log holds: db1, q\n', self.printed)
+        self.assertIn('left as written, listed here and in no log: db1, q\n',
+                      self.printed)
 
     def test_short_usernames_the_map_file_holds_are_named(self):
         # an earlier run was given 'pm' and 'dev' with --usernames, and
@@ -544,6 +626,23 @@ class ShortNameTests(unittest.TestCase):
         parser.generate_item_regexes()
         self.assertEqual(parser.parse_line('at 10:00 PM')[0],
                          'at 10:00 obfuscateduser0')
+
+    def test_another_runs_short_names_folded_in_are_not_named(self):
+        real_open = AllocationRounds._open_round
+
+        def open_round(rounds):
+            real_open(rounds)
+            # what another run committed, as the round folds it in
+            for parser in rounds.parsers:
+                if parser.map_file_key == 'username_map':
+                    parser.mapping.insert_to_dataset('ab1', 'obfuscateduser9')
+
+        with mock.patch.object(AllocationRounds, '_open_round', open_round):
+            _, said, _ = self._clean()
+        warned = [line for line in said if 'three characters' in line]
+        self.assertIn('WARNING: 2 host or user names', warned[0])
+        self.assertIn('left as written, listed here and in no log: db1, joe\n',
+                      self.printed)
 
     def test_no_warning_without_short_names(self):
         files = dict(self.FILES)
@@ -587,6 +686,123 @@ class ShortNameTests(unittest.TestCase):
             self.assertEqual(parser.parse_line('user joe, JOE and amy')[0],
                              'user obfuscateduser4, obfuscateduser4 and amy')
             self.assertTrue(parser.mapping.too_short('amy'))
+
+
+class SingleLabelDomainTests(unittest.TestCase):
+    """A domain of one label is kept as written, as a top-level domain is,
+    and never without a word said: a site may name its own domain so"""
+
+    FILES = {
+        'sos_logs/sos.log': '',
+        'etc/resolv.conf': 'search ellingson lan corp\n',
+        'sos_commands/host/hostname_-f': 'zerocool.ellingson\n',
+        'var/log/secure': 'zerocool.ellingson sshd: session opened\n',
+    }
+
+    def _clean(self, **opts):
+        printed = io.StringIO()
+        with self.assertLogs('sos_ui', level='INFO') as logs, \
+                self.assertLogs('sos', level='INFO') as soslogs, \
+                mock.patch('sys.stdout', printed):
+            _, _, cleaned = _clean_in_place(self, self.FILES, jobs=1,
+                                            quiet=False, **opts)
+        return (cleaned['var/log/secure'], logs.output + soslogs.output,
+                printed.getvalue())
+
+    def test_the_domains_of_one_label_kept_are_named(self):
+        secure, logged, printed = self._clean()
+        self.assertEqual(secure, 'host0.ellingson sshd: session opened\n')
+        warned = [line for line in logged if 'one label' in line]
+        self.assertEqual(len(warned), 2)
+        self.assertIn('--keywords', warned[0])
+        self.assertNotIn('ellingson', '\n'.join(logged))
+        # on the console alone, and not a generic label as 'corp' or 'lan'
+        self.assertIn('Domains kept as written, listed here and in no log: '
+                      'ellingson\n',
+                      printed)
+        # one given as a keyword is obfuscated, and not named
+        secure, logged, printed = self._clean(keywords=['ellingson'])
+        self.assertNotIn('ellingson', secure)
+        self.assertNotIn('kept as written', printed)
+        self.assertFalse([line for line in logged if 'one label' in line])
+
+    def test_a_later_run_on_the_mapping_file_names_them_again(self):
+        # the mapping file holds 'ellingson' from the first run; a report
+        # of another site, on the same file, does not name it
+        shared = join(_workdir(self), 'mapping')
+        rabbit_virus = {'sos_logs/sos.log': '',
+                        'sos_commands/host/hostname_-f':
+                            'plague.initech.com\n'}
+        for files, named in ((self.FILES, True), (self.FILES, True),
+                             (rabbit_virus, False)):
+            printed = io.StringIO()
+            with mock.patch('sys.stdout', printed), \
+                    self.assertLogs('sos_ui', level='INFO'):
+                _clean_in_place(self, files, jobs=1, quiet=False,
+                                map_file=shared)
+            self.assertEqual(
+                'listed here and in no log: ellingson\n' in
+                printed.getvalue(), named)
+
+    def test_a_domain_of_one_label_given_is_a_keyword_too(self):
+        hacktheplanet = {'sos_logs/sos.log': '',
+                         'var/log/secure': 'nas01.ellingson to '
+                                           'ws17.ELLINGSON\n'
+                                           'ellingson\\joey logged in\n'}
+        printed = io.StringIO()
+        with mock.patch('sys.stdout', printed):
+            _, parsers, cleaned = _clean_in_place(
+                self, hacktheplanet, jobs=1, quiet=False,
+                domains=['.ellingson'])
+        secure = cleaned['var/log/secure']
+        for word in ('ellingson', 'nas01', 'ws17'):
+            self.assertNotIn(word, secure.lower())
+        self.assertIn('ellingson', parsers['keyword_map'].mapping.dataset)
+        self.assertIn('also obfuscated as keywords wherever they stand: '
+                      'ellingson\n', printed.getvalue())
+        # nor is a label that names no site, which stays a domain alone
+        words = {'sos_logs/sos.log': '',
+                 'var/log/secure': 'nas01.lan up; ipmitool lan print\n'
+                                   'internal error in /home/dade\n'}
+        printed = io.StringIO()
+        with mock.patch('sys.stdout', printed):
+            _, parsers, cleaned = _clean_in_place(
+                self, words, jobs=1, quiet=False,
+                domains=['lan', 'home', 'internal', 'novalocal'])
+        secure = cleaned['var/log/secure']
+        self.assertNotIn('nas01', secure)
+        self.assertIn('.lan up; ipmitool lan print\ninternal error in '
+                      '/home/dade', secure)
+        self.assertNotIn('Domains of one label', printed.getvalue())
+        self.assertFalse(parsers['keyword_map'].mapping.dataset)
+        # and one a report writes as a word is said to stay as written
+        printed = io.StringIO()
+        with mock.patch('sys.stdout', printed):
+            _, parsers, cleaned = _clean_in_place(
+                self, {'sos_logs/sos.log': '',
+                       'var/log/secure': 'nas01.office up after office '
+                                         'hours\n'},
+                jobs=1, quiet=False, domains=['office'])
+        self.assertRegex(cleaned['var/log/secure'],
+                         r'^host\d+\.office up after office hours$')
+        self.assertIn('as words a report also writes, and only the names '
+                      'under them obfuscated: office\n', printed.getvalue())
+        self.assertFalse(parsers['keyword_map'].mapping.dataset)
+        # with no keyword parser, it is said to be kept, as it is
+        printed = io.StringIO()
+        with mock.patch('sys.stdout', printed):
+            _, _, cleaned = _clean_in_place(
+                self, hacktheplanet, jobs=1, quiet=False,
+                domains=['ellingson'], disable_parsers=['keyword'])
+        self.assertIn('ellingson\\joey', cleaned['var/log/secure'])
+        self.assertNotIn('also obfuscated as keywords', printed.getvalue())
+        self.assertIn('kept as written, listed here and in no log: '
+                      'ellingson\n', printed.getvalue())
+        # but not a top-level domain, nor a label too short to be a name
+        for value in ('com', 'LOCALDOMAIN', 'ab', 'a..b'):
+            with self.subTest(value=value), \
+                    self.assertRaisesRegex(Exception, 'Invalid value'):
+                _clean_in_place(self, hacktheplanet, domains=[value])
 
 
 class WholeWordTests(unittest.TestCase):
@@ -675,6 +891,107 @@ class WholeWordTests(unittest.TestCase):
                     self.assertEqual(self._clean(parsers, line), cleaned)
             self.assertEqual(hosts.parse_string_for_keys(path),
                              path.replace('broker', broker))
+
+    def _heeding(self, parsers):
+        for parser in parsers:
+            parser.generate_item_regexes()
+        RunContext.prepare_lookups(self._context(parsers))
+        for parser in parsers:
+            parser.mapping.freeze()
+        return parsers
+
+    @staticmethod
+    def _clean_name(parsers, name):
+        for parser in parsers:
+            name = parser.parse_string_for_keys(name)
+        return name
+
+    def test_a_domain_inside_a_user_name_or_keyword_is_left(self):
+        hosts, users, words = (SoSHostnameParser(config={}),
+                               SoSUsernameParser(config={}),
+                               SoSKeywordParser(config={}))
+        hosts.mapping.add_domain('ellingson.com')
+        hosts.mapping.get('gibson.ellingson.com')
+        # as GCP's OS Login names the user dade@ellingson.com
+        login = users.mapping.get('dade_ellingson_com')
+        keywords = {word: words.mapping.get(word) for word in (
+            'ellingson-phoenix', 'phoenix_ellingson_com',
+            'com.ellingson.phoenix', 'ou=phoenix,dc=ellingson,dc=com',
+            'wiki.ellingson.com/phoenix', 'plague@ellingson.com',
+            'phoenix.ellingson-com')}
+        known = dict(hosts.mapping.dataset)
+        parsers = self._heeding((hosts, words, users))
+        # reading the words gave nothing a value, and noted no miss
+        self.assertEqual(hosts.mapping.dataset, known)
+        self.assertEqual(hosts.mapping.misses, {})
+        for word, value in [('dade_ellingson_com', login),
+                            *keywords.items()]:
+            for before, after in (('', ''), ('for ', ' on gibson'),
+                                  ('[', ']'), ('=', ':'),
+                                  ('\\n', '\\n')):
+                line = f"{before}{word}{after}"
+                with self.subTest(line=line):
+                    cleaned = self._clean(parsers, line)
+                    self.assertEqual(
+                        cleaned, f"{before}{value}{after}".replace(
+                            'gibson', hosts.mapping.get('gibson')))
+            with self.subTest(upper=word):
+                self.assertEqual(self._clean(parsers, f"x {word.upper()} y"),
+                                 f"x {value} y")
+            if '/' not in word:
+                with self.subTest(name=word):
+                    self.assertEqual(
+                        self._clean_name(parsers, f"home/{word}/x.log"),
+                        f"home/{value}/x.log")
+        # the domain outside such a word is replaced as ever
+        self.assertEqual(self._clean(parsers, 'ellingson.com/phoenix'),
+                         f"{hosts.mapping.get('ellingson.com')}/phoenix")
+
+    def test_a_login_with_its_domain_is_replaced_in_two_parts(self):
+        hosts, users = (SoSHostnameParser(config={}),
+                        SoSUsernameParser(config={}))
+        hosts.mapping.add_domain('ellingson.com')
+        for name in ('dade', 'dade@ellingson.com', 'ellingson\\dade'):
+            users.mapping.get(name)
+        self.assertEqual(users.mapping.whole_items(), {'dade'})
+        org, user = (hosts.mapping.get('ellingson'),
+                     users.mapping.get('dade'))
+        domain = hosts.mapping.get('ellingson.com')
+        parsers = self._heeding((hosts, users))
+        for line, cleaned in (
+                ('ELLINGSON\\dade', f"{org}\\{user}"),
+                ('dade@ellingson.com', f"{user}@{domain}"),
+                ('mail Dade@ELLINGSON.COM now',
+                 f"mail {user}@{domain.upper()} now")):
+            with self.subTest(line=line):
+                self.assertEqual(self._clean(parsers, line), cleaned)
+
+    def test_an_address_looked_up_inside_a_user_name_or_keyword_is_left(
+            self):
+        addresses, macs, words, users = (
+            SoSIPParser(config={}), SoSMacParser(config={}),
+            SoSKeywordParser(config={}), SoSUsernameParser(config={}))
+        ip, mac = (addresses.mapping.get('10.77.1.5'),
+                   macs.mapping.get('52:54:00:12:34:56'))
+        held = {word: words.mapping.get(word) for word in (
+            'rack-525400123456', 'rack-5254.0012.3456', 'zone-10.77.1.5',
+            '0000525400123456')}
+        held['svc-525400123456'] = users.mapping.get('svc-525400123456')
+        # what a pattern takes is an address of its own
+        words.mapping.get('joey 10.77.1.5')
+        parsers = self._heeding((addresses, macs, words, users))
+        for word, value in held.items():
+            with self.subTest(word=word):
+                self.assertEqual(self._clean(parsers, f"on {word} now"),
+                                 f"on {value} now")
+                self.assertEqual(self._clean_name(parsers, f"x/{word}.log"),
+                                 f"x/{value}.log")
+        for line, cleaned in (
+                ('joey 10.77.1.5', f"joey {ip}"),
+                ('rack 525400123456', f"rack {mac.replace(':', '')}"),
+                ('zone2-10.77.1.5', f"zone2-{ip}")):
+            with self.subTest(line=line):
+                self.assertEqual(self._clean(parsers, line), cleaned)
 
     def test_a_word_kept_for_a_host_and_given_as_a_keyword_has_one_value(
             self):
@@ -832,6 +1149,27 @@ class GecosNameTests(unittest.TestCase):
         self.assertEqual(words.parse_line('kafka-broker.service')[0],
                          f"{kafka}.service")
 
+    def test_a_persons_name_is_found_so_from_the_mapping_file(self):
+        words = SoSKeywordParser(config={})
+        dade = words.mapping.add_item('Dade Murphy', 'person')
+        section = words.mapping.export_section()
+        # a later run on a report that lacks the account, and a run that
+        # read the name from a file without the list, then folds it in
+        again = SoSKeywordParser(config={'keyword_map': section})
+        folded = SoSKeywordParser(config={'keyword_map': {
+            'version': section['version'], 'entries': section['entries']}})
+        folded.generate_item_regexes()
+        self.assertEqual(folded.parse_line('dade-murphy')[0], dade)
+        folded.mapping.load_config(section['entries'], section)
+        for parser in (again, folded):
+            parser.generate_item_regexes()
+            for line, cleaned in (('to dade.murphy@ellingson.com',
+                                   f"to {dade}@ellingson.com"),
+                                  ('dade-murphy', 'dade-murphy')):
+                with self.subTest(line=line):
+                    self.assertEqual(parser.parse_line(line)[0], cleaned)
+        self.assertEqual(section['people'], ['dade murphy'])
+
     def test_full_name_is_replaced_and_room_and_phone_stay(self):
         files = dict(self.GECOS)
         files.update({
@@ -905,6 +1243,49 @@ class UsernameTests(unittest.TestCase):
         self.assertEqual(ledger.written_name('gibsonos', FIRST_USER_ID),
                          'gibsonos')
         self.assertEqual(ledger.written_name('GIBSONOS', FIRST_USER_ID), '')
+
+    def test_the_login_name_of_a_domain_user_however_it_is_written(self):
+        for name, login in (
+                ('ELLINGSON\\dade', 'dade'), ('dade@ellingson.com', 'dade'),
+                ('ELLINGSON+dade', 'dade'), ('dade', 'dade'),
+                # a mail address, what ps cuts short, and no login at all
+                ('dade+list@ellingson.com', 'dade+list'),
+                ('ELLINGSON\\dade+list', 'dade+list'),
+                ('postgre+', 'postgre+'), ('+dade', '+dade'), ('c++', 'c++'),
+                ('a+b+c', 'a+b+c')):
+            with self.subTest(name=name):
+                self.assertEqual(bare_name(name), login)
+
+    def test_a_login_written_with_winbinds_plus(self):
+        lslogins = ('   UID USER           PROC LAST-LOGIN GECOS\n'
+                    '     0 root           1               root\n'
+                    ' 10001 ELLINGSON+dade 1               \n')
+        lines = ('sshd[1]: Accepted password for ELLINGSON+dade from x',
+                 'uid=10001(ELLINGSON+dade) gid=10000(ELLINGSON+staff)',
+                 'drwx------. 4 ELLINGSON+dade users 120 /home/ELLINGSON+dade',
+                 'ELLINGSON+dade 4242 0.0 0.1 /usr/bin/bash',
+                 'user dade alone, postgre+ 12 0.0 /usr/bin/postgres')
+        audit = ('type=USER_LOGIN msg=audit(1700000000.1:1): pid=1 uid=0 '
+                 'auid=10001 msg=\'op=login acct="ELLINGSON+dade" '
+                 'res=success\'\x1dUID="root" AUID="ELLINGSON+dade"')
+        _, parsers, cleaned = _clean_in_place(self, {
+            'etc/samba/smb.conf': '[global]\n realm = ELLINGSON.COM\n'
+                                  ' winbind separator = +\n',
+            'sos_commands/login/lslogins': lslogins,
+            'var/log/audit/audit.log': f"{audit}\n",
+            'var/log/secure': ''.join(f"{line}\n" for line in lines),
+        }, domains=['ellingson.com'])
+        org, user = (parsers['hostname_map'].mapping.get('ellingson'),
+                     parsers['username_map'].mapping.get('dade'))
+        self.assertRegex(user, r'^obfuscateduser\d+$')
+        self.assertEqual(cleaned['var/log/secure'].splitlines(), [
+            line.replace('ELLINGSON', org).replace('dade', user)
+            for line in lines])
+        self.assertIn(f" 10001 {org}+{user} 1",
+                      cleaned['sos_commands/login/lslogins'])
+        self.assertEqual(
+            cleaned['var/log/audit/audit.log'],
+            f"{audit}\n".replace('ELLINGSON+dade', f"{org}+{user}"))
 
     def test_an_os_name_given_by_name_is_replaced(self):
         _, cleaned, users = self._clean(usernames=['gibsonos'])

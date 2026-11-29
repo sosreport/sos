@@ -57,8 +57,6 @@ class Finder():
     :cvar files:        A compiled regex of the paths, in the archive, of
                         the files it runs in; None for every file and name
     :cvar gives_values: Whether pass one gives the items it finds values
-    :cvar replaces:     Whether pass two replaces what it finds, or leaves
-                        that to the parser's ``_parse_known_forms()``
     :cvar counts_all:   Whether pass two counts every item it finds, or
                         only those it replaces
     :cvar looked_up_elsewhere: Whether a finder with ``files`` has a twin
@@ -68,7 +66,6 @@ class Finder():
     priority = 100
     files = None
     gives_values = True
-    replaces = True
     counts_all = False
     looked_up_elsewhere = False
 

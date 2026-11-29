@@ -126,9 +126,10 @@ class IPMapRebuildTests(unittest.TestCase):
 
     def test_a_network_that_fits_nowhere_claims_no_region(self):
         ip_map = SoSIPMap()
-        # a real address in every /12 of the pool, as public clients'
-        # are in a web server's logs: no fake /12 can hold none
-        ip_map.reserve([str(ip_address(start + 5)) for start in range(
+        # a real address first in every /12 of the pool: no fake /12 can
+        # be placed, even where each holds a real one, see
+        # test_networks_are_placed_where_every_block_holds_a_real_address
+        ip_map.reserve([str(ip_address(start)) for start in range(
             int(ip_address('100.0.0.0')), int(ip_address('224.0.0.0')),
             1 << 20)])
         with self.assertLogs('sos', level='WARNING'):
@@ -177,7 +178,24 @@ class IPv6MapTests(unittest.TestCase):
         for first, second in zip(ordered, ordered[1:]):
             self.assertFalse(first.overlaps(second), f'{first} {second}')
 
-    def test_ipv6_networks_keep_prefix_and_only_a_96_nests(self):
+    def test_an_address_with_a_short_prefix_is_placed_in_its_64(self):
+        ipv6_map = SoSIPv6Map()
+        values = {item: ipv6_map.get(item) for item in (
+            '2001:db8:0:3::17/48', '2001:db8::5', '2001:db8:0:3::99',
+            '2001:db8:0:3::17')}
+        sixty_four = {item: ip_interface(value.split('/')[0] + '/64').network
+                      for item, value in values.items()}
+        self.assertEqual(values['2001:db8:0:3::17/48'],
+                         values['2001:db8:0:3::17'] + '/48')
+        self.assertEqual(sixty_four['2001:db8:0:3::17'],
+                         sixty_four['2001:db8:0:3::99'])
+        self.assertNotEqual(sixty_four['2001:db8:0:3::17'],
+                            sixty_four['2001:db8::5'])
+        # and in the value of its network
+        self.assertTrue(ip_interface(values['2001:db8:0:3::17/48']).ip in
+                        ip_network(ipv6_map.get('2001:db8::/48')))
+
+    def test_ipv6_networks_keep_prefix_and_those_of_64_or_more_nest(self):
         ipv6_map = SoSIPv6Map()
         items = ['2a02:6b8::/32', '2a02:6b8:1337::/48',
                  '2a02:6b8:1337:1::/64', '2a02:6b8:1337:2::/64',
@@ -194,13 +212,129 @@ class IPv6MapTests(unittest.TestCase):
             self.assertEqual(int(net.network_address) & (0xffff << 112),
                              PRIVATE_PREFIX if item.startswith('fd')
                              else GLOBAL_PREFIX)
-        # a /96 is placed inside the /64 that holds it, and no other
-        # network inside or around another
-        nested = fakes.pop(items.index('2a02:6b8:1337:2:0:1::/96'))
-        self.assertTrue(ip_network(nested).subnet_of(
-            ip_network(fakes[items.index('2a02:6b8:1337:2::/64')])))
-        self._assert_disjoint([ip_network(f) for f in fakes])
+        # a /64 is placed inside the shorter network that holds it, and a
+        # longer one inside its /64, and no other network inside or around
+        # another
+        value = dict(zip(items, fakes))
+        nested = {'2a02:6b8:1337:1::/64': '2a02:6b8:1337::/48',
+                  '2a02:6b8:1337:2::/64': '2a02:6b8:1337::/48',
+                  '2a02:6b8:1337:2:0:1::/96': '2a02:6b8:1337:2::/64',
+                  '2a02:6b8:1337:4::/127': '2a02:6b8:1337::/48'}
+        for item, holder in nested.items():
+            self.assertTrue(ip_network(value[item]).subnet_of(
+                ip_network(value[holder])), item)
+        self._assert_disjoint([ip_network(value[item]) for item in items
+                               if item not in nested])
         self.assertEqual(ipv6_map.fallback, [])
+
+    def test_a_network_longer_than_64_is_inside_its_64s_value(self):
+        nets = ('2001:db8:77:13:1::/80', '2001:db8:77:13::1:0/112',
+                '2001:db8:77:13::fc/126', '2001:db8:77:13::a/127')
+        inside = {'2001:db8:77:13:1::5': nets[0],
+                  '2001:db8:77:13::1:5': nets[1],
+                  '2001:db8:77:13::fd': nets[2],
+                  '2001:db8:77:13::b': nets[3], '2001:db8:77:13::a': nets[3]}
+        hosts = ('2001:db8:77:13::5', '2001:db8:77:13:5054:ff:fe12:3456')
+        # under a known /64, and under a /48 with no /64 known
+        for known in ('2001:db8:77:13::/64', '2001:db8:77::/48'):
+            with self.subTest(known=known):
+                ipv6_map = SoSIPv6Map()
+                held = ip_network(ipv6_map.get(known))
+                before = ip_address(ipv6_map.get('2001:db8:77:13::9'))
+                values = {net: ip_network(ipv6_map.get(net)) for net in nets}
+                subnet = ip_network(ipv6_map.get('2001:db8:77:13::/64'))
+                self.assertTrue(subnet.subnet_of(held))
+                for net, value in values.items():
+                    self.assertTrue(value.subnet_of(subnet), net)
+                    self.assertEqual(value.prefixlen,
+                                     ip_network(net).prefixlen)
+                self._assert_disjoint(values.values())
+                for host, net in inside.items():
+                    self.assertIn(ip_address(ipv6_map.get(host)), values[net],
+                                  host)
+                # the two of a point-to-point link are its value's two
+                self.assertEqual(
+                    {ip_address(ipv6_map.get(host)) for host in
+                     ('2001:db8:77:13::a', '2001:db8:77:13::b')},
+                    set(values[nets[3]]))
+                # the /64's own hosts, given before or after, are around them
+                for fake in [before] + [ip_address(ipv6_map.get(host))
+                                        for host in hosts]:
+                    self.assertIn(fake, subnet)
+                    self.assertFalse(any(fake in value
+                                         for value in values.values()), fake)
+                # a mapping file gives each again, and places the next ones
+                # as the map that wrote it does
+                loaded = SoSIPv6Map(config=ipv6_map.export_section())
+                for item in nets + hosts + tuple(inside):
+                    self.assertEqual(loaded.get(item), ipv6_map.get(item))
+                for item in ('2001:db8:77:13::f0/127', '2001:db8:77:13::7',
+                             '2001:db8:77:13:2::/80'):
+                    self.assertEqual(loaded.get(item), ipv6_map.get(item),
+                                     item)
+
+    def test_a_network_at_its_64s_start_holds_no_other_host(self):
+        ipv6_map = SoSIPv6Map()
+        subnet = ip_network(ipv6_map.get('2001:db8:77:13::/64'))
+        other = ip_address(ipv6_map.get('2001:db8:77:13::9'))
+        # a host the /64 gave before is not taken into the link's value,
+        # which keeps the link's two together
+        link = ip_network(ipv6_map.get('2001:db8:77:13::/127'))
+        self.assertTrue(link.subnet_of(subnet))
+        self.assertNotIn(other, link)
+        self.assertEqual({ip_address(ipv6_map.get(host)) for host in
+                          ('2001:db8:77:13::', '2001:db8:77:13::1')},
+                         set(link))
+        # a /96 there is, holding a host it holds, given before it; the
+        # /64's other hosts are given past it
+        gateway = ip_address(ipv6_map.get('2001:db8:77:14::1'))
+        embedded = ip_network(ipv6_map.get('2001:db8:77:14::/96'))
+        subnet = ip_network(ipv6_map.get('2001:db8:77:14::/64'))
+        self.assertEqual(embedded.network_address, subnet.network_address)
+        self.assertIn(gateway, embedded)
+        self.assertIn(ip_address(ipv6_map.get('2001:db8:77:14::5')), embedded)
+        outside = ip_address(ipv6_map.get('2001:db8:77:14:1::5'))
+        self.assertIn(outside, subnet)
+        self.assertNotIn(outside, embedded)
+
+    def test_a_network_a_mapping_file_placed_apart_keeps_its_value(self):
+        written = SoSIPv6Map()
+        written.get('2001:db8:77:13::/64')
+        section = written.export_section()
+        # as a map before this one placed a /112: in a range of its own
+        section['entries']['2001:db8:77:13::1:0/112'] = {
+            'obfuscated': '534f::1:0/112',
+            'hosts': {'2001:db8:77:13::1:5': '534f::1:1'}}
+        loaded = SoSIPv6Map(config=section)
+        self.assertEqual(loaded.get('2001:db8:77:13::1:0/112'),
+                         '534f::1:0/112')
+        self.assertEqual(loaded.get('2001:db8:77:13::1:5'), '534f::1:1')
+        self.assertEqual(loaded.get('2001:db8:77:13::1:6'), '534f::1:2')
+        # a new one is placed inside its /64's value
+        self.assertTrue(ip_network(loaded.get('2001:db8:77:13::2:0/112'))
+                        .subnet_of(ip_network(
+                            loaded.get('2001:db8:77:13::/64'))))
+
+    def test_a_hand_edited_value_past_its_length_holds_none_inside(self):
+        written = SoSIPv6Map()
+        written.get('2001:db8:77::/48')
+        written.get('2001:db8:77:1::5')
+        section = written.export_section()
+        entries = section['entries']
+        # the /48 written as a /64's address, and the /64 one bit off
+        entries['2001:db8:77::/48']['obfuscated'] = '534f:0:1:1::/48'
+        entries['2001:db8:77:1::/64']['obfuscated'] = '534f:0:9:0:1::/64'
+        plagued = SoSIPv6Map(config=section)
+        host = ip_address(plagued.get('2001:db8:77:1::5'))
+        values = []
+        for item in ('2001:db8:77:3::/64', '2001:db8:77:1::/120',
+                     '2001:db8:77:1:0:1::/96'):
+            with self.subTest(item=item):
+                value = ip_network(plagued.get(item))
+                self.assertEqual(value.prefixlen, ip_network(item).prefixlen)
+                self.assertNotIn(host, value)
+                values.append(value)
+        self._assert_disjoint(values)
 
     def test_ipv6_hosts_inside_their_fake_network(self):
         ipv6_map = SoSIPv6Map()
@@ -226,6 +360,40 @@ class IPv6MapTests(unittest.TestCase):
         self.assertIn(
             ip_network('2a02:6b8:1338::/64'),
             list(ipv6_map.networks))
+
+    def test_a_host_under_a_network_shorter_than_64_is_in_its_64(self):
+        ipv6_map = SoSIPv6Map()
+        site = ip_network(ipv6_map.get('2001:db8:77::/48'))
+        hosts = ('2001:db8:77:40::47', '2001:db8:77:41::47',
+                 '2001:db8:77:1::53', '2001:db8:77:40::48')
+        fakes = [ip_address(ipv6_map.get(host)) for host in hosts]
+
+        def subnet(fake):
+            return ip_network((int(fake) >> 64 << 64, 64))
+
+        # one /64 inside the /48's value for each /64, as with main, where
+        # these read as one subnet
+        self.assertTrue(all(fake in site for fake in fakes))
+        self.assertEqual(len({subnet(fake) for fake in fakes[:3]}), 3)
+        self.assertEqual(subnet(fakes[0]), subnet(fakes[3]))
+        # so a /64 a file names, and a /96 inside the value of its /64
+        own = ip_network(ipv6_map.get('2001:db8:77:13::/64'))
+        self.assertTrue(own.subnet_of(site))
+        self.assertNotIn(own, {subnet(fake) for fake in fakes})
+        embedded = ip_network(ipv6_map.get('2001:db8:77:50:0:1::/96'))
+        gateway = ip_address(ipv6_map.get('2001:db8:77:50::1'))
+        self.assertTrue(embedded.subnet_of(subnet(gateway)))
+        self.assertTrue(subnet(gateway).subnet_of(site))
+        values = list(ipv6_map.dataset.values())
+        self.assertEqual(len(values), len(set(values)))
+        # and from a mapping file, which places a new /64 apart
+        loaded = SoSIPv6Map(config=ipv6_map.export_section())
+        for host in hosts:
+            self.assertEqual(loaded.get(host), ipv6_map.get(host))
+        held = {subnet(ip_address(value)) for value in loaded.values}
+        dade = ip_address(loaded.get('2001:db8:77:42::1'))
+        self.assertIn(dade, site)
+        self.assertNotIn(subnet(dade), held)
 
     def test_ipv6_short_prefixes_unchanged_and_hosts_distinct(self):
         ipv6_map = SoSIPv6Map()
@@ -603,6 +771,52 @@ class IPAllocatorTests(unittest.TestCase):
         # would go
         self.assertEqual(real, '100.0.3.0/24')
         self.assertEqual(ip_map.get('100.0.4.0/24'), '100.0.5.0/24')
+
+    def test_networks_are_placed_where_every_block_holds_a_real_address(self):
+        # as a host open to the internet logs thousands of public addresses:
+        # one in each quarter of every /8 of the pool, the first of
+        # 101.0.0.0/8, and one where the first hosts of 102.0.0.0/8 go
+        reals = [f"{first}.{second}.7.9" for first in range(100, 224)
+                 for second in (1, 70, 130, 200)]
+        reals += ['101.0.0.0', '102.0.0.2']
+        nets = ('10.0.0.0/8', '10.0.0.0/9', '10.1.2.0/24', '44.0.0.0/10')
+        hosts = ('10.9.9.1', '10.9.9.2', '10.1.2.3', '44.1.1.1')
+
+        def placed(ip_map):
+            fakes = {item: ip_network(ip_map.get(item)) for item in nets}
+            self.assertEqual(ip_map.fallback, [])
+            self.assertEqual(ip_map._real_in_pool,
+                             sorted(set(ip_map._real_in_pool)))
+            self.assertTrue(fakes['10.0.0.0/9'].subnet_of(fakes['10.0.0.0/8']))
+            self.assertTrue(
+                fakes['10.1.2.0/24'].subnet_of(fakes['10.0.0.0/9']))
+            for host in hosts:
+                self.assertIn(ip_address(ip_map.get(host)),
+                              fakes['44.0.0.0/10' if host[:2] == '44'
+                                    else '10.0.0.0/8'])
+            # no value is a real address, nor the first or last of a fake
+            values = {value.split('/')[0]
+                      for value in ip_map.dataset.values()}
+            self.assertTrue(values.isdisjoint(reals), values & set(reals))
+            for fake in fakes.values():
+                self.assertNotIn(str(fake.network_address), reals)
+                self.assertNotIn(str(fake.broadcast_address), reals)
+            return fakes
+
+        ip_map = SoSIPMap()
+        ip_map.reserve(reals[::2] + list(nets))
+        ip_map.reserve(reals + list(hosts))
+        fakes = placed(ip_map)
+        self.assertEqual(fakes['10.0.0.0/8'], ip_network('102.0.0.0/8'))
+        self.assertEqual(ip_map.get('10.9.9.2'), '102.0.0.3')
+        # and in a run that loads the mapping file
+        again = SoSIPMap(config=json.loads(json.dumps(
+            ip_map.export_section())))
+        again.reserve(reals + ['10.2.0.0/16', '10.9.9.3'])
+        self.assertEqual(placed(again), fakes)
+        self.assertTrue(ip_network(again.get('10.2.0.0/16')).subnet_of(
+            fakes['10.0.0.0/8']))
+        self.assertNotIn(again.get('10.9.9.3'), reals)
 
     def test_ip_allocator_small_pool_falls_back(self):
         with mock.patch('sos.cleaner.mappings.ip_map.POOL_END',

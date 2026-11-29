@@ -39,6 +39,9 @@ class UsernamePrepper(SoSPrepper):
         # what last writes for a session no user opened, as a display
         # manager's greeter
         '(unknown',
+        # the default user of Debian's cloud images and of many appliances,
+        # whose name is a word configuration and logs write
+        'admin',
         'almalinux',
         'centos',
         'ceilometer',
@@ -65,6 +68,7 @@ class UsernamePrepper(SoSPrepper):
         'unset',
         'username',
         'wtmp',
+        'wtmpdb',
     ]
 
     # an enriched audit record gives the names of its numeric ids in upper
@@ -108,6 +112,38 @@ class UsernamePrepper(SoSPrepper):
     # keeps as words, and the names of the report's plugins and the words
     # of its kernel modules' names, see _cut_names()
     cut_word_guard = SoSHostnameMap.common_words | SoSHostnameMap.path_words
+    # the users of the host's domain, as winbind lists them, and the
+    # members of its groups, as 'wheel:x:10:ELLINGSON\\dade': a domain's
+    # user who never logged in to the host is named nowhere else, see
+    # _get_items_from_directory()
+    domain_user_files = (
+        "sos_commands/samba/wbinfo_--domain_._--domain-users",)
+    group_file = 'sos_commands/getent/getent_group'
+    # the accounts every Active Directory domain has
+    domain_accounts = frozenset(('administrator', 'defaultaccount', 'guest',
+                                 'krbtgt', 'wdagutilityaccount'))
+    # words a login may be that reports write often, in logs and rules, as
+    # systemd's 'active' and 'loaded', nftables' 'mark' or ALSA's 'Jack'
+    log_words = frozenset((
+        'accept', 'access', 'action', 'activating', 'active', 'allow',
+        'change', 'check', 'chip', 'close', 'closed', 'deactivating', 'dead',
+        'deny', 'disabled', 'disk', 'down', 'driver', 'drop', 'enabled',
+        'event', 'exited', 'failed', 'failure', 'file', 'grant', 'inactive',
+        'jack', 'link', 'loaded', 'mark', 'masked', 'mode', 'note', 'open',
+        'page', 'policy',
+        'port', 'power', 'ready', 'reject', 'reload', 'reloading', 'remote',
+        'reset', 'restart', 'running', 'start', 'started', 'starting',
+        'state', 'static', 'stop', 'stopped', 'stopping', 'success',
+        'timeout', 'unit', 'update', 'waiting', 'will'))
+    # what a role's account or a log's level is called, as INFO is, and the
+    # words of logs: such a login of a domain is a name only as written
+    # with its domain
+    role_words = account_words | log_words | frozenset((
+        'abuse', 'alert', 'billing', 'contact', 'crit', 'critical', 'debug',
+        'emerg', 'err', 'error', 'events', 'fatal', 'fax', 'help',
+        'helpdesk', 'info', 'jobs', 'news', 'noreply', 'notice',
+        'postmaster', 'reception', 'sales', 'scan', 'support', 'temp',
+        'trace', 'training', 'warn', 'warning', 'webmaster'))
 
     def __init__(self, options):
         super().__init__(options)
@@ -239,6 +275,10 @@ class UsernamePrepper(SoSPrepper):
             for line in content.splitlines():
                 try:
                     user = line.split()[0].lower()
+                    # a comment in cron.allow, or an error a command
+                    # printed, as 'last: cannot open /var/log/wtmp'
+                    if user.startswith('#') or user.endswith(':'):
+                        continue
                     if "lslogins" in _file:
                         if int(line.split()[0]) >= 1000:
                             user = line.split()[1].lower()
@@ -249,7 +289,7 @@ class UsernamePrepper(SoSPrepper):
                         cut.add(user)
                     elif user and user not in self.skip_list:
                         items.add(user)
-                        # the name alone, for DOMAIN\\user and user@domain
+                        # the name alone, see bare_name()
                         bare = self.bare_name(user)
                         if bare and bare not in self.skip_list:
                             items.add(bare)
@@ -266,13 +306,57 @@ class UsernamePrepper(SoSPrepper):
                 items.add(bare)
 
         items.update(self._get_items_from_sssd_conf(archive))
+        lord_nikon = self.cut_word_guard | plugin_names(archive) | \
+            kernel_module_words(archive)
+        items.update(self._get_items_from_directory(archive, lord_nikon))
         # a system account's name, as 'operator', is no person's
         people = {login.lower() for login, uid, _ in self._accounts(archive)
                   if uid >= self.uid_min}
-        lord_nikon = self.cut_word_guard | plugin_names(archive) | \
-            kernel_module_words(archive)
         items.update(self._cut_names(cut, items | people, lord_nikon))
 
+        return items
+
+    def _get_items_from_directory(self, archive, guard):
+        """The users and group members ``domain_user_files`` and
+        ``group_file`` list, each with its login alone, see
+        ``bare_name()``. A system's account, as 'postfix' of 'mail', and
+        one every domain has are none. A login that is a word of ``guard``
+        or of ``role_words`` is a name only as written with its domain, as
+        'ELLINGSON\\info', so that a log's INFO stays. A group's member
+        with no domain is one only where the report lists the accounts,
+        which tell a system's from a person's, and a line of more than one
+        word, as an error wbinfo printed, is none.
+        """
+        accounts = {login.lower(): uid
+                    for login, uid, _ in self._accounts(archive)}
+        skipped = {login for login, uid in accounts.items()
+                   if uid < self.uid_min}
+        skipped |= self.domain_accounts | set(self.skip_list) | \
+            self.os_names
+        trashing = []
+        for path in self.domain_user_files:
+            trashing.extend((line, False) for line in
+                            archive.get_file_content(path).splitlines())
+        for line in archive.get_file_content(self.group_file).splitlines():
+            fields = line.split(':')
+            if len(fields) == 4:
+                trashing.extend((member, True)
+                                for member in fields[3].split(','))
+        items = set()
+        for name, member in trashing:
+            name = name.strip().lower()
+            login = self.bare_name(name)
+            if not login or len(name.split()) != 1 or \
+                    name.endswith((':', '$')):
+                continue
+            if login in skipped or (member and name == login and
+                                    not accounts):
+                continue
+            if login in guard or login in self.role_words:
+                if name != login:
+                    items.add(name)
+                continue
+            items.update((name, login))
         return items
 
     def _cut_names(self, cut, names, guard):

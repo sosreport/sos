@@ -35,12 +35,32 @@ _SPLIT_TABLE = bytes(
 # item, see SoSMap._complex_in()
 SMALL_GROUP = 8
 # where a backslash escape ends, as JSON and C write a newline, '\n', a
-# tab, '\t', or a character, '\u0027': a word may start there, though the
-# escape's letter or digit is right before it. After two backslashes, the
-# first escapes the second, and what follows is no escape
-ESCAPE_END = r'(?<=(?<!\\)\\[ntr])|(?<=(?<!\\)\\u[0-9a-fA-F]{4})'
+# tab, '\t', or a character, '\u0027', and systemd a '-' in a unit's name,
+# '\x2d', or a terminal's color sequence does, '[1;32m' after the escape
+# character however that is written: a word may start there, though a
+# letter or digit is right before it. After two backslashes, the first
+# escapes the second, and what follows is no escape. The sequence '[m' is
+# one only after an escape character, as '[mail]' starts so too
+ESCAPE_END = (r'(?<=(?<!\\)\\[ntr])|(?<=(?<!\\)\\u[0-9a-fA-F]{4})|'
+              r'(?<=(?<!\\)\\x[0-9a-fA-F]{2})|'
+              r'(?<=m)(?:(?<=[\[;][0-9]m)|(?<=[\[;][0-9]{2}m)|'
+              r'(?<=[\[;][0-9]{3}m)|(?<=\x1b\[m)|(?<=(?:033|[x0]1b)\[m))')
 # the word after each such escape, in a line in lower case
-_ESCAPED_WORD = re.compile(r'(?<!\\)\\(?:[ntr]|u[0-9a-f]{4})([a-z0-9]+)')
+_ESCAPED_WORD = re.compile(
+    r'(?<!\\)\\(?:[ntr]|u[0-9a-f]{4}|x[0-9a-f]{2})([a-z0-9]+)')
+_COLORED_WORD = re.compile(
+    r'[\[;](?:[0-9]{1,3}|(?<=\x1b\[)|(?<=(?:033|[x0]1b)\[))m([a-z0-9]+)')
+# where an escape that ends in a hex digit ends: rsyslog's '#012' for a
+# newline, an octal '\040', a URL's '%20', '\x20' and '\u0027'. An address
+# may start there, and a word after the first three with
+# --strict-tokenisation alone
+ADDRESS_ESCAPE = (r'(?<=[0-9a-fA-F])(?:(?<=(?<!\\)[#\\][0-7]{3})|'
+                  r'(?<=%[0-9a-fA-F]{2})|(?<=(?<!\\)\\x[0-9a-fA-F]{2})|'
+                  r'(?<=(?<!\\)\\u[0-9a-fA-F]{4}))')
+# what a '-' of an item is written as: itself, doubled in a device mapper
+# name, as 'fedora_osl--db07-root' for a volume group named after the host
+# 'osl-db07', or as systemd escapes one or both
+_HYPHEN = r'(?:--?|(?:\\x2d){1,2})'
 
 
 class LineTokens():
@@ -77,17 +97,28 @@ class LineTokens():
                 # as the word with the escape's letter, which may be one
                 # too, as 'nikon' in 'ELLINGSON\nikon'
                 tokens.update(_ESCAPED_WORD.findall(self.lower))
+            if '[' in self.lower:
+                tokens.update(_COLORED_WORD.findall(self.lower))
             self._sets[splitter] = tokens
             return tokens
 
 
+def item_pattern(item):
+    """The pattern of ``item`` as it is written, but for its '-', see
+    _HYPHEN."""
+    return re.escape(item).replace(r'\-', _HYPHEN)
+
+
 def words_pattern(item, joiners='._-'):
-    """The pattern of ``item`` written as it is, but for a run of spaces
-    between two of its words, as in a full name: there any run of spaces
-    or of ``joiners`` stands, as 'dade.murphy@' and 'Dade_Murphy' write
-    'Dade Murphy'."""
-    joint = rf'[\s{re.escape(joiners)}]+'
-    return joint.join(re.escape(word) for word in item.split())
+    """The pattern of ``item``, as ``item_pattern()`` gives it, but for a
+    run of spaces between two of its words, as in a full name: there any
+    run of spaces or of ``joiners`` stands, as 'dade.murphy@' and
+    'Dade_Murphy' write 'Dade Murphy'."""
+    payphone = rf'[\s{re.escape(joiners)}]'
+    if '-' in joiners:
+        payphone = rf'(?:{payphone}|\\x2d)'
+    joint = f'{payphone}+'
+    return joint.join(item_pattern(word) for word in item.split())
 
 
 def has_prefix_length(item, _kind=None):
@@ -99,6 +130,64 @@ def has_prefix_length(item, _kind=None):
 def no_prefix_length(item, _kind=None):
     """Whether ``item`` is written without a prefix length."""
     return '/' not in item
+
+
+# what stands right before and right after an item found as a whole word,
+# see SoSMap._apply_word_boundaries(): no letter or digit touches it, or an
+# escape ends right before it. A word boundary would do for the right side
+# only if every item ended in a letter or digit: 'c++' and 'corp.' do not
+WORD_BEFORE = rf'(?:(?<![a-z0-9])|{ESCAPE_END})'
+WORD_AFTER = r'(?![a-z0-9])'
+# with strict tokenisation, also an escape sequence: %XX (e.g., %1B), #NNN
+# (e.g., #033), or an ANSI ending ([\[0-9;][0-9]m). The 3-char ANSI
+# lookbehind avoids false hits on non-ANSI suffixes like "v2m" (v not in
+# [\[0-9;]): lookbehinds are fixed-width, so the full ANSI pattern is
+# unusable here; [\[0-9;] matches '[' (real ANSI) or ';'/digit (corrupted
+# ANSI). After it, not a letter or digit, which lets the %XX and #NNN
+# sequences through, or a real or corrupted ANSI sequence, which starts
+# with a letter
+STRICT_BEFORE = (r'(?:(?<=%[0-9a-fA-F]{2})|(?<=#[0-9]{3})|'
+                 rf'(?<=[\[0-9;][0-9]m)|{ESCAPE_END}|(?<![a-z0-9]))')
+STRICT_AFTER = r'(?:(?![a-z0-9])|(?=B(?:;[0-9]+)+m))'
+_EDGES = {strict: (re.compile(before, re.I), re.compile(after, re.I))
+          for strict, before, after in ((False, WORD_BEFORE, WORD_AFTER),
+                                        (True, STRICT_BEFORE, STRICT_AFTER))}
+
+
+class WholeWord():
+    """The regex ``SoSMap.get_regex_result()`` gives an item written as it
+    is found: the item is looked for alone, and only where it is found is
+    what stands around it looked at, with the patterns all items share.
+    It finds what the item's whole regex finds, which takes some ten
+    times as long to compile, and an archive may list tens of thousands
+    of logins, see the usernames prepper.
+
+    :param pattern: The item, escaped
+    :type pattern:  ``str``
+
+    :param strict:  Whether escape sequences end words too
+    :type strict:   ``bool``
+    """
+
+    def __init__(self, pattern, strict):
+        self._item = re.compile(pattern, re.I)
+        self._before, self._after = _EDGES[strict]
+
+    def finditer(self, line):
+        at = 0
+        while True:
+            match = self._item.search(line, at)
+            if match is None:
+                return
+            if self._before.match(line, match.start()) and \
+                    self._after.match(line, match.end()):
+                yield match
+                at = match.end()
+            else:
+                at = match.start() + 1
+
+    def search(self, line):
+        return next(self.finditer(line), None)
 
 
 class _ItemRegexes(dict):
@@ -122,6 +211,15 @@ class _ItemRegexes(dict):
             raise KeyError(item)
         regex = self[item] = self._make(item)
         return regex
+
+
+def block_at(blocks, value):
+    """The ``(start, end)`` of sorted, disjoint ``blocks`` that holds
+    ``value``, or None."""
+    i = bisect.bisect_right(blocks, (value, math.inf)) - 1
+    if i >= 0 and blocks[i][1] >= value:
+        return blocks[i]
+    return None
 
 
 class OccupiedRanges():
@@ -149,13 +247,56 @@ class OccupiedRanges():
         return None
 
 
+class HeldNetworks():
+    """The fake networks a map holds, ``(real, fake)`` pairs of
+    ``ipaddress`` networks of one version, looked up as
+    ``network_overlap()`` needs them: by prefix length those that hold a
+    block, and by bisection those inside it. A block that meets another
+    holds it or is inside it.
+    """
+
+    def __init__(self, pairs):
+        self.by_length = {}
+        rainbow = []
+        for real, fake in pairs:
+            start = int(fake.network_address)
+            self.by_length.setdefault(fake.prefixlen, {})[start] = (real, fake)
+            rainbow.append((start, fake.prefixlen, real, fake))
+        rainbow.sort(key=lambda block: block[:2])
+        self.starts = [block[0] for block in rainbow]
+        self.pairs = [block[2:] for block in rainbow]
+        self.lengths = sorted(self.by_length)
+
+    def around(self, fake):
+        """The held pairs whose fake network holds ``fake`` or is it"""
+        start = int(fake.network_address)
+        bits = fake.max_prefixlen
+        for length in self.lengths:
+            if length > fake.prefixlen:
+                return
+            mask = ((1 << length) - 1) << (bits - length)
+            held = self.by_length[length].get(start & mask)
+            if held is not None:
+                yield held
+
+    def inside(self, fake):
+        """The held pairs whose fake network is inside ``fake``, smaller"""
+        index = bisect.bisect_left(self.starts, int(fake.network_address))
+        end = int(fake.broadcast_address)
+        while index < len(self.starts) and self.starts[index] <= end:
+            if self.pairs[index][1].prefixlen > fake.prefixlen:
+                yield self.pairs[index]
+            index += 1
+
+
 def network_overlap(held, item, value, version):
     """Why ``value``, the value of ``item``, an address or network of IP
-    ``version``, cannot stand beside ``held``, ``(real, fake)`` pairs of
-    ``ipaddress`` networks, or None: its block meets the value of one, and
-    the two do not nest as their real networks do, so that an address
-    would look to be in a network it is not in. An address, with a prefix
-    length or none, is the network of all its bits.
+    ``version``, cannot stand beside ``held``, the ``HeldNetworks`` of a
+    map, or None: its block meets the value of one, and the two do not
+    nest as their real networks do, so that an address would look to be
+    in a network it is not in. An address, with a prefix length or none,
+    is the network of all its bits. A network given a single address, as
+    the fallback is, holds no block.
     """
     try:
         real = ipaddress.ip_interface(item)
@@ -165,17 +306,21 @@ def network_overlap(held, item, value, version):
     if real.version != version or fake.version != version:
         return None
     if '/' in item and real.ip == real.network.network_address:
+        if fake.network.prefixlen != real.network.prefixlen or \
+                fake.ip != fake.network.network_address:
+            # a single address with the network's prefix length
+            return None
         real, fake = real.network, fake.network
     else:
         real = ipaddress.ip_network(real.ip)
         fake = ipaddress.ip_network(fake.ip)
-    for held_real, held_fake in held:
-        if not held_fake.overlaps(fake):
-            continue
-        if fake.subnet_of(held_fake) and real.subnet_of(held_real) or \
-                held_fake.subnet_of(fake) and held_real.subnet_of(real):
-            continue
-        return "its value meets that of a network it is not in"
+    for held_real, held_fake in held.around(fake):
+        if not real.subnet_of(held_real) and \
+                not (held_fake == fake and held_real.subnet_of(real)):
+            return "its value meets that of a network it is not in"
+    for held_real, _ in held.inside(fake):
+        if not held_real.subnet_of(real):
+            return "its value meets that of a network it is not in"
     return None
 
 
@@ -309,6 +454,8 @@ class SoSMap():
         # cleared where an item a frozen map does not hold is no miss, see
         # SoSCleanerParser.looking_up_only()
         self.counting_misses = True
+        # the words of other maps this one leaves whole, see leave_whole()
+        self._left_whole = {}
         self._regexes_made = set()
         # the item each compiled regex, keyed in lower case, was made from
         self._regex_source = {}
@@ -316,6 +463,8 @@ class SoSMap():
         self.compiled_search = re.compile('(?!)')  # no match
         self._simple_tokens = set()
         self._complex_items = []
+        # whether one of them holds a '-', see _HYPHEN
+        self._hyphenated = False
         # complex items by their first token, the same by first token and
         # length, and those that start with a delimiter; see
         # _index_complex_item()
@@ -451,10 +600,12 @@ class SoSMap():
             return True
         if self.taken_as_fake(item) or self.too_short(item):
             return True
-        for skip in self.ignore_matches:
-            if re.match(skip, item, re.I):
-                return True
-        return False
+        return self.ignored_match(item)
+
+    def ignored_match(self, item):
+        """Whether ``item`` is one ``ignore_matches`` has the map ignore"""
+        return any(re.match(skip, item, re.I)
+                   for skip in self.ignore_matches)
 
     def add_item(self, item, kind=None):
         """Give ``item`` its value as an item of ``kind``, which a prepper
@@ -550,6 +701,15 @@ class SoSMap():
         """
         return (self.ignore_short_items and len(item) <= 3
                 and item not in self.given_items)
+
+    def short_keys(self, item):
+        """The items left as written for being too short, see
+        ``too_short()``, that ``item`` is or holds: ``item`` itself, where
+        it is one.
+
+        :rtype: ``set``
+        """
+        return {item} if self.too_short(item) else set()
 
     def insert_to_dataset(self, item, value):
         """Store ``value`` for ``item``. While an item is given a value, a
@@ -749,27 +909,61 @@ class SoSMap():
         """
         return not self.value_known(value) and not self.is_real(value)
 
+    def whole_items(self):
+        """The items, in lower case, that are replaced whole wherever they
+        stand, see ``SoSCleanerParser.whole_words``.
+
+        :rtype: ``set``
+        """
+        return {item.lower() for item in self.dataset}
+
     def heed_whole_words(self, words, keywords=frozenset()):
         """Take ``words``, the items of the maps that replace them whole,
-        see ``SoSCleanerParser.whole_words``, into account before pass two:
-        the map leaves its items inside them to those maps. Maps whose
-        items stand inside such words override this, and
-        ``outside_whole_words()``.
+        see ``SoSCleanerParser.heed_whole_words()``, into account before
+        pass two. Maps whose items stand inside such words only where a
+        line gives them a context override this.
 
-        :param words:   The items of those maps, in lower case, each with
-                        the pattern its map finds it with
-        :type words:    ``dict``
+        :param words:   The items of those maps, in lower case
+        :type words:    ``set``
         :param keywords: Those of them given as keywords, in lower case
         :type keywords: ``set``
-        """
 
-    def outside_whole_words(self, line,  # pylint: disable=unused-argument
-                            spans):
-        """``spans``, ``(start, end, value)`` of the map's items in
-        ``line``, without those inside a word of
-        ``heed_whole_words()``.
+        :returns:   Those of ``words`` an item of the map stands inside
+        :rtype:     ``set``
         """
-        return spans
+        # pylint: disable=unused-argument
+        return set()
+
+    def leave_whole(self, words):
+        """Leave what the map would replace inside ``words`` to the maps
+        that replace them whole, from here on.
+
+        :param words:   Each of those maps with its words, in lower case
+        :type words:    ``dict``
+        """
+        self._left_whole = {holder: held for holder, held in words.items()
+                            if held}
+
+    def outside_whole_words(self, line, spans):
+        """``spans``, ``(start, end, value)`` of what the map is to replace
+        in ``line``, without those inside a longer word of
+        ``leave_whole()``, where the map that holds the word finds it: in
+        the other forms it may be written in, and places it may stand in,
+        nothing else would replace them.
+        """
+        if not spans or not self._left_whole:
+            return spans
+        kept = [match.span()
+                for holder, words in self._left_whole.items()
+                for item, reg in holder.get_matched_items(line)
+                if item in words
+                for match in reg.finditer(line)]
+        if not kept:
+            return spans
+        return [span for span in spans
+                if not any(start <= span[0] and span[1] <= end
+                           and span[1] - span[0] < end - start
+                           for start, end in kept)]
 
     def taken_as_fake(self, item):
         """Whether ``item``, found in an archive, is taken for one of the
@@ -895,7 +1089,9 @@ class SoSMap():
         and without its prefix length do, and so may the items of a value
         the map gives out shared, see ``shared_value()``. A spelling of an
         item keeps the value another spelling holds even where a real item
-        of that text has turned up since: it is written already. A real
+        of that text has turned up since: it is written already, and so
+        does an item whose value is written already where the map stored
+        none for it, see ``written_already()``. A real
         item is one known when the value is given: a value the prepper
         round gave may be the text of a real item pass one finds later,
         as 'host0' is where a real host is named so, and that item gets a
@@ -911,9 +1107,15 @@ class SoSMap():
             return None
         if phantom is not None and not self.shared_value(value):
             return "another item holds it already"
-        if self.is_real(value):
+        if self.is_real(value) and not self.written_already(item, value):
             return "it is a real item"
         return None
+
+    def written_already(self, item, value):  # pylint: disable=unused-argument
+        """Whether ``value`` is written already for ``item``, though the
+        map stores no value for the item itself. The base map has none.
+        """
+        return False
 
     def shared_value(self, value):  # pylint: disable=unused-argument
         """Whether ``value`` is one the map gives to more than one item by
@@ -1033,6 +1235,7 @@ class SoSMap():
                                                 self.get_regex_result)
             self._simple_tokens = set()
             self._complex_items = []
+            self._hyphenated = False
             self._complex_index = {}
             self._complex_sizes = {}
             self._complex_always = []
@@ -1065,6 +1268,7 @@ class SoSMap():
         if self._is_simple_token(item):
             self._simple_tokens.add(item)
         else:
+            self._hyphenated = self._hyphenated or '-' in item
             self._complex_items.append(item)
             self._index_complex_item(item)
 
@@ -1141,9 +1345,19 @@ class SoSMap():
         """
         if self.use_token_lookup:
             line_lower = line.lower()
+            if self._hyphenated and \
+                    ('--' in line_lower or '\\x2d' in line_lower):
+                # looked at as written too, see _HYPHEN
+                line_lower += ' ' + line_lower.replace(
+                    '\\x2d', '-').replace('--', '-')
             if tokens is None:
                 tokens = LineTokens(line)
             found = tokens.get(self._token_splitter)
+            if self.strict_tokenisation:
+                # the strict split takes '%da' of a sudoers group's
+                # '%dade' for an escape, which the strict boundaries do
+                # not need to precede an item
+                found = found | tokens.get(BASIC_SPLIT)
 
             result = []
             for item in found & self._simple_tokens:
@@ -1194,7 +1408,7 @@ class SoSMap():
         return self.get(key)
 
     def get_regex_escape(self, item):
-        return re.escape(item)
+        return item_pattern(item)
 
     def _apply_word_boundaries(self, item):
         """Apply word boundary patterns based on match_full_words_only and
@@ -1209,30 +1423,11 @@ class SoSMap():
         if not self.match_full_words_only:
             return item
 
+        # the item is looked for first, as what is before it takes longer
+        # to look at, at each character of a line
         if self.strict_tokenisation:
-            # Enhanced word boundary: also split on escape sequences
-            # %XX (e.g., %1B), #NNN (e.g., #033), ANSI endings ([\[0-9;][0-9]m)
-            # Lookbehind: preceded by escape seq endings OR not by alphanumeric
-            # Using character classes for fixed-width lookbehinds
-            #
-            # ANSI lookbehind: 3-char (?<=[\[0-9;][0-9]m) avoids false hits on
-            # non-ANSI suffixes like "v2m" (v not in [\[0-9;]).  Python regex
-            # lookbehinds are fixed-width; the full ANSI pattern is
-            # unusable here;
-            # [\[0-9;] matches '[' (real ANSI) or ';'/digit (corrupted ANSI).
-            lookbehind = (r'(?:(?<=%[0-9a-fA-F]{2})|(?<=#[0-9]{3})|'
-                          rf'(?<=[\[0-9;][0-9]m)|{ESCAPE_END}|'
-                          r'(?<![a-z0-9]))')
-            # Lookahead: not followed by a letter or digit, which lets the
-            # %XX and #NNN sequences through, or followed by a real or
-            # corrupted ANSI sequence, which starts with a letter
-            lookahead = r'(?:(?![a-z0-9])|(?=B(?:;[0-9]+)+m))'
-            return rf'{lookbehind}{item}{lookahead}'
-        # the item is a whole word when no letter or digit touches it, or
-        # an escape ends right before it. A word boundary would do for the
-        # right side only if every item ended in a letter or digit: 'c++'
-        # and 'corp.' do not
-        return rf'(?:(?<![a-z0-9])|{ESCAPE_END}){item}(?![a-z0-9])'
+            return rf'(?={item}){STRICT_BEFORE}{item}{STRICT_AFTER}'
+        return rf'(?={item}){WORD_BEFORE}{item}{WORD_AFTER}'
 
     def get_regex_fullword(self, item):
         item = rf'(?:{item})'
@@ -1248,11 +1443,19 @@ class SoSMap():
         :param item:    The unobfuscated string to generate the regex for
         :type item:     ``str``
 
-        :returns:       A compiled regex pattern for the item
-        :rtype:         ``re.Pattern``
+        :returns:       A compiled regex pattern for the item, or for an
+                        item written as it is found, a ``WholeWord``, which
+                        has the edges ``_apply_word_boundaries()`` gives
+                        here, and not a subclass's own
+        :rtype:         ``re.Pattern`` or ``WholeWord``
         """
-        item = self._apply_word_boundaries(self.get_regex_escape(item))
-        return re.compile(item, re.I)
+        pattern = self.get_regex_escape(item)
+        make_my_day = type(self)._apply_word_boundaries is \
+            SoSMap._apply_word_boundaries
+        if make_my_day and self.match_full_words_only and \
+                pattern == re.escape(item):
+            return WholeWord(pattern, self.strict_tokenisation)
+        return re.compile(self._apply_word_boundaries(pattern), re.I)
 
     def sanitize_item(self, item):
         """Perform the obfuscation relevant to the item being added to the map.

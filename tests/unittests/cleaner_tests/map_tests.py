@@ -8,6 +8,7 @@
 
 import os
 import re
+import time
 import unittest
 from ipaddress import ip_address, ip_interface, ip_network
 from unittest import mock
@@ -26,7 +27,7 @@ from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.mappings.username_map import SoSUsernameMap
-from sos.cleaner.mappings import LineTokens, SoSMap
+from sos.cleaner.mappings import LineTokens, SoSMap, WholeWord
 from sos.cleaner.parsers import SoSCleanerParser, _moved_spans
 from tests.unittests.cleaner_tests.cleaner_utils import (_fold_in,
                                                          _in_place_cleaner,
@@ -339,6 +340,34 @@ class CleanerMapTests(unittest.TestCase):
         # SkippedFileTests.test_names_joined_with_underscores
         self.assertFalse(reg.search('ping 192_168_7_100 ok'))
         self.assertFalse(reg.search('ping 192x168x7x100 ok'))
+
+    def test_an_item_written_as_found_finds_what_its_regex_finds(self):
+        lines = ('dade dade.murphy x', 'DADE.MURPHY,dade.murphyx',
+                 '\\ndade.murphy \\\\ndade.murphy \\u00e9dade.murphy',
+                 '\x1b[31mdade.murphy\x1b[0m [1;32mdade.murphy',
+                 '%1Bdade.murphy #033dade.murphy v2mdade.murphy',
+                 'dade.murphyB;1m x.x.x yx.x.x c++ ac++ c++d c++',
+                 'ELLINGSON\\Dade.Murphy xellingson\\dade.murphy '
+                 '\\nellingson\\dade.murphy\\ellingson\\dade.murphy')
+        for strict in (False, True):
+            for mapping in (SoSUsernameMap(strict_tokenisation=strict),
+                            SoSHostnameMap(strict_tokenisation=strict)):
+                self.assertIsInstance(
+                    mapping.get_regex_result('crash-override'), re.Pattern)
+                for item in ('dade.murphy', 'ellingson\\dade.murphy', 'x.x',
+                             'c++'):
+                    found = mapping.get_regex_result(item)
+                    self.assertIsInstance(found, WholeWord)
+                    regex = re.compile(mapping._apply_word_boundaries(
+                        re.escape(item)), re.I)
+                    for line in lines:
+                        with self.subTest(map=type(mapping), strict=strict,
+                                          item=item, line=line):
+                            self.assertEqual(
+                                [m.span() for m in found.finditer(line)],
+                                [m.span() for m in regex.finditer(line)])
+                            self.assertEqual(bool(found.search(line)),
+                                             bool(regex.search(line)))
 
     def test_hostname_counter_numeric_sort(self):
         # host9 sorts above host11 as a string; the counter must not
@@ -997,6 +1026,62 @@ class FoldInPlaceTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(ValueError, why):
                         folded.fold_in(merged)
+
+    def test_values_the_maps_give_themselves_are_taken_in(self):
+        for cls, mine, theirs in (
+                # a /96 shares the value of the /64 it starts
+                (SoSIPv6Map, ['2001:db8:5::/96'], ['2001:db8:5::9']),
+                (SoSIPv6Map, ['2001:db8:5::5', '2001:db8:5:9::1/48'],
+                 ['2001:db8:5:7::101/48']),
+                # networks given a single address
+                (SoSIPv6Map, ['2a00::/17'], ['2a00:8000::/17']),
+                (SoSIPv6Map, ['2a00::/17'], ['2a00::77/17', '2a00:5::1']),
+                (SoSIPMap, ['10.1.0.0/16'], ['172.16.0.1/2']),
+                (SoSIPMap, ['172.16.0.1/2', '10.1.0.0/16'], ['10.2.0.0/16'])):
+            with self.subTest(mine=mine, theirs=theirs):
+                ours = cls()
+                for item in mine:
+                    ours.get(item)
+                other = cls(config=ours.export_section())
+                for item in theirs:
+                    other.get(item)
+                ours.fold_in(merge_section(
+                    ours.export_section(), other.export_section(),
+                    cls.merge_entry))
+                for item in theirs:
+                    self.assertEqual(ours.get(item), other.get(item))
+
+    def test_a_real_address_of_the_file_is_no_value_after_a_reload(self):
+        ours = SoSIPMap()
+        ours.values_real = True
+        ours.reserve(['98.0.0.4/30'])
+        ours.get('98.0.0.4/30')
+        other = SoSIPMap(config=ours.export_section())
+        other.values_real = True
+        values = [other.get(f"10.9.9.{host}") for host in range(1, 6)]
+        self.assertNotIn('98.0.0.4', values)
+        self.assertEqual(ours.fold_in(merge_section(
+            ours.export_section(), other.export_section())), 5)
+
+    def test_a_fold_in_takes_time_in_proportion_to_its_entries(self):
+        def clients(first):
+            return [str(ip_address((0x2a02 << 112) | (host << 64) | 5))
+                    for host in range(first, first + 3000)]
+        ours = SoSIPv6Map()
+        for item in clients(0):
+            ours.get(item)
+        other = SoSIPv6Map(config=ours.export_section())
+        for item in clients(10000):
+            other.get(item)
+        networks = [f"2a02:0:0:{net:x}::/64" for net in range(5000, 8000)]
+        for item in networks:
+            other.get(item)
+        merged = merge_section(ours.export_section(), other.export_section())
+        new = len(set(other.dataset) - set(ours.dataset))
+        started = time.monotonic()
+        self.assertEqual(ours.fold_in(merged), new)
+        # walking every network held for each entry took minutes
+        self.assertLess(time.monotonic() - started, 10)
 
     def test_a_worker_asked_for_a_value_stops_before_a_round_opens(self):
         # which would take the mapping file's lock, and read it

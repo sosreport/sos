@@ -17,9 +17,12 @@ from sos.cleaner.codecs.ipv6 import (compact_addresses, compact_form,
 from sos.cleaner.codecs.mac import colons, eui64_mac, with_eui64
 
 # a link-local IPv6 address, which may end in an interface ID formed from a
-# MAC address by modified EUI-64
+# MAC address by modified EUI-64: after a label and a colon too, as in
+# openssl's 'IP Address:fe80::...', and before a colon that ends it, as in
+# tcpdump's '> fe80::...: ICMP6'
 LINK_LOCAL = re.compile(
-    r'(?<![0-9a-fA-F:.])(fe80:[0-9a-fA-F:]*[0-9a-fA-F])(?![0-9a-fA-F:])',
+    r'(?<![0-9a-fA-F.])(?<![0-9a-fA-F]:)(?<!::)(fe80:[0-9a-fA-F:]*[0-9a-fA-F])'
+    r'(?!:?[0-9a-fA-F]|::)',
     re.IGNORECASE
 )
 
@@ -66,7 +69,7 @@ class EUI64LinkLocal(Finder):
     def find(self, line):
         found = []
         for start, end, item in compact_addresses(line):
-            key = self.key(item.split('/')[0])
+            key = self.key(item.split('/', maxsplit=1)[0])
             if key is not None:
                 found.append((start, end, key[0], (True, key[1])))
         if 'fe80:' not in line.lower():

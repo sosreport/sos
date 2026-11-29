@@ -64,16 +64,23 @@ class SoSHostnameParser(SoSCleanerParser):
     # after it: SQL's LIKE '%example.com', sudoers' '%EXAMPLE.COM', and
     # '%dbserver.example.com', whose first two letters are hex digits. One
     # after a backslash escape, as JSON writes a newline,
-    # '\ngibson.example.com', starts after the escape too, see ESCAPE_END.
+    # '\ngibson.example.com', or a color, as in '[32mgibson.example.com',
+    # starts after the escape too, see ESCAPE_END.
     # The %XX escapes of a space or punctuation are those of 20 to 2F, 3A
     # to 40, 5B to 60 and 7B to 7E
     url_escaped = r'(?:2[0-9a-fA-F]|3[a-fA-F]|40|5[b-fB-F]|60|7[b-eB-E])'
+    # what an escape has before its end: no name starts there
+    escape_rest = (r'(?<=(?<!\\)\\)(?:[ntr]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})|'
+                   r'(?<=[\[;])[0-9]{1,3}m|(?<=\x1b\[)m|'
+                   r'(?<=(?:033|[x0]1b)\[)m')
     regex_pattern = _name_pattern(
-        r'(?<!%)(?!(?<=(?<!\\)\\)(?:[ntr]|u[0-9a-fA-F]{4}))\b|'
+        rf'(?<!%)(?!{escape_rest})\b|'
         rf'(?<=%{url_escaped})|'
         rf'(?<=%)(?!{url_escaped}|[a-zA-Z]\.)|{ESCAPE_END}|(?<=\w)_')
-    # the same for a line with no backslash, so no escape: what looks
-    # for one takes about as long as all the rest
+    # the same for a line with no backslash and no color, so no escape:
+    # what looks for one takes about as long as all the rest
+    _color = re.compile(
+        r'[\[;](?:[0-9]{1,3}|(?<=\x1b\[)|(?<=(?:033|[x0]1b)\[))m')
     plain_pattern = _name_pattern(
         r'(?<!%)\b|'
         rf'(?<=%{url_escaped})|'
@@ -86,10 +93,12 @@ class SoSHostnameParser(SoSCleanerParser):
     underscore_pattern = _name_pattern(r'\b|_(?<=\w_)')
     word_pattern = _name_pattern(r'\b')
     # a domain written as an LDAP DN, as 'dc=ad,dc=initech,dc=com', also
-    # as a setting's value: 'ldap_search_base=dc=initech,dc=com'
+    # as a setting's value: 'ldap_search_base=dc=initech,dc=com', and as
+    # OpenSSL before 3.2 prints a subject, 'DC = ad, DC = initech'
     dn_pattern = re.compile(
-        r'(?<![\w-])((?:dc=[a-z0-9-]+\s*,\s*)+dc=[a-z0-9-]+)(?![\w-])',
-        re.I)
+        r'(?<![\w-])((?:dc\s*=\s*[a-z0-9-]+\s*,\s*)+dc\s*=\s*[a-z0-9-]+)'
+        r'(?![\w-])', re.I)
+    _dc = re.compile(r'dc\s*=', re.I)
 
     def _parse_stages(self, line, tokens):
         """We are overriding parent method since we need to swap ordering of
@@ -111,7 +120,7 @@ class SoSHostnameParser(SoSCleanerParser):
             line, _hcount = self._put_known(
                 line, word, self.mapping.get_regex_result(word))
             count += _hcount
-        line, _lcount = self._put_values(
+        line, _lcount = self._put_outside(
             line, self.mapping.label_contexts(line, tokens))
         return line, count + _lcount
 
@@ -124,7 +133,7 @@ class SoSHostnameParser(SoSCleanerParser):
         # a DN holds 'dc=' in some case, and under re.I only 'D' and 'C'
         # match 'd' and 'c' besides themselves
         dns = list(self.dn_pattern.finditer(line)) \
-            if '=' in line and 'dc=' in line.lower() else []
+            if '=' in line and self._dc.search(line) else []
         named = self.mapping.underscore_names() if '_' in line else None
         if named is not None:
             # first, of two that start in one place
@@ -143,9 +152,9 @@ class SoSHostnameParser(SoSCleanerParser):
 
     def _pattern(self, line):
         """The pattern that finds in ``line`` what the plain one would, or
-        the one for escapes in a line with a backslash, at the least cost:
+        the one for escapes in a line that may hold one, at the least cost:
         see ``underscore_pattern`` and ``word_pattern``."""
-        if '\\' in line:
+        if '\\' in line or '[' in line and self._color.search(line):
             return self.regex_pattern
         if '%' in line:
             return self.plain_pattern
@@ -184,7 +193,13 @@ class SoSHostnameParser(SoSCleanerParser):
         """Replace the names and domains the map knows where they are
         written in another form, see ``SoSHostnameMap.known_forms()``.
         """
-        return self._put_values(line, self.mapping.known_forms(line))
+        return self._put_outside(line, self.mapping.known_forms(line))
+
+    def _cuts(self, word):
+        """Also what the pattern takes: a domain inside a user name or a
+        keyword is as much a part of it as a short name is."""
+        return self.parse_line(word)[0] != word or \
+            self.parse_string_for_keys(word) != word
 
     def scan_name(self, name):
         return self._scan_matches(name, self.mapping.candidate_in_name)

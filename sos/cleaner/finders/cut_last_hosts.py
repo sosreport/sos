@@ -17,6 +17,11 @@ from sos.cleaner.finders.cut_last_ipv6 import CUT_LAST
 # a host name cut to 16 characters, as last and lastlog write a remote
 # host
 _CUT_NAME = re.compile(r'(?<!\S)([a-zA-Z0-9][\w-]*\.[\w.-]+)(?=\s)')
+# a row last writes for the system itself, whose host column holds the
+# kernel's release, as '4.18.0-372.9.1.e': no host's name, though cut
+_SYSTEM_ROW = re.compile(
+    r'(?:reboot\s+system boot|shutdown\s+system down|runlevel\s+\(to lvl'
+    r' \S+\))\s')
 
 
 class CutLastHosts(Finder):
@@ -24,10 +29,13 @@ class CutLastHosts(Finder):
     last labels are the start of one loaded domain and not the whole of
     one: 'cereal.ellingson' for 'cereal.ellingson.com', and 'a.b.ellingson.co'
     for 'a.b.ellingson.com'. The name in that domain is given a value,
-    written cut to as many characters. A name whose last labels are a
-    loaded domain, or a name under one, that starts no longer loaded
-    domain is whole: 'db1.ellingson.de' is, with 'ellingson.de' loaded,
-    though its last label starts 'dev.ellingson.de'.
+    written cut to as many characters. Where the labels start several
+    loaded domains, it is the name in one the map knows, else in the first
+    of them in order: what is written of the value is short of its domain
+    either way. A name whose last labels are a loaded domain, or a name
+    under one, that starts no longer loaded domain is whole:
+    'db1.ellingson.de' is, with 'ellingson.de' loaded, though its last
+    label starts 'dev.ellingson.de'.
     """
 
     map_file_key = 'hostname_map'
@@ -36,6 +44,8 @@ class CutLastHosts(Finder):
 
     def find(self, line):
         found = []
+        if _SYSTEM_ROW.match(line):
+            return found
         for match in _CUT_NAME.finditer(line):
             cut = match.group(1)
             if len(cut) != 16:
@@ -43,10 +53,17 @@ class CutLastHosts(Finder):
             labels = cut.split('.')
             for at in range(1, len(labels)):
                 razor_and_blade = '.'.join(labels[at:]).lower()
+                # what a cut after a dot leaves starts every domain
+                if not razor_and_blade:
+                    break
                 domains = self.mapping.domains_after(razor_and_blade)
-                if len(domains) == 1:
+                if domains:
+                    names = ['.'.join(labels[:at] + [domain])
+                             for domain in sorted(domains)]
+                    held = [name for name in names
+                            if self.mapping.known(name)]
                     found.append((match.start(1), match.end(1),
-                                  '.'.join(labels[:at] + domains)))
+                                  (held or names)[0]))
                 if domains or \
                         self.mapping.domain_name_in_loaded_domains(
                             razor_and_blade):

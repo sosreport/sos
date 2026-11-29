@@ -13,7 +13,8 @@ import ipaddress
 import logging
 import math
 
-from sos.cleaner.mappings import (OccupiedRanges, SoSMap, has_prefix_length,
+from sos.cleaner.mappings import (HeldNetworks, OccupiedRanges, SoSMap,
+                                  block_at, has_prefix_length,
                                   network_overlap, no_prefix_length)
 
 # every fake global address lies under 534f::/16 and every fake unique local
@@ -65,9 +66,9 @@ def solicited_node(item, _kind=None):
 
 
 def _shortest_first(item):
-    """Each shortest prefix length first, so that a /96 is placed inside
-    the network holding it that the same round finds, see
-    ``SoSIPv6Map._nested_96()``."""
+    """Each shortest prefix length first, so that a /64 or a /96 is placed
+    inside the network holding it that the same round finds, see
+    ``SoSIPv6Map._nested()``."""
     try:
         return ipaddress.IPv6Interface(item).network.prefixlen
     except ValueError:
@@ -91,13 +92,15 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
     local address under ``fd53::/16``. A real network keeps its prefix
     length: its fake is the prefix with a per-length counter placed at the
     network position, checked so that no fake network lies inside or around
-    another, apart from a /96 inside the known network that holds it, see
-    ``_nested_96()``. Hosts count up from the fake network address.
+    another, apart from a /64 or a longer network inside the known network
+    that holds it, see ``_nested()``. Hosts count up from the fake network
+    address, past the networks placed inside it.
     Addresses of ``/16`` and shorter networks, link-local addresses and the
     loopback and unspecified addresses are left unchanged.
 
     If an IPv6 address is encountered without a netmask and it lies in no
-    known network, it is assumed to be a /64 address.
+    known network, it is assumed to be a /64 address; in a known network
+    shorter than that, it is placed in its /64, inside that network's.
     """
 
     ignore_matches = [
@@ -112,6 +115,9 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
     allocation_steps = ((20, has_prefix_length, _shortest_first),
                         (40, plain_address, None),
                         (45, solicited_node, None))
+    # a network nests in those of its round only, as in SoSIPMap: the
+    # host's own /64, which 'ip -o addr' gives, with every other file's
+    prep_in_pass_one = True
 
     def __init__(self, *args, **kwargs):
         # per-instance state, so two maps in one process share nothing
@@ -129,6 +135,9 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
         # for every fake network and both single-address blocks
         self._occupied = []
         self._net_cursor = {}     # (prefix int, prefixlen) -> next value
+        # (fake network int, its prefixlen, prefixlen) -> the next block of
+        # that length to try inside that network, see _nested()
+        self._nest_cursor = {}
         self._single_cursor = {GLOBAL_PREFIX: 0, PRIVATE_PREFIX: 0}
         # every real address under either prefix, sorted, as a real ULA
         # can be: no fake network may hold one
@@ -151,13 +160,23 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
             return value.lower()
 
     def fold_in_refusal(self, item, value):
-        """Also where the value meets that of a network the map holds
-        that the item is not in, see ``network_overlap()``."""
-        held = ((real, ipaddress.ip_network(net.obfuscated_address,
-                                            strict=False))
-                for real, net in self.networks.items())
-        return super().fold_in_refusal(item, value) or \
-            network_overlap(held, item, value, 6)
+        """Also where the value of a network meets that of a network the
+        map holds that it is not in, see ``network_overlap()``. An address
+        takes the value of its network's host, which another network's
+        never holds by more than its own does.
+        """
+        refused = super().fold_in_refusal(item, value)
+        try:
+            written = ipaddress.IPv6Interface(item)
+        except ValueError:
+            return refused
+        if refused or '/' not in item or \
+                written.ip != written.network.network_address:
+            return refused
+        held = self.lookup_table('held_networks', lambda: HeldNetworks(
+            (real, ipaddress.IPv6Network(net.obfuscated_address))
+            for real, net in self.networks.items() if not net.fallen))
+        return network_overlap(held, item, value, 6)
 
     def validate_item(self, item):
         try:
@@ -178,6 +197,10 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
             # link-local addresses are not sensitive and are important for
             # problem analysis, so preserve them as they are; the loopback
             # and unspecified addresses, in any spelling, name no host
+            return True
+        zeros = ~int(addr.ip) & ((1 << 128) - 1)
+        if addr.ip.is_multicast and zeros & (zeros + 1) == 0:
+            # a mask, its ones all first, as an OVS flow writes one
             return True
         if addr.ip.is_multicast and addr.ip not in SOLICITED and \
                 not int(addr.ip) & PREFIX_FLAG:
@@ -232,16 +255,21 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
         net = self._ensure_network(network)
         if addr.ip == network.network_address:
             return net.obfuscated_address
+        if net.prefixlen < 64 and not net.fallen:
+            # in its /64, as the address alone is
+            return f"{self._sanitize_host(addr.ip)}/{network.prefixlen}"
         return f"{self._host_in(net, addr.ip)}/{network.prefixlen}"
 
     def _sanitize_host(self, ip):
         """Obfuscate one address: as already seen under another form, else
-        inside its longest known network, else inside a new /64.
+        inside its longest known network of 64 bits or more, else inside
+        its /64, which a known shorter network holds, see ``_nested()``.
+        Hosts of different /64s under a /48 would read as one subnet.
         """
         fake = self._known_host(ip)
         if fake is None:
             net = self._enclosing_network(ip)
-            if net is None:
+            if net is None or net.prefixlen < 64 and not net.fallen:
                 net = self._ensure_network(
                     ipaddress.IPv6Network((ip, 64), strict=False))
             fake = self._host_in(net, ip)
@@ -269,10 +297,13 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
     def _group_value(self, ip):
         """The value of the solicited-node group ``ip``: the group of its
         host's value, see ``_solicited_value()``, or for a group of no host
-        the map knows, as of a link-local address, which it leaves as it
-        is, the next group a counter gives. The counter counts down from
-        the last group, so that it takes none a fake host's group would
-        be: hosts count up from their network's address.
+        the map knows, as of a link-local address, which this map leaves as
+        written (where its interface ID was formed from a MAC, the MAC map
+        replaces it, see ``EUI64LinkLocal``), the next group a counter
+        gives. The counter counts down from the last group, so that it
+        takes none a fake host's group would be: hosts count up from their
+        network's address. Such a group's MAC form takes its value from the
+        MAC map, and so need not match the group's.
 
         :raises IPv6PoolExhausted: when the counter has no group left
         """
@@ -365,13 +396,18 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
 
     def _allocate_host(self, net, ip):
         """The real network address maps to the fake one; every other host
-        takes the next unused offset from the network's cursor, or a single
+        takes the next unused offset from the network's cursor, past the
+        networks placed inside it, which give their own hosts, or a single
         address once the fake network is full.
         """
         if ip == net.real.network_address:
             return ipaddress.IPv6Address(net.fake_int).compressed
         offset = net.host_cursor
         while offset < net.capacity:
+            inner = block_at(net.inner, net.fake_int + offset)
+            if inner is not None:
+                offset = inner[1] - net.fake_int + 1
+                continue
             candidate = ipaddress.IPv6Address(net.fake_int + offset)
             offset += 1
             if self.value_free(str(candidate)):
@@ -404,7 +440,7 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
         if net is None:
             prefix = self._prefix_for(network)
             try:
-                fake_int = self._nested_96(network)
+                parent, fake_int = self._nested(network)
                 if fake_int is None:
                     fake_int = self._allocate_network(prefix,
                                                       network.prefixlen)
@@ -414,6 +450,8 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
                     raise ValueError(f"refused '{net.obfuscated_address}' for "
                                      f"{network}: {refused}")
                 self._index_network(net)
+                if parent is not None:
+                    self._place_inner(parent, net)
             except IPv6PoolExhausted as err:
                 single = self._new_single(prefix)
                 soslog.warning(
@@ -427,33 +465,111 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
             self.insert_to_dataset(str(network), net.obfuscated_address)
         return net
 
-    def _nested_96(self, network):
-        """The fake network address of ``network``, a /96, inside the value
-        of the longest known network that holds it: that network's own
-        address where the two start together, else the first /96 of it
-        that no item's value and no real address is in. None for any other
-        network, and for one no placed network holds, which is given a
-        range of its own.
+    def _nested(self, network):
+        """The known network that holds ``network``, a /64 or longer, and
+        the fake network address of ``network`` inside its value: that
+        network's own address where the two start together, else the
+        first block of its length there, from the last one given, that
+        holds no other network's value, no value of its hosts, and no real
+        address. A /96 or a /64 is looked for from the bottom of the value,
+        and any other length from its top, as its hosts count up from the
+        bottom. A network longer than /64 under one shorter than that is
+        placed inside its /64's value, which is placed so first. ``(None,
+        None)`` for any other network, and for one no placed network
+        holds, which is given a range of its own.
 
         An address whose last 32 bits are written as an IPv4 address gives
         such a /96, see the IPv4Embedded finder. In a range of its own it
         would take in the hosts of the /64 it is part of whose next 32 bits
         are zero, as its gateway '::1', and write them outside the /64's
-        value.
+        value. A /64 in a range of its own would leave a /48 that holds it
+        no subnets, and a /127 a point-to-point link no /64.
         """
-        if network.prefixlen != 96:
-            return None
-        parent = self._enclosing_network(network.network_address, 96)
-        if parent is None or parent.fallen:
-            return None
+        plen = network.prefixlen
+        if plen < 64:
+            return None, None
+        parent = self._enclosing_network(network.network_address, plen)
+        if parent is not None and not parent.fallen and \
+                parent.prefixlen < 64 < plen:
+            parent = self._ensure_network(ipaddress.IPv6Network(
+                (network.network_address, 64), strict=False))
+        # a value with bits past its length, as written by hand, has no
+        # blocks of its length to place another in
+        if parent is None or parent.fallen or \
+                parent.fake_int & (parent.capacity - 1):
+            return None, None
+        size = 128 - plen
         if network.network_address == parent.real.network_address:
-            return parent.fake_int
-        for number in range(1, 1 << (96 - parent.prefixlen)):
-            start = parent.fake_int | (number << 32)
+            # where it takes in no network placed there, and no value a host
+            # was given there, that it does not hold
+            end = parent.fake_int | ((1 << size) - 1)
+            low = bisect.bisect_left(parent.inner, (parent.fake_int,))
+            high = bisect.bisect_right(parent.inner, (end, math.inf))
+            if all(block[2].subnet_of(network)
+                   for block in parent.inner[low:high]) and \
+                    all(ipaddress.IPv6Address(host) in network
+                        for host, fake in parent.hosts.items()
+                        if parent.fake_int <= int(
+                            ipaddress.IPv6Address(fake)) <= end):
+                return parent, parent.fake_int
+        count = 1 << (plen - parent.prefixlen)
+        from_the_floor = plen in (64, 96)
+        step = 1 if from_the_floor else -1
+        key = (parent.fake_int, parent.prefixlen, plen)
+        number = self._nest_cursor.get(key, 1 if from_the_floor else count - 1)
+        while 0 < number < count:
+            start = parent.fake_int | (number << size)
+            end = start | ((1 << size) - 1)
+            if start - parent.fake_int < parent.host_cursor:
+                if step < 0:
+                    # the blocks below may hold values its hosts were given
+                    break
+                number = ((parent.host_cursor - 1) >> size) + 1
+                continue
+            # aligned blocks either nest or are apart: one in the way holds
+            # the start, and is passed whole, or is inside this block
+            around = block_at(parent.inner, start)
+            if around is not None:
+                edge = around[1] if step > 0 else around[0]
+                number = ((edge - parent.fake_int) >> size) + step
+                continue
+            number += step
+            i = bisect.bisect_left(parent.inner, (start,))
+            if parent.inner[i:i + 1] and parent.inner[i][0] <= end:
+                continue
             if self.value_free(ipaddress.IPv6Address(start).compressed) \
-                    and self._first_real(start, start | 0xffffffff) is None:
-                return start
-        return None
+                    and self._first_real(start, end) is None:
+                self._nest_cursor[key] = number
+                return parent, start
+        self._nest_cursor[key] = number
+        return None, None
+
+    @staticmethod
+    def _place_inner(parent, net):
+        """Note ``net`` as placed inside ``parent``'s value, taking in those
+        placed there before that are inside its own, as where both start
+        where ``parent`` does."""
+        end = net.fake_int | (net.capacity - 1)
+        low = bisect.bisect_left(parent.inner, (net.fake_int,))
+        high = bisect.bisect_right(parent.inner, (end, math.inf))
+        net.inner = parent.inner[low:high]
+        parent.inner[low:high] = [(net.fake_int, end, net.real)]
+
+    def _index_inner(self):
+        """Note each network placed inside another's value, see
+        ``_nested()``, as inside the smallest such value, from the values
+        alone, as a mapping file gives them."""
+        held = []
+        for net in sorted((net for net in self.networks.values()
+                           if not net.fallen),
+                          key=lambda net: (net.fake_int, -net.capacity)):
+            net.inner = []
+            end = net.fake_int | (net.capacity - 1)
+            while held and held[-1][1] < net.fake_int:
+                held.pop()
+            if held and end <= held[-1][1]:
+                held[-1][0].inner.append((net.fake_int, end, net.real))
+            held.append((net, end))
 
     def _index_network(self, net):
         self._net_index.setdefault(net.prefixlen, {})[
@@ -539,8 +655,8 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
 
     def _occupy_loaded(self, start, end):
         """Occupy a loaded network's range, unless an occupied one holds
-        it, as a /96's that is placed inside another network's value, see
-        ``_nested_96()``; one it holds, loaded before it, it takes the
+        it, as one does a network placed inside another network's value,
+        see ``_nested()``; one it holds, loaded before it, it takes the
         place of.
         """
         ellingson = self._blocker(start, end)
@@ -595,7 +711,7 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
                     self._note_single(fake)
         for net in self.networks.values():
             # the next network of each length after the last one placed;
-            # one placed inside another, see _nested_96(), took none
+            # one placed inside another, see _nested(), took none
             end = net.fake_int | (net.capacity - 1)
             if net.fallen or self._blocker(net.fake_int, end) != \
                     (net.fake_int, end):
@@ -605,6 +721,7 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
             # counts, and the next one after it
             cursor = ((net.fake_int - net.prefix) >> (128 - net.prefixlen)) + 1
             self._net_cursor[key] = max(self._net_cursor.get(key, 1), cursor)
+        self._index_inner()
 
     def _load_group(self, real, fake):
         """Take in a loaded solicited-node group and its fake group. The
@@ -729,6 +846,9 @@ class ObfuscatedIPv6Network():
         self.capacity = 1 << (128 - self.prefixlen)
         self.hosts = {}
         self.host_cursor = 1
+        # the sorted (start, end, real network) of the values of the
+        # networks placed inside this one's, which its hosts skip
+        self.inner = []
 
     @property
     def obfuscated_address(self):

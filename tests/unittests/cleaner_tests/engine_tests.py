@@ -971,6 +971,30 @@ class NameFormTests(_ArchiveFixture, unittest.TestCase):
         self.assertEqual(self._misses(cleaner), [{}])
         cleaner.finalize()
 
+    def test_names_the_device_mapper_and_systemd_write(self):
+        unit = 'dev-mapper-rhel_crash\\x2d\\x2doverride\\x2droot.device'
+        workdir, root = self._fixture({
+            'etc/hosts': '10.0.0.5 crash-override.example.com\n',
+            'sys/rhel_crash--override-root/dm/name':
+                'rhel_crash--override-root\n',
+            f'sos_commands/systemd/{unit}': f'{unit}\n',
+        })
+        os.symlink('../dm-0', join(root, 'sys/rhel_crash--override-home'))
+        cleaner, maps = self._clean_root(workdir, root)
+        self.addCleanup(cleaner.finalize)
+        host = maps['hostname_map'].get('crash-override')
+        self.assertRegex(host, r'^host\d+$')
+        names = '\n'.join(self._tree_of(root))
+        self.assertNotIn('override', names)
+        self.assertTrue(os.path.islink(join(root, f'sys/rhel_{host}-home')))
+        for name, content in (
+                (f'sys/rhel_{host}-root/dm/name', f'rhel_{host}-root\n'),
+                (f'sos_commands/systemd/dev-mapper-rhel_{host}'
+                 '\\x2droot.device',
+                 f'dev-mapper-rhel_{host}\\x2droot.device\n')):
+            with self.subTest(name=name):
+                self.assertEqual(_content(join(root, name)), content)
+
 
 class ByteOrderMarkTests(_ArchiveFixture, unittest.TestCase):
     """A file with a UTF-16 or UTF-32 byte order mark is read and cleaned

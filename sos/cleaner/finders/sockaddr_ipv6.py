@@ -15,9 +15,9 @@ from sos.cleaner.finders import Finder
 from sos.cleaner.codecs.ipv6 import socket_form
 
 # the socket address of an audit record, the bytes of an AF_INET6 sockaddr
-# in hex: the family, the port and the flow label, then the address in
-# network byte order
-_SADDR6 = re.compile(r'\bsaddr=0A00[0-9A-F]{12}([0-9A-F]{32})')
+# in hex: the family, in the host's byte order, the port and the flow
+# label, then the address in network byte order
+_SADDR6 = re.compile(r'\bsaddr=(?:0A00|000A)[0-9A-F]{12}([0-9A-F]{32})')
 
 
 class SockaddrIPv6(Finder):

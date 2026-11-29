@@ -124,9 +124,12 @@ class AllocationRoundTests(_ArchiveFixture, unittest.TestCase):
             ('username_map', 'zerocool')])
 
     def test_address_falls_in_its_network_in_either_order(self):
-        for key, network, address in (
-                ('ip_map', '10.20.30.0/24', '10.20.30.5'),
-                ('ipv6_map', 'fd12:3456:789a::/48', 'fd12:3456:789a::5')):
+        # an IPv6 address under a network shorter than /64 in its /64,
+        # which is given a value inside the network's
+        for key, network, address, implied in (
+                ('ip_map', '10.20.30.0/24', '10.20.30.5', set()),
+                ('ipv6_map', 'fd12:3456:789a::/48', 'fd12:3456:789a::5',
+                 {'fd12:3456:789a::/64'})):
             for items in ([network, address], [address, network]):
                 with self.subTest(items=items):
                     summary, maps = self._round({key: items})
@@ -134,7 +137,7 @@ class AllocationRoundTests(_ArchiveFixture, unittest.TestCase):
                     self.assertIn(ip_address(dataset[address]),
                                   ip_network(dataset[network]))
                     self.assertEqual(set(summary[key]),
-                                     {network, address})
+                                     {network, address} | implied)
 
     def test_a_network_an_address_implies_is_placed_with_the_others(self):
         # 10.0.5.7/16 names the /16 between the /8 and the /24
@@ -201,6 +204,32 @@ class AllocationRoundTests(_ArchiveFixture, unittest.TestCase):
         self.assertEqual(
             _content(join(root, 'sos_commands/networking/ip_route')),
             f"default via {gateway} dev eth0\n")
+
+    def test_a_preload_leaves_ipv6_addresses_to_pass_one(self):
+        # as for IPv4: the host's own /64 nests in the /48 a zone names
+        files = {'sos_commands/networking/ip_-o_addr':
+                 '2: ens192    inet6 2a0e:b1c7:44:17::5/64 scope global\n',
+                 'etc/firewalld/zones/site.xml':
+                 '<source address="2a0e:b1c7:44::/48"/>\n',
+                 'sos_commands/networking/ip_-6_route':
+                 '2a0e:b1c7:44:99::/64 via fe80::1 dev ens192\n'}
+        archive = _stub_report(files)
+        workdir, root = self._fixture(files)
+        cleaner = self._cleaner(workdir, start=True)
+        self.addCleanup(cleaner.finalize)
+        cleaner.prep.prepare_archive(archive, IPPrepper(options=cleaner.opts))
+        v6_map = {p.map_file_key: p.mapping
+                  for p in cleaner.parsers}['ipv6_map']
+        self.assertEqual(v6_map.dataset, {})
+        cleaner.generate_parser_item_regexes()
+        self._clean_with(cleaner, root)
+        site = ip_network(v6_map.get('2a0e:b1c7:44::/48'))
+        for network in ('2a0e:b1c7:44:17::/64', '2a0e:b1c7:44:99::/64'):
+            with self.subTest(network=network):
+                self.assertTrue(
+                    ip_network(v6_map.get(network)).subnet_of(site))
+        self.assertIn(ip_interface(v6_map.get('2a0e:b1c7:44:17::5/64')).ip,
+                      ip_network(v6_map.get('2a0e:b1c7:44:17::/64')))
 
     def test_a_subnet_takes_the_block_of_its_preloaded_hosts(self):
         cleaner = self._cleaner(tempfile.mkdtemp(), start=True)

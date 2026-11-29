@@ -13,11 +13,21 @@ import re
 from sos.cleaner.mappings import SoSMap
 
 
+# a login as winbind writes it with 'winbind separator = +'; the last '+' of
+# a name ps cuts short, as 'postgre+', or of 'c++' is none
+_PLUS_LOGIN = re.compile(r'[^+]+\+([^+]+)')
+_PLUS = re.compile(r'\+')
+
+
 def bare_name(name):
-    """The login name alone of ``name``: 'dade' for both
-    'dade@ellingson.com' and 'ELLINGSON\\dade'.
+    """The login name alone of ``name``: 'dade' for 'dade@ellingson.com',
+    'ELLINGSON\\dade' and 'ELLINGSON+dade'. The '+' of a mail address, as
+    in 'dade+list@ellingson.com', is part of the name.
     """
-    return name.split('\\')[-1].split('@')[0]
+    login, wallace, _ = name.split('\\')[-1].partition('@')
+    plus = None if wallace or login != name else \
+        _PLUS_LOGIN.fullmatch(login)
+    return plus.group(1) if plus else login
 
 
 class SoSUsernameMap(SoSMap):
@@ -51,6 +61,15 @@ class SoSUsernameMap(SoSMap):
         # the short names a mapping file holds, see too_short()
         self._named_before = set()
         super().__init__(*args, **kwargs)
+
+    def whole_items(self):
+        """Without a login written with its domain where its login name is
+        an item too, as 'ELLINGSON\\dade' beside 'dade': each of the two
+        parts is replaced on its own.
+        """
+        items = super().whole_items()
+        return {item for item in items
+                if bare_name(item) == item or bare_name(item) not in items}
 
     def too_short(self, item):
         """As ``SoSMap.too_short()``, but a name the mapping file holds
@@ -142,10 +161,24 @@ class SoSUsernameMap(SoSMap):
                             first seven characters and a '+'
         :type plus_only:    ``bool``
         """
+        if not self._cut_short:
+            return []
         lowered = line.lower()
+        width = self.shown_width
+        # each form is as wide as the names these commands show: of the
+        # forms and the line's own pieces of that width, the fewer are
+        # looked up in the other, however many names a domain lists
+        if plus_only:
+            pieces = [lowered[plus.end() - width:plus.end()]
+                      for plus in _PLUS.finditer(lowered, width - 1)]
+        elif len(self._cut_short) <= len(lowered):
+            pieces = [form for form in self._cut_short if form in lowered]
+        else:
+            pieces = [lowered[start:start + width]
+                      for start in range(len(lowered) - width + 1)]
         found = []
-        for form, source in self._cut_short.items():
-            if source is None or form not in lowered or \
+        for form in dict.fromkeys(pieces):
+            if self._cut_short.get(form) is None or \
                     not self._cut_form(form, plus_only):
                 continue
             if form not in self._cut_regexes:
