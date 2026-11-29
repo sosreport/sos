@@ -20,7 +20,7 @@ import unittest
 from os.path import join
 from unittest import mock
 
-from sos.cleaner.engine import FileEngine
+from sos.cleaner.engine import CLEANED_LINE_MAX, FileEngine
 from sos.cleaner.engine.audit import hex_fields, rewrite_hex_fields
 from sos.cleaner.codecs.ipv6 import compact_form
 from sos.cleaner.parsers.ip_parser import SoSIPParser
@@ -35,6 +35,7 @@ from sos.cleaner.finders.octal_client_ids import quoted
 from sos.cleaner.engine.scan import SCAN, FileAction, ScanResult
 from sos.cleaner.preppers.mac import MacPrepper
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
+                                                         _in_place_cleaner,
                                                          _run_cleaner)
 
 
@@ -111,6 +112,7 @@ class CleanedLineTests(_ArchiveFixture, unittest.TestCase):
                 contents[rel_name] = content.read()
         return (contents, archive.update_sub_count.call_args_list, misses,
                 cleaned, users.mapping.get('crashoverride'),
+                addresses.mapping.missed_in,
                 sum(map(len, engine._photographic.values())))
 
     def test_a_line_read_again_is_given_what_cleaning_it_gives(self):
@@ -131,10 +133,47 @@ class CleanedLineTests(_ArchiveFixture, unittest.TestCase):
             with self.subTest(limits=limits):
                 remembered = self._clean(**limits)
                 self.assertEqual(remembered[:3], each[:3])
-                # some are read again, and no more are held than may be
+                # some are read again, and a miss is named in each file
                 self.assertLess(len(remembered[3]), len(each[3]))
-                self.assertLessEqual(remembered[5],
+                self.assertEqual(remembered[5], set(self.FILES[1:]))
+                # and no more are held than may be
+                self.assertLessEqual(remembered[6],
                                      limits.get('CLEANED_LINES', 1 << 14))
+
+    def test_every_parser_cleans_a_report_alike_without_it(self):
+        # which holds only while no parser keeps state of the file it
+        # cleans outside cleaning_setup(), see the parsers' guide: each
+        # line is in a file of every finder, and in one that a parser only
+        # looks up in
+        rows = [row for rows in FinderTests.LINES.values() for row in rows]
+        content = ''.join(f"{line}\n" for line in [
+            *(line for _, line in rows), *self.LINES, AuditHexTests.RECORDS[1],
+            'zerocool pts/0        crash-override.e Tue Nov 24 10:00',
+            'gibson: ffff 10.20.30.42 10.20.30.40'])
+        names = {name for name, _ in rows}.union(
+            self.FILES, ('installed-rpms', 'sos_commands/login/who'))
+        trees = []
+        for limit in (-1, CLEANED_LINE_MAX):
+            workdir, root = self._fixture({
+                'etc/hosts': '10.9.9.9 crash-override.example.com\n',
+                **{name: f"{number}\n{content * 2}"
+                   for number, name in enumerate(sorted(names))}})
+            cleaner, _ = _in_place_cleaner(
+                self, join(workdir, 'run'), start=False, jobs=1, quiet=True,
+                usernames=['crashoverride'], keywords=['gibson'],
+                domains=['example.com'])
+            cleaner.set_target_path(root)
+            with mock.patch('sos.cleaner.engine.CLEANED_LINE_MAX', limit), \
+                    self.assertLogs('sos_ui', level='INFO'):
+                cleaner.execute()
+            cleaner.finalize()
+            trees.append({os.path.relpath(path, workdir): state[1]
+                          for path, state in self._snapshot(root).items()
+                          if state[0] == 'file'})
+        self.assertEqual(sorted(trees[0]), sorted(trees[1]))
+        for name, cleaned in trees[0].items():
+            self.assertEqual(trees[1][name], cleaned, name)
+            self.assertNotIn(b'crashoverride', cleaned, name)
 
 
 class DashedIPv4(Finder):

@@ -6,6 +6,7 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import glob
 import os
 import re
 import json
@@ -29,15 +30,19 @@ class ExistingArchiveCleanTest(StageTwoReportTest):
     def pre_sos_setup(self):
         self.setup_isolated_map_file()
 
+    def _log_name(self):
+        """The obfuscation log, which is named as the archive is: for its
+        obfuscated name, not the one it was given"""
+        logs = glob.glob(os.path.join(self.tmpdir, '*-obfuscation.log'))
+        self.assertEqual(len(logs), 1, logs)
+        return logs[0]
+
     def test_obfuscation_log_created(self):
-        self.assertFileExists(
-            os.path.join(self.tmpdir, f'{ARCHIVE}-obfuscation.log')
-        )
+        self.assertFileExists(self._log_name())
+        self.assertNotIn('cleanertest', os.path.basename(self._log_name()))
 
     def test_archive_type_correct(self):
-        with open(os.path.join(
-                self.tmpdir,
-                f'{ARCHIVE}-obfuscation.log'), 'r', encoding='utf-8') as log:
+        with open(self._log_name(), 'r', encoding='utf-8') as log:
             for line in log:
                 if f"Loaded {ARCHIVE}" in line:
                     assert \
@@ -46,9 +51,7 @@ class ExistingArchiveCleanTest(StageTwoReportTest):
                     break
 
     def test_from_cmdline_logged(self):
-        with open(os.path.join(
-                self.tmpdir,
-                f'{ARCHIVE}-obfuscation.log'), 'r', encoding='utf-8') as log:
+        with open(self._log_name(), 'r', encoding='utf-8') as log:
             for line in log:
                 if 'From cmdline' in line:
                     assert \
@@ -57,9 +60,7 @@ class ExistingArchiveCleanTest(StageTwoReportTest):
                     break
 
     def test_extraction_completed_successfully(self):
-        with open(os.path.join(
-                self.tmpdir,
-                f'{ARCHIVE}-obfuscation.log'), 'r', encoding='utf-8') as log:
+        with open(self._log_name(), 'r', encoding='utf-8') as log:
             for line in log:
                 if 'Extracted path is' in line:
                     path = line.split('Extracted path is')[-1].strip()

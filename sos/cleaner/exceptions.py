@@ -44,9 +44,15 @@ class CleanerFatalError(Exception):
 
 
 class CleanerTerminated(KeyboardInterrupt):
-    """A SIGTERM reached the cleaner's process while it ran, which stops
-    the run as a cancel does.
+    """A SIGTERM, or a SIGHUP the run does not ignore, reached the
+    cleaner's process while it ran, which stops the run as a cancel does.
+    It is raised with the signal's name.
     """
+
+    @property
+    def signal_name(self):
+        """The name of the signal that stopped the run"""
+        return self.args[0] if self.args else 'SIGTERM'
 
 
 class CleanerMoveError(CleanerFatalError):

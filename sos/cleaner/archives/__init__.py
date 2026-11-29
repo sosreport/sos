@@ -9,6 +9,7 @@
 # See the LICENSE file in the source distribution for further information.
 
 import contextlib
+import filecmp
 import glob
 import gzip
 import hashlib
@@ -24,7 +25,7 @@ import re
 import zlib
 
 from pathlib import PurePosixPath
-from sos.cleaner.engine import MANIFEST, FileEngine, is_binary
+from sos.cleaner.engine import MANIFEST, STALE_COPY, FileEngine, is_binary
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
 from sos.cleaner.archives.members import MemberLedger, member_parts
 from sos.cleaner.engine.workers import Children
@@ -35,6 +36,10 @@ from sos import __version__
 NAME_MAX = 255
 # longest file extension, in bytes, to keep when shortening a name
 NAME_EXT_MAX = 16
+# what a file compressed by gzip, xz, bzip2, zstd, lz4 or compress starts
+# with; a tarball has 'ustar' at byte 257
+_COMPRESSED_MAGIC = (b'\x1f\x8b', b'\xfd7zXZ\x00', b'BZh', b'\x28\xb5\x2f\xfd',
+                     b'\x04\x22\x4d\x18', b'\x1f\x9d')
 
 
 def _path_is_within(directory, target):
@@ -159,6 +164,20 @@ def _is_fifo(path):
         return False
 
 
+def _is_compressed(path):
+    """Whether the file at ``path`` starts as a compressed file or a
+    tarball does, or is no regular file whose start can be read to tell.
+    """
+    try:
+        if not os.path.isfile(path):
+            return True
+        with open(path, 'rb') as raw:
+            head = raw.read(262)
+    except OSError:
+        return True
+    return head.startswith(_COMPRESSED_MAGIC) or head[257:] == b'ustar'
+
+
 def top_directory(names, fallback):
     """The one directory every member of a tarball, by its ``names``, is
     in, which is not always the name of the tarball: sos clean names the
@@ -194,6 +213,17 @@ def _packed_members_ok(members, top):
             raise ValueError(f"'{member.name}' links outside '{top}'")
         if member.issym() or member.islnk():
             links.add(member.name.rstrip('/'))
+
+
+def _same_bytes(first, second):
+    """Whether ``first`` and ``second`` are two regular files, not one,
+    with the same bytes.
+    """
+    one, two = os.lstat(first), os.lstat(second)
+    if not (stat.S_ISREG(one.st_mode) and stat.S_ISREG(two.st_mode)) or \
+            os.path.samestat(one, two):
+        return False
+    return filecmp.cmp(first, second, shallow=False)
 
 
 def unpack_dir(path, root, rel_dir):
@@ -782,6 +812,8 @@ class SoSObfuscationArchive():
             self.tarobj = None    # we can't pickle this & not further needed
         else:
             self.extracted_path = self.archive_path
+            if not self.read_only:
+                self.remove_stale_copies()
         # before the permissions are changed for the cleaner's own use
         self.ledger = ledger or MemberLedger.from_tree(self.extracted_path)
         self.packed_dirs = self.load_packed_dirs()
@@ -809,6 +841,26 @@ class SoSObfuscationArchive():
         if self.is_extracted or not self.read_only:
             self.unpack_dirs()
         self.log_debug(f"Extracted path is {self.extracted_path}")
+
+    def remove_stale_copies(self):
+        """Remove from a directory target the cleaned copies that a run
+        killed before it could remove them left in it, as one stopped by
+        SIGKILL or the OOM killer does: this run would clean them as files
+        of the report and ship them. See ``FileEngine.remove_temps()``.
+        """
+        trashed = 0
+        for dirname, _, names in os.walk(self.extracted_path):
+            for name in names:
+                if not STALE_COPY.fullmatch(name):
+                    continue
+                try:
+                    os.remove(os.path.join(dirname, name))
+                    trashed += 1
+                except OSError as err:
+                    self.log_debug(f"Could not remove {name}: {err}")
+        if trashed:
+            self.log_info(f"Removed {trashed} cleaned copies that an "
+                          "earlier run was stopped before it removed")
 
     def _add_owner_bits(self, path, bits):
         """Add the owner permission ``bits`` to ``path``, unless it is a
@@ -1017,9 +1069,37 @@ class SoSObfuscationArchive():
     def _add_tree(self, tar):
         if self.ledger is None:
             self.ledger = MemberLedger()
+        self._link_again()
         top = os.path.split(self.archive_name)[1]
         tar.add(self.extracted_path, arcname=top,
                 filter=lambda member: self._dressed(member, top))
+
+    def _link_again(self):
+        """Make the names of a file that came as hard links one file again
+        where each was cleaned to the same bytes, so that what is written
+        has them as hard links, as it came: a name cleaning changed was
+        given a file of its own. One cleaned to other bytes, as a name a
+        parser skips may be, stays a file of its own.
+        """
+        links = self.ledger.hard_links()
+        if not links:
+            return
+        spare = tempfile.mkdtemp(prefix='.sos-link-',
+                                 dir=os.path.dirname(self.extracted_path))
+        part = os.path.join(spare, 'link')
+        try:
+            for link, hal in links:
+                here = os.path.join(self.extracted_path, link)
+                there = os.path.join(self.extracted_path, hal)
+                try:
+                    if _same_bytes(here, there):
+                        os.link(there, part)
+                        os.replace(part, here)
+                except OSError as err:
+                    self.log_debug(f"'{link}' is written as a file of its "
+                                   f"own, not a link to '{hal}': {err}")
+        finally:
+            shutil.rmtree(spare, ignore_errors=True)
 
     def _dressed(self, member, top):
         """A filter for ``TarFile.add()``: give the member what the member
@@ -1165,13 +1245,17 @@ class SoSObfuscationArchive():
         :returns:   ``True`` if the file cannot be reliably obfuscated
         :rtype:     ``bool``
         """
-        obvious_removes = [
+        # removed if they start as a compressed file or a tarball does: a
+        # text file so named is read as any other
+        compressed_names = [
             r'.*\.gz$',  # TODO: support flat gz/xz extraction
             r'.*\.xz$',
             r'.*\.bzip2$',
             r'.*\.tar\..*',  # TODO: support archive unpacking
             r'.*\.txz$',
             r'.*\.tgz$',
+        ]
+        obvious_removes = [
             r'.*\.bin$',
             r'.*\.journal$',
             r'.*\~$'
@@ -1184,6 +1268,9 @@ class SoSObfuscationArchive():
                 return True
 
         _full_path = self.get_file_path(fname)
+        if any(re.match(_arc_reg, fname) for _arc_reg in compressed_names) \
+                and _is_compressed(_full_path):
+            return True
         if os.path.isfile(_full_path):
             return is_binary(_full_path)
         # don't fail on dir-level symlinks

@@ -11,6 +11,7 @@ import codecs
 import contextlib
 import errno
 import grp
+import gzip
 import json
 import lzma
 import os
@@ -429,6 +430,38 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         # the archive itself completed
         self.assertEqual(len(cleaner.results.completed_reports), 1)
 
+    def test_the_compressed_files_removed_are_counted_and_named(self):
+        line = b'gibson sshd[1]: started\n'
+        # compressed as named, as a file is told to be by how it starts
+        rotated = {
+            'var/log/messages-20210727.gz': gzip.compress(line),
+            'var/log/syslog.2.gz': gzip.compress(line),
+            'var/log/app.log-20210727.xz': lzma.compress(line),
+            'var/log/journal.tar.zst': b'\x28\xb5\x2f\xfd' + line,
+        }
+        for files, said in (
+                ({}, '[removed 1 unprocessable files]'),
+                (rotated, '[removed 5 unprocessable files] [4 compressed: '
+                          'var/log/app.log-20210727.xz, '
+                          'var/log/journal.tar.zst, '
+                          'var/log/messages-20210727.gz and 1 more]')):
+            workdir, root = self._fixture({'etc/hostname': 'gibson\n',
+                                           'var/log/messages': '',
+                                           'var/lib/garbage.bin': 'x\n'})
+            for name, data in files.items():
+                with open(join(root, name), 'wb') as f:
+                    f.write(data)
+            with self.subTest(said=said), \
+                    self.assertLogs('sos_ui', level='INFO') as logs:
+                self._clean(workdir, root)
+                done = [line for line in logs.output
+                        if 'Obfuscation completed' in line]
+                self.assertEqual(len(done), 1, logs.output)
+                self.assertTrue(done[0].endswith(
+                    f"Obfuscation completed {said}"), done[0])
+                for name in files:
+                    self.assertFalse(os.path.exists(join(root, name)))
+
     def test_file_that_cannot_be_classified_is_removed(self):
         workdir, root = self._fixture(dict(self.FILES))
         with open(join(root, 'etc/pki/tls/certs/davinci.pem'), 'w',
@@ -567,6 +600,29 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
             with self.assertRaises(CleanerFatalError) as err:
                 self._clean(workdir, root, jobs=2)
         self.assertIn('workers failed', str(err.exception))
+
+    def test_a_worker_that_gives_a_value_stops_the_run(self):
+        # as a scan that called get() where it means candidate() would: the
+        # worker's values would be found as items and given values in turn
+        scan = SoSIPParser.scan_line
+
+        def allocating(parser, line):
+            found = scan(parser, line)
+            for item, _ in found:
+                parser.mapping.get(item)
+            return found
+
+        for jobs in (1, 2):
+            workdir, root = self._fixture(self.FAILING)
+            with self.subTest(jobs=jobs), \
+                    mock.patch.object(SoSIPParser, 'scan_line', allocating), \
+                    self.assertRaises(CleanerFatalError) as err:
+                self._clean(workdir, root, jobs=jobs)
+            self.assertIn('sosipmap was asked to give a value in a worker '
+                          'process', str(err.exception))
+            # before pass two wrote anything
+            self.assertEqual(self._read(join(root, 'var/log/messages')),
+                             'link up on 10.0.0.1\n')
 
     def test_a_failing_system_stops_the_run_and_keeps_the_file(self):
         # the file is not at fault: a full disk would otherwise take the
@@ -984,8 +1040,11 @@ class ByteOrderMarkTests(_ArchiveFixture, unittest.TestCase):
 
 
 class EnginePackageTests(unittest.TestCase):
-    """What is found and replaced never depends on how a run is carried
-    out: no module of a plug-in package imports sos.cleaner.engine."""
+    """No module of a plug-in package imports sos.cleaner.engine. That
+    alone does not keep what is found and replaced from depending on how
+    a run is carried out: the tests that a worker that gives a value stops
+    the run, and that every parser cleans a report alike with and without
+    pass two's memo of lines, hold the parsers to that."""
 
     def test_no_plugin_package_imports_the_engine(self):
         cleaner_dir = os.path.dirname(sys.modules['sos.cleaner'].__file__)

@@ -29,11 +29,12 @@ def cleaner_message(msg, caller=None):
 
 class ArchiveCounts(namedtuple('ArchiveCounts', [
         'files_obfuscated', 'substitutions', 'removed_files', 'missed',
-        'unrenamed', 'failed_files'])):
+        'unrenamed', 'failed_files', 'missed_files'])):
     """What pass two of one archive counted: the files it changed, the
     substitutions it made, the files it removed, the items it found that
     pass one had not, the directories and symlinks it could not rename,
-    and the names of the files it could not obfuscate and removed.
+    the names of the files it could not obfuscate and removed, and the
+    files and names those items were left in.
     """
 
     __slots__ = ()
@@ -84,6 +85,9 @@ class RunResults():
         # how many directories, in any archive, could not be renamed and
         # keep a name that was to be obfuscated
         self.unrenamed = 0
+        # how many files and names, in any archive, those items were left
+        # in, which the log names
+        self.missed_files = 0
         # the archives a dry run could not scan
         self.unscanned = []
         # why each report that could not be obfuscated could not be
@@ -108,6 +112,7 @@ class RunResults():
         """Add the ``ArchiveCounts`` of one archive's pass two."""
         self.missed += counts.missed
         self.unrenamed += counts.unrenamed
+        self.missed_files += counts.missed_files
         self.failed_files.extend(counts.failed_files)
 
 

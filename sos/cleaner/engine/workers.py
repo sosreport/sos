@@ -21,7 +21,7 @@ from sos.cleaner.exceptions import CleanerFatalError, system_failure
 
 # held from before a fork until the child is ready for them, see
 # start_child()
-HELD_SIGNALS = {signal.SIGINT, signal.SIGTERM}
+HELD_SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 # how long the parent waits for news from a child before it looks at
 # whether they are all still running
 TICK = 0.5
@@ -36,10 +36,12 @@ def start_child(target, args, note=None, up=None):
     line runs the handler the child inherited, in multiprocessing's code,
     and the exception it raises there, as sos's SIGTERM handler or Ctrl-C
     does, escapes the code that ends the child: the child then goes on to
-    run the parent's code as a second parent. So SIGINT and SIGTERM are
-    held from before the fork until the child has set SIGTERM to its
-    default action. A SIGTERM held for the child then stops it, and a
-    SIGINT ends it before ``target`` runs, as Ctrl-C ends a worker.
+    run the parent's code as a second parent. So SIGINT, SIGTERM and
+    SIGHUP are held from before the fork until the child has set SIGTERM
+    and SIGHUP to their default actions. A SIGTERM or SIGHUP held for the
+    child then stops it, and a SIGINT ends it before ``target`` runs, as
+    Ctrl-C ends a worker. A SIGHUP the run ignores stays ignored, see
+    ``SoSCleaner.sigterm_cancels()``.
 
     A signal held for the parent raises its exception as soon as the
     signals are let through, before the process is returned, so whatever
@@ -89,6 +91,8 @@ def _child(target, args, mask, up):
     # sos exits 0 on a SIGTERM; a child stopped by one must not look as
     # though it finished
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
     _Up.pipe = up
     # a lock of its own: a thread of the parent may have held the one it
     # inherited

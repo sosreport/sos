@@ -14,7 +14,7 @@ import logging
 import math
 
 from sos.cleaner.mappings import (OccupiedRanges, SoSMap, has_prefix_length,
-                                  no_prefix_length)
+                                  network_overlap, no_prefix_length)
 
 # every fake global address lies under 534f::/16 and every fake unique local
 # (fc00::/7) address under fd53::/16. 534f::/16 is unassigned, so a real
@@ -149,6 +149,15 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
                 value.split('/', maxsplit=1)[0]).compressed
         except ValueError:
             return value.lower()
+
+    def fold_in_refusal(self, item, value):
+        """Also where the value meets that of a network the map holds
+        that the item is not in, see ``network_overlap()``."""
+        held = ((real, ipaddress.ip_network(net.obfuscated_address,
+                                            strict=False))
+                for real, net in self.networks.items())
+        return super().fold_in_refusal(item, value) or \
+            network_overlap(held, item, value, 6)
 
     def validate_item(self, item):
         try:

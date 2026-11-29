@@ -153,6 +153,30 @@ def move_out(src, dest):
     return None
 
 
+def write_whole(path, data):
+    """Write ``data``, text or bytes, to the file ``path``, or nothing:
+    what was written of it is removed if the write fails. A file there
+    already is left as it was if it cannot be opened.
+
+    :raises OSError: when ``data`` could not be written
+    """
+    opened = False
+    try:
+        if isinstance(data, bytes):
+            with open(path, 'wb') as out:
+                opened = True
+                out.write(data)
+        else:
+            with open(path, 'w', encoding='utf-8') as out:
+                opened = True
+                out.write(data)
+    except BaseException:
+        if opened:
+            with contextlib.suppress(OSError):
+                os.remove(path)
+        raise
+
+
 def tree_size(path):
     """The size of the regular files under the directory ``path``."""
     size = 0
@@ -259,7 +283,9 @@ class SoSCleaner(SoSComponent):
     items left as collected in it or a node's report left out of it. A run
     canceled during obfuscation stops its workers and exits with status
     130, leaving its temporary directory in place and naming it. A SIGTERM
-    at any point of the cleaning does the same, with status 143.
+    at any point of the cleaning does the same, with status 143, as does a
+    SIGHUP, which a dropped SSH session sends, unless the run ignores it,
+    as one started with nohup does.
 
     A mapping file written by an earlier release of sos, one without a
     top-level 'format' marker, is not loaded. It is kept beside itself as
@@ -552,9 +578,9 @@ third party.
         if not self.opts.batch:
             try:
                 input("\nPress ENTER to continue, or CTRL-C to quit.\n")
-            except CleanerTerminated:
+            except CleanerTerminated as err:
                 # what sigterm_cancels() raises, a KeyboardInterrupt
-                self.ui_log.info("\nExiting on SIGTERM")
+                self.ui_log.info(f"\nExiting on {err.signal_name}")
                 self._exit(EXIT_TERMINATED)
             except KeyboardInterrupt:
                 self.ui_log.info("\nExiting on user cancel")
@@ -750,13 +776,14 @@ third party.
         when no report could be obfuscated, which is raised to them as the
         same error.
 
-        A SIGTERM while this runs cancels the run, see ``exit_canceled()``.
+        A SIGTERM or SIGHUP while this runs cancels the run, see
+        ``sigterm_cancels()`` and ``exit_canceled()``.
         """
         try:
             with self.sigterm_cancels():
                 return self._execute()
         except KeyboardInterrupt as err:
-            # a CleanerTerminated for a SIGTERM, or a Ctrl-C
+            # a CleanerTerminated for a SIGTERM or SIGHUP, or a Ctrl-C
             self.exit_canceled(err)
         except CleanerFatalError as err:
             self.rounds.stop()
@@ -833,21 +860,28 @@ third party.
     @contextlib.contextmanager
     def sigterm_cancels(self):
         """Turn a SIGTERM into ``CleanerTerminated`` around the block, so
-        the run stops its workers as it does on Ctrl-C. A signal handler can
-        only be set from the main thread; elsewhere this does nothing.
+        the run stops its workers as it does on Ctrl-C, and a SIGHUP, as a
+        dropped SSH session sends, unless the run ignores it, as one
+        started with nohup does. A signal handler can only be set from the
+        main thread; elsewhere this does nothing.
         """
         if threading.current_thread() is not threading.main_thread():
             yield
             return
 
         def crash_override(signum, frame):  # pylint: disable=W0613
-            raise CleanerTerminated()
+            raise CleanerTerminated(signal.Signals(signum).name)
 
-        previous = signal.signal(signal.SIGTERM, crash_override)
+        signums = [signal.SIGTERM]
+        if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
+            signums.append(signal.SIGHUP)
+        previous = {signum: signal.signal(signum, crash_override)
+                    for signum in signums}
         try:
             yield
         finally:
-            signal.signal(signal.SIGTERM, previous)
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
 
     def exit_canceled(self, err):
         """Stop every worker, write nothing more, and exit with status 130
@@ -859,8 +893,9 @@ third party.
         self.rounds.stop()
         self.restore_targets()
         terminated = isinstance(err, CleanerTerminated)
+        why = err.signal_name if terminated else 'user cancel'
         self.ui_error(
-            f"\nExiting on {'SIGTERM' if terminated else 'user cancel'}. "
+            f"\nExiting on {why}. "
             f"The temporary directory {self.tmpdir} was left in place and "
             f"may hold data that has not been obfuscated."
         )
@@ -932,8 +967,15 @@ third party.
             self.cleanup()
             self._exit(EXIT_FAILED)
 
-        self.ui_log.info("\nSuccessfully obfuscated "
-                         f"{len(results.completed_reports)} report(s)\n")
+        if self.incomplete:
+            self.ui_log.info(f"\nObfuscated {len(results.completed_reports)} "
+                             f"report(s); the obfuscation is INCOMPLETE")
+            if results.missed_files:
+                self.ui_log.info(self.missed_files_msg())
+            self.ui_log.info('')
+        else:
+            self.ui_log.info("\nSuccessfully obfuscated "
+                             f"{len(results.completed_reports)} report(s)\n")
 
         _map = self.rounds.mapping_dict()
         map_path = self.write_map_for_archive(_map)
@@ -963,9 +1005,23 @@ third party.
             if checksum is not None:
                 chksum_path = os.path.join(self.sys_tmp,
                                            f"{arc_name}.{self.hash_name}")
-                with open(chksum_path, 'w', encoding='utf-8') as cf:
-                    cf.write(checksum)
-            self.write_cleaner_log()
+                try:
+                    write_whole(chksum_path, checksum)
+                except OSError as err:
+                    raise CleanerMoveError(
+                        f"the checksum of the obfuscated archive could not "
+                        f"be written to {chksum_path}: {err}") from err
+            try:
+                self.write_cleaner_log()
+            except CleanerMoveError as err:
+                if chksum_path is not None:
+                    with contextlib.suppress(OSError):
+                        os.remove(chksum_path)
+                if os.path.isdir(arc_path):
+                    raise CleanerMoveError(
+                        f"{arc_path} is obfuscated where it is, but {err}"
+                    ) from err
+                raise
 
         final_path = os.path.join(self.sys_tmp, arc_name)
         if os.path.isdir(arc_path) or os.path.isdir(final_path):
@@ -1003,9 +1059,10 @@ third party.
         # while these messages won't be included in the log file in the archive
         # some facilities, such as our avocado test suite, will sometimes not
         # capture print() output, so leverage the ui_log to print to console
-        self.ui_log.info(
-            f"A mapping of obfuscated elements is available at\n\t{map_path}"
-        )
+        if map_path is not None:
+            self.ui_log.info(
+                f"A mapping of obfuscated elements is available at\n\t"
+                f"{map_path}")
         self.ui_log.info(
             f"\nThe obfuscated archive is available at\n\t{final_path}\n"
         )
@@ -1016,10 +1073,16 @@ third party.
         except KeyError:
             owner = f"(unknown UID {arcstat.st_uid})"
         self.ui_log.info(f"\tOwner\t{owner}\n")
-        self.ui_log.info(
-            "Please send the obfuscated archive to your support\n"
-            "representative and keep the mapping file private."
-        )
+        if self.incomplete:
+            self.ui_log.info(
+                "Review what the log names before you send the obfuscated\n"
+                "archive to your support representative, and keep the\n"
+                "mapping file and the log private.")
+        else:
+            self.ui_log.info(
+                "Please send the obfuscated archive to your support\n"
+                "representative and keep the mapping file and the log "
+                "private.")
 
         if self.incomplete:
             # said before cleanup() closes the logs
@@ -1052,6 +1115,35 @@ third party.
             found.update(parser.mapping.unallocated)
         return found
 
+    @property
+    def log_name(self):
+        """The log that names what an incomplete run left as written: the
+        one written beside the obfuscated archive, named after its
+        obfuscated name, as its own lines name the archive as it was
+        given; or, cleaned in place, the report's own."""
+        if self.in_place:
+            return os.path.join('sos_logs', 'sos.log')
+        return self._log_beside()
+
+    def _log_beside(self):
+        """Where ``write_cleaner_log()`` writes the log of a run from the
+        command line."""
+        return os.path.join(
+            self.sys_tmp,
+            f"{self.obfuscate_string(self.arc_name)}-obfuscation.log")
+
+    def missed_files_msg(self):
+        """Where to look for the files pass two left items in."""
+        count = self.results.missed_files
+        said = ("There is 1 file" if count == 1 else
+                f"There are {count} files")
+        if self.in_place:
+            return (f"{said} with incomplete obfuscations. See {self.log_name}"
+                    f" in the archive for details.")
+        return (f"{said} with incomplete obfuscations. See {self.log_name} "
+                f"for details, and keep it private, as the mapping file: it "
+                f"names the archive as it was given.")
+
     def incomplete_msg(self):
         """What to say on exit about what ``incomplete`` found."""
         said = []
@@ -1069,8 +1161,9 @@ third party.
             said.append(
                 f"{results.missed} items were found only by the second pass "
                 f"and left as written in what was obfuscated. They are "
-                f"counted per map in the warnings above and listed in the "
-                f"log at debug level (-v).")
+                f"counted per map in the warnings above, the files they "
+                f"were left in are named in {self.log_name}, and the items "
+                f"are listed there at debug level (-v).")
         if results.unrenamed:
             said.append(
                 f"{results.unrenamed} directories or symlinks could not be "
@@ -1222,29 +1315,40 @@ third party.
             raise
         except Exception as err:
             self.log_error(f"Could not write private map file: {err}")
+            if not self.in_place:
+                self.ui_log.warning(
+                    f"WARNING: No mapping of obfuscated elements was "
+                    f"written: {err}")
             return None
 
     def write_cleaner_log(self, archive=False):
         """When invoked via the command line, the logging from SoSCleaner will
         not be added to the archive(s) it processes, so we need to write it
-        separately to disk
-        """
-        log_name = os.path.join(
-            self.sys_tmp, f"{self.arc_name}-obfuscation.log"
-        )
-        with open(log_name, 'w', encoding='utf-8') as logfile:
-            self.sos_log_file.seek(0)
-            for line in self.sos_log_file.readlines():
-                logfile.write(line)
+        separately to disk, and, if ``archive``, cleaned, into the archive
+        as well, and beside it as cleaned.
 
+        :raises CleanerMoveError: when it could not be written beside the
+                                  archive; nothing of it is left there
+        """
+        log_name = self._log_beside()
+        self.sos_log_file.seek(0)
+        text = self.sos_log_file.read()
         if archive:
             # cleaned under the name it has in the archive: cleaning it
             # under its own, the collect's, would rename it
             cleaned = os.path.join(self.tmpdir, 'cleaner.log')
-            shutil.copyfile(log_name, cleaned)
+            with open(cleaned, 'w', encoding='utf-8') as logfile:
+                logfile.write(text)
             self.obfuscate_file(cleaned)
-            shutil.copyfile(cleaned, log_name)
+            with open(cleaned, 'rb') as logfile:
+                text = logfile.read()
             self._add_to_archive(cleaned, "sos_logs/cleaner.log")
+        try:
+            write_whole(log_name, text)
+        except OSError as err:
+            raise CleanerMoveError(
+                f"the log of the run could not be written to {log_name}: "
+                f"{err}") from err
 
     def get_new_checksum(self, archive_path):
         """Calculate a new checksum for the obfuscated archive, as the previous
