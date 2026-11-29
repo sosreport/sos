@@ -121,7 +121,12 @@ class PassOneScanTests(_ArchiveFixture, unittest.TestCase):
             '_lord-nikon.example.com.', 'lord-nikon.example.com.conf',
             'lord-nikon.example.conf', 'lord-nikon.example.conf.conf',
             'cereal-killer.example.com', 'cereal-killer.example.com.conf',
-            'lord-nikon.example.org', 'example.com', '._.'))
+            'lord-nikon.example.org', 'example.com', '._.',
+            # what SoSMap.get() ignores, and a name given itself
+            'com.lord-nikon.example.com', 'www.com.example.com',
+            'WWW.Com.example.com', 'lord-nikon.com.example.com',
+            # and a name stored in lower case
+            'Lord-Nikon.Example.com'))
 
         def held():
             mapping = hosts()

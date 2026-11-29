@@ -787,7 +787,11 @@ class SoSMap():
         and without its prefix length do, and so may the items of a value
         the map gives out shared, see ``shared_value()``. A spelling of an
         item keeps the value another spelling holds even where a real item
-        of that text has turned up since: it is written already.
+        of that text has turned up since: it is written already. A real
+        item is one known when the value is given: a value the prepper
+        round gave may be the text of a real item pass one finds later,
+        as 'host0' is where a real host is named so, and that item gets a
+        value of its own.
 
         :rtype:     ``str`` or None
         """

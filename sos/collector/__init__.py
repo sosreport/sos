@@ -545,7 +545,8 @@ class SoSCollector(SoSComponent):
                                  dest='treat_certificates',
                                  help=(
                                     'How to treat the certificate files '
-                                    '[.csr .crt .pem]. Defaults to "obfuscate"'
+                                    '[.csr .crt .cert .cer .pem .key]. '
+                                    'Defaults to "obfuscate"'
                                     ' after convert the file to text. '
                                     '"Key" certificate files are always '
                                     'removed.'))

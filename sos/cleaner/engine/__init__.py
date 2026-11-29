@@ -628,7 +628,7 @@ class FileEngine():
             if system_failure(err):
                 raise CleanerFatalError(
                     f"'{rel_name}' could not be scanned: {err!r}") from err
-            # pass two would clean it with what the maps lack from it
+            # pass two would clean it with maps that lack its items
             self.archive.log_info(f"'{rel_name}' could not be scanned and "
                                   f"is to be removed: {err}")
             result.files[rel_name] = FileAction(FAILED, ())

@@ -28,6 +28,7 @@ from sos.cleaner.engine.scan import plugins_in, plugins_of
 from sos.cleaner.preppers.hostname import HostnamePrepper
 from sos.cleaner.preppers.usernames import UsernamePrepper
 from sos.cleaner.archives.sos import SoSReportArchive
+from sos.cleaner.engine.prep import Prepping
 from sos.options import SoSOptions
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _in_place_cleaner,
@@ -564,6 +565,33 @@ class ShortNameTests(unittest.TestCase):
         self.assertNotIn('q', users)
         self.assertTrue([line for line in said if 'three characters' in line])
         self.assertIn('names, which no log holds: db1, q\n', self.printed)
+
+    def test_short_usernames_the_map_file_holds_are_named(self):
+        # an earlier run was given 'pm' and 'dev' with --usernames, and
+        # this one 'dev' again
+        parser = SoSUsernameParser(config={'username_map': {
+            'version': 1, 'entries': {'pm': 'obfuscateduser0',
+                                      'dev': 'obfuscateduser1',
+                                      'zerocool': 'obfuscateduser2'}}})
+        parser.mapping.named = frozenset(['dev'])
+        self.assertEqual(parser.mapping.named_before(), {'pm'})
+        for quiet in (False, True):
+            context = mock.Mock(parsers=[parser])
+            context.options.quiet = quiet
+            printed = io.StringIO()
+            with self.subTest(quiet=quiet), \
+                    mock.patch('sys.stdout', printed):
+                Prepping(context).say_named_before()
+                self.assertEqual(printed.getvalue(), '' if quiet else (
+                    'User names of three characters or fewer that the '
+                    'mapping file holds, obfuscated wherever they stand: '
+                    'pm\n'))
+                # in no log, which ships in the archive
+                context.log_info.assert_not_called()
+                context.ui_log.warning.assert_not_called()
+        parser.generate_item_regexes()
+        self.assertEqual(parser.parse_line('at 10:00 PM')[0],
+                         'at 10:00 obfuscateduser0')
 
     def test_no_warning_without_short_names(self):
         files = dict(self.FILES)

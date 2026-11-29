@@ -61,6 +61,15 @@ class SoSUsernameMap(SoSMap):
         return super().too_short(item) and \
             item.lower() not in self._named_before
 
+    def named_before(self):
+        """The names that short the mapping file holds, see
+        ``too_short()``, that this run was not given with --usernames: in
+        lower case.
+
+        :rtype: ``set``
+        """
+        return self._named_before - self.named
+
     def ignore_item(self, item):
         return item.lower() in self.kept_names or super().ignore_item(item)
 

@@ -1261,11 +1261,29 @@ class SoSHostnameMap(SoSMap):
             # what get() gives a key: a short name held back, see add_item()
             return self.held_back(item) if self._held else None
         if self._dn_labels(item) is not None:
-            return item.lower() if self._loaded_dn(item) else None
+            return item.lower() if self._loaded_dn(item) and \
+                not self.ignore_item(item) else None
         split = self._split_name(item)
-        if split is None or self.known(split[0]) is not None:
+        # get() hands the name to SoSMap.get(), which ignores 'com.lan' as
+        # a Java package's name
+        if split is None or self.known(split[0]) is not None or \
+                self.ignore_item(split[0]) or self._kept_whole(split[0]):
             return None
         return split[0].lower()
+
+    def _kept_whole(self, name):
+        """Whether ``sanitize_item()`` gives ``name``, of three labels or
+        more, itself, which no key is stored for: a service's name, as
+        'www.com.lan', under a domain sanitize_domain() leaves as written
+        and that holds no name the map knows. The name is given its value
+        in lower case."""
+        name = name.lower()
+        first, _, rest = name.partition('.')
+        if first not in self.skip_keys or '.' not in rest or \
+                self.known(rest) is not None or \
+                name.rpartition('.')[0] in self._domains:
+            return False
+        return any(re.match(skip, rest) for skip in self.ignore_matches)
 
     def _split_name_prefix(self, item):
         """Split a word of ``filename_prefixes`` and its separator off the
