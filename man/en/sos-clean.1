@@ -93,8 +93,8 @@ writes in the paths of common reports, such as the 'system' of
 such as 'samba', is left as written where it stands alone, since it would otherwise be
 replaced in ordinary text and paths throughout the report. The full name is still
 obfuscated, and so is the short name on a line that also holds the full name, as an
-\fI/etc/hosts\fR entry does. The console says how many short names are left so, and the
-log names them. Any other short name is obfuscated in the names of files too, as those of
+\fI/etc/hosts\fR entry does. A warning says how many short names are left so, and the
+console names them; no log does, since the logs ship in the archive. Any other short name is obfuscated in the names of files too, as those of
 virtual machines and cluster nodes are, which sos names files after. The short name of a
 host that only audit records, sshd's and PAM's log lines, or faillock's list of failed
 logins name as the client of a login is also left as written where it stands alone. This
@@ -164,7 +164,10 @@ left as written, since so short a name is usually also an ordinary word, and a
 warning says how many there are. The names themselves are printed on the
 console only, since the logs ship in the archive, where the names stay as
 written. A username of two or three characters given with this option is
-obfuscated, and any such name can be given with \fB\-\-keywords\fR.
+obfuscated, and any such name can be given with \fB\-\-keywords\fR. Such a
+name is then held in the mapping file, and every later run that uses the file
+obfuscates it wherever it stands too, given again or not, as 'pm' is in the
+time '10:00 PM': the console names those names at the start of the run.
 
 A username longer than eight characters is also obfuscated where \fBps\fR,
 \fBtop\fR, \fBw\fR, \fBwho\fR or \fBlast\fR cut it short, as in 'crashov+'
@@ -173,10 +176,12 @@ or 'crashove' for 'crashoverride', in the output of those commands, and of
 left as written, since it may be an ordinary word, as 'security' is.
 .TP
 .B \-\-treat-certificates {obfuscate|keep|remove}
-How to treat certificate files (.csr, .crt, .cert, .cer, .pem, .key) found in
-the archive.
-\fBobfuscate\fR converts a certificate to text and then obfuscates it, and
-removes a certificate request, which cannot be converted. \fBkeep\fR leaves the
+How to treat certificate files (.csr, .crt, .cert, .cer, .pem, .key, in lower
+case) found in the archive.
+\fBobfuscate\fR converts a certificate in PEM form to text and then obfuscates
+it, and removes a certificate request, which cannot be converted. A certificate
+in DER form, as a .cer file may be, is a binary file, removed unless
+\fB\-\-keep-binary-files\fR is given. \fBkeep\fR leaves the
 file in place unmodified, and \fBremove\fR deletes it. A file so named that
 holds a private key, in any PEM form and whatever else it holds, is always
 removed regardless of this setting. A private key in a file named otherwise is

@@ -35,6 +35,3 @@ class SoSKeywordParser(SoSCleanerParser):
         if not self.mapping.dataset:
             return line, 0
         return super().parse_line(line, tokens)
-
-    def _parse_line(self, line):
-        return line, 0

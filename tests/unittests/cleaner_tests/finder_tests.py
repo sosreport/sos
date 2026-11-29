@@ -161,26 +161,6 @@ class FinderTests(unittest.TestCase):
     finder of sos.cleaner.finders, and both passes run the same ones in a
     file."""
 
-    class DashedIPv6(Finder):
-        """One more form: an address after 'v6addr=' with dashes for its
-        colons"""
-
-        map_file_key = 'ipv6_map'
-
-        def find(self, line):
-            return [(match.start(1), match.end(1),
-                     match.group(1).replace('-', ':'))
-                    for match in re.finditer(r'v6addr=([0-9a-f-]+)', line)]
-
-        def write(self, value, written, how=None):
-            return value.replace(':', '-')
-
-    class DashedIPv6Parser(SoSIPv6Parser):
-
-        def finders(self):
-            return super().finders() + (
-                FinderTests.DashedIPv6(self.mapping),)
-
     class DashedIPv4Parser(SoSIPParser):
 
         def finders(self):
@@ -188,23 +168,42 @@ class FinderTests(unittest.TestCase):
                             return_value=(DashedIPv4,)):
                 return finders_for(self.map_file_key, self.mapping)
 
-    def test_a_finder_listed_is_run_by_both_passes(self):
-        parser = self.DashedIPv6Parser(config={})
-        line = 'libby0 v6addr=fd12-ab--7 up'
-        found = parser.scan_line(line)
-        self.assertEqual(found, [('fd12:ab::7', 14)])
-        for item, _ in found:
-            parser.mapping.get(item)
-        parser.mapping.freeze()
-        try:
-            cleaned, count = parser.parse_line(line)
-        finally:
-            misses = parser.mapping.thaw()
-        value = parser.mapping.dataset['fd12:ab::7']
-        self.assertEqual(cleaned,
-                         f"libby0 v6addr={value.replace(':', '-')} up")
-        self.assertEqual(count, 1)
-        self.assertEqual(misses, {})
+    class Stand(Finder):
+        """The item the test names, wherever 'STAND' is written"""
+
+        item = None
+
+        def find(self, line):
+            return [(match.start(), match.end(), self.item)
+                    for match in re.finditer(r'\bSTAND\b', line)]
+
+    def test_every_parser_runs_its_finders_in_both_passes(self):
+        line = 'x STAND y'
+        for cls, item in ((SoSIPParser, '10.77.13.5'),
+                          (SoSIPv6Parser, 'fd12:ab::7'),
+                          (SoSMacParser, '52:54:00:12:34:56'),
+                          (SoSHostnameParser, 'cereal.example.com'),
+                          (SoSKeywordParser, 'blade'),
+                          (SoSUsernameParser, 'razor')):
+            emmanuel = type('Emmanuel', (self.Stand,),
+                            {'map_file_key': cls.map_file_key, 'item': item})
+            with mock.patch('sos.cleaner.finders.finder_classes',
+                            return_value=finder_classes() + (emmanuel,)):
+                parser = cls(config={})
+            if cls is SoSHostnameParser:
+                # pass one takes a name only in a domain the map holds
+                parser.mapping.add('example.com')
+            with self.subTest(parser=parser.name):
+                self.assertEqual(parser.scan_line(line), [(item, 2)])
+                value = parser.mapping.get(item)
+                self.assertNotEqual(value, item)
+                parser.mapping.freeze()
+                try:
+                    cleaned = parser.parse_line(line)
+                finally:
+                    misses = parser.mapping.thaw()
+                self.assertEqual(cleaned, (f"x {value} y", 1))
+                self.assertEqual(misses, {})
 
     def test_an_nfs_clients_servers_are_replaced_in_hex(self):
         rows = (

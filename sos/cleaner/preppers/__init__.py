@@ -67,10 +67,15 @@ class SoSPrepper():
     Finally, a `regex_items` dict is available for storing individual regex
     items for parsers that rely on them. These items will be added after all
     files and other individual items are handled. This dict has keys set to
-    parser/mapping names, and the values are sets of items, made on first
-    use, so preppers should add to them like so:
+    parser kinds, and the values are sets of items, made on first use, so
+    preppers should add to them like so:
 
         self.regex_items['hostname'].add('myhostname')
+
+    A parser's kind, the `$parser` and `$map` above, is its `map_file_key`
+    without '_map', 'hostname' for the hostname map's, see
+    `sos.cleaner.engine.prep.parser_kind()`. A prepper that gives items
+    for a kind no parser has, in any of the dicts it gives, is a TypeError.
 
     Of the items a prepper gives a map, those in its set of `domains` are
     domains, which the map loads whole rather than as names in a domain,
@@ -123,7 +128,7 @@ class SoSPrepper():
         defined within a Prepper for a given parser, we handle that here so
         that individual Preppers do not need to.
 
-        :param parser: The _name_ of the parser to get a file list for
+        :param parser: The kind of the parser to get a file list for
         :type parser:  ``str``
 
         :param archive: The archive we are operating on currently for the
@@ -185,7 +190,7 @@ class SoSPrepper():
         that is not a plain item, see ``SoSMap.add_item()``: 'domain' for
         those in its set of ``domains``.
 
-        :param parser: The _name_ of the parser the items are for
+        :param parser: The kind of the parser the items are for
         :type parser:  ``str``
 
         :rtype:     ``{item: kind}``
@@ -233,7 +238,7 @@ class SoSPrepper():
         iteration order. Preppers may override this to pin particular items
         to the front.
 
-        :param mapping: The _name_ of the mapping the items are for
+        :param mapping: The kind of the parser the items are for
         :type mapping:  ``str``
 
         :param items:   The items returned by `get_items_for_map()`
@@ -252,7 +257,7 @@ class SoSPrepper():
         need to handle repetitious logic to determine which parser we're
         interested in within each individual call.
 
-        :param mapping: The _name_ of the mapping to get items for
+        :param mapping: The kind of the parser to get items for
         :type mapping:  ``str``
 
         :param archive: The archive we are operating on currently for the

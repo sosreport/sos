@@ -26,7 +26,7 @@ from sos.cleaner.preppers.ip import IPPrepper
 from sos.cleaner.preppers.keywords import KeywordPrepper
 from sos.cleaner.preppers.usernames import UsernamePrepper
 from sos.cleaner.archives.sos import SoSReportArchive
-from sos.cleaner.engine.prep import Prepping, get_preppers
+from sos.cleaner.engine.prep import Prepping, get_preppers, prep_material
 from sos.options import SoSOptions
 from tests.unittests.cleaner_tests.cleaner_utils import (_globbed,
                                                          _in_place_cleaner,
@@ -308,6 +308,77 @@ class PrepperTests(unittest.TestCase):
         self.assertEqual(results[0], results[1])
         self.assertEqual(results[0]['acidburn'], 'obfuscateduser0')
         self.assertEqual(results[0]['zerocool'], 'obfuscateduser2')
+
+    def test_a_kind_no_parser_has_is_a_type_error(self):
+        class StubArchive:
+            ui_name = 'stub'
+            engine = mock.Mock()
+
+            @staticmethod
+            def get_file_content(_path):
+                return ''
+
+        class HostPrepper(SoSPrepper):
+            name = 'host'
+
+            def _get_items_for_hostname(self, _archive):
+                self.regex_items[self.given].add('gibson')
+                return []
+
+        hosts = SoSHostnameParser(config={})
+        prepper = HostPrepper(SoSOptions())
+        prepper.given = 'hostname'
+        # by default, the kinds of the parsers given
+        prep_material([hosts], StubArchive(), prepper)
+        # and the kind of a parser the run disabled is one
+        prepper.given = 'ip'
+        prep_material([hosts], StubArchive(), prepper, {'hostname', 'ip'})
+        prepper.given = 'host'
+        with self.assertRaisesRegex(TypeError, 'HostPrepper'):
+            prep_material([hosts], StubArchive(), prepper, {'hostname', 'ip'})
+        prepper = SoSPrepper(SoSOptions())
+        prepper.domains['host'].add('ellingson.com')
+        with self.assertRaises(TypeError):
+            prep_material([hosts], StubArchive(), prepper)
+
+    def test_a_renamed_parser_is_still_prepped(self):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        with mock.patch.object(SoSHostnameParser, 'name',
+                               'Host Name Parser'):
+            cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                           quiet=True, jobs=1)
+            target = join(workdir, 'target')
+            _write_tree(target, {
+                'etc/hostname': 'gibson.ellingson.com\n',
+                'var/log/messages': 'connect to gibson.ellingson.com\n',
+                'sos_logs/sos.log': 'quiet\n'})
+            cleaner.set_target_path(target)
+            cleaner.execute()
+            cleaner.finalize()
+        with open(join(target, 'var/log/messages'), encoding='utf-8') as f:
+            self.assertEqual(f.read(), 'connect to '
+                             'host0.obfuscateddomain0.com\n')
+
+    def test_a_kind_a_disabled_parser_has_is_no_error(self):
+        # the usernames prepper keeps the accounts' names whatever runs
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                       quiet=True, jobs=1,
+                                       disable_parsers=['username'])
+        self.assertNotIn('username_map', {parser.map_file_key
+                                          for parser in cleaner.parsers})
+        target = join(workdir, 'target')
+        _write_tree(target, {
+            'etc/hostname': 'gibson.ellingson.com\n',
+            'var/log/messages': 'connect to gibson.ellingson.com\n',
+            'sos_logs/sos.log': 'quiet\n'})
+        cleaner.set_target_path(target)
+        cleaner.execute()
+        cleaner.finalize()
+        with open(join(target, 'var/log/messages'), encoding='utf-8') as f:
+            self.assertNotIn('gibson', f.read())
 
     def test_local_hostname_seeded_first(self):
         """The report's own hostname is host0 and its domain is

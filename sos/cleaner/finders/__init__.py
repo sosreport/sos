@@ -38,7 +38,9 @@ class Finder():
     ``map_file_key`` and ``priority``, and ``find()``; ``write()`` too, if
     pass two writes a value otherwise than the map gives it, and
     ``known()``, if one that gives no values looks items up otherwise.
-    Then add it to the test that pins the order of each map's finders.
+    The finder tests hold every finder to a priority no other of its map
+    has, and one of the IP, IPv6 or MAC map to a line it finds an item
+    in, in their ``LINES``: add one there.
 
     :param mapping: The map of the parser that runs it
     :type mapping:  ``SoSMap``

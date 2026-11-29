@@ -44,6 +44,3 @@ class SoSUsernameParser(SoSCleanerParser):
     def _may_match(self, line):
         """No line holds a match: the parser has no pattern."""
         return False
-
-    def _parse_line(self, line):
-        return line, 0

@@ -104,22 +104,42 @@ class SoSCleanerParser():
     Writing a parser and its map:
 
     1. Set ``name``, ``map_file_key``, ``map_class`` and ``regex_pattern``,
-       whose group 1 is the item, and ``parser_skip_files``.
+       whose group 1 is the item, and ``parser_skip_files``. A parser
+       that keeps ``compile_regexes`` finds the items its map holds by
+       token, so its map sets ``use_token_lookup``; one whose items are
+       not words sets ``compile_regexes`` to False, on the parser and the
+       map, and finds them as step 4 says.
     2. Write each way items are found besides the pattern as a finder, a
        module of ``sos.cleaner.finders`` (see ``Finder``), never in
        ``scan_line()`` or ``_parse_line()``, so that pass one finds every
        item pass two replaces.
     3. For a costly pattern, give ``_may_match()`` a cheaper test every
-       match passes.
+       match passes. Pass two runs the pattern on every line that test
+       lets through.
     4. Replace forms that are only looked up, never given a value, with
        finders that give no values, or, where finding them takes the
        map's own tables, in ``_parse_known_forms()``, with those tables
        made in ``prepare_lookups()``.
     5. Give the map ``sanitize_item()`` and the hooks of ``SoSMap`` its
-       policy needs, and add it to the test that holds every map's
-       ``candidate()`` to its ``get()``.
+       policy needs, and add it to the tests that hold every map's
+       ``candidate()`` to its ``get()``, on items picked by hand and on
+       items made at random.
     6. Add the parser's forms to the tests of text that must stay as
        written.
+    7. Add the parser, named ``SoS<Name>Parser``, to ``SoSCleaner``'s
+       list of parsers and its imports, and '<name>' to the values of
+       --disable-parsers in sos-clean(1). Its place in the list is the
+       order the parsers clean a line in, each on what the one before
+       wrote: where its items hold another parser's, it comes before that
+       parser, or that parser's map leaves such items alone, as the
+       hostname map's ``heed_whole_words()`` leaves the 'cereal' of the
+       user name 'cereal_killer' to the username parser, which runs later.
+    8. Keep no state that changes what a later line or file yields: a
+       file may be cut into parts, see ``FileEngine.cut()``, and the
+       workers take files in any order, so what pass one and pass two see
+       differs. A cache that answers the same either way may stay, as the
+       hostname parser's memo of the line it was last asked about does. A
+       prepper keys its items by ``map_file_key`` without its '_map'.
     """
 
     name = 'Undefined Parser'
@@ -150,6 +170,12 @@ class SoSCleanerParser():
                             f"the base SoSMap has no values to give")
         self.mapping = self.map_class(self.regex_pattern, strict_tokenisation,
                                       config=config.get(self.map_file_key))
+        if self.compile_regexes and not self.mapping.use_token_lookup:
+            # each item's compiled regex alone would match it inside longer
+            # words, and count no miss
+            raise TypeError(f"{type(self).__name__} compiles regexes for "
+                            f"its items, and its map does not look them up "
+                            f"by token")
         self.skip_cleaning_files = skip_cleaning_files
         self._answers = None
         # whether the file being cleaned is one of parser_skip_files, see

@@ -105,6 +105,19 @@ class NestedArchiveTests(unittest.TestCase):
             return {member.name: tar.extractfile(member).read().decode()
                     for member in tar.getmembers() if member.isfile()}
 
+    def test_a_collect_preps_with_a_parser_disabled(self):
+        workdir = self._workdir()
+        outer = self._collect_dir(workdir)
+        target = f"{outer}.tar.xz"
+        self._tar(outer, target)
+        cleaner = self._clean(workdir, target,
+                              disable_parsers=['username'])
+        _, written = cleaner.execute()
+        cleaner.finalize()
+        for tarball in written:
+            for name, content in self._members(tarball).items():
+                self.assertNotIn('plague.example.com', content, name)
+
     def _clean_without_plague(self, **opts):
         """Clean a collect whose node plague cannot be packed.
 

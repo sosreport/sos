@@ -37,7 +37,7 @@ from sos.cleaner.exceptions import (CleanerFatalError, CleanerMoveError,
 from sos.cleaner.engine.collect import CollectScan
 from sos.cleaner.engine.context import RunContext, RunOptions, cleaner_message
 from sos.cleaner.engine.pipeline import NODE_LIMIT, ArchivePipeline, free_path
-from sos.cleaner.engine.prep import Prepping, dataset_sizes
+from sos.cleaner.engine.prep import Prepping, dataset_sizes, parser_kind
 from sos.cleaner.engine.workers import Children
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser
@@ -395,7 +395,8 @@ class SoSCleaner(SoSComponent):
                        prep_options=self.opts),
             self.parsers, self.rounds, self.children, self.cleaner_md,
             self.soslog, self.ui_log)
-        self.prep = Prepping(self.context)
+        self.prep = Prepping(self.context,
+                             {parser_kind(cls) for cls in parser_classes})
         self.prep.keep_items(self.prep.preppers())
         # how much of each map the mapping file filled
         self.loaded_sizes = dataset_sizes(self.parsers)
@@ -626,11 +627,12 @@ third party.
                                dest='treat_certificates',
                                help=(
                                    'How to treat certificate files '
-                                   '[.csr .crt .pem .key]. Defaults to '
-                                   '"obfuscate", which converts a '
-                                   'certificate to text first and removes '
-                                   'a certificate request. A file that '
-                                   'holds a private key is always removed.'))
+                                   '[.csr .crt .cert .cer .pem .key]. '
+                                   'Defaults to "obfuscate", which '
+                                   'converts a PEM certificate to text '
+                                   'first and removes a certificate '
+                                   'request. A file that holds a private '
+                                   'key is always removed.'))
         clean_grp.add_argument('--strict-tokenisation', default=False,
                                action='store_true',
                                dest='strict_tokenisation',

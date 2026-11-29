@@ -33,17 +33,32 @@ def dataset_sizes(parsers):
 
 
 def parser_kind(parser):
-    """The first word of ``parser``'s name in lower case, 'hostname' for
-    the Hostname Parser, by which the preppers key what they give it.
+    """The kind the preppers key what they give ``parser`` by: its
+    ``map_file_key`` without '_map', 'hostname' for the hostname map's. A
+    parser class serves as one of its instances does.
     """
-    return parser.name.lower().split()[0]
+    key = parser.map_file_key
+    return key[:-len('_map')] if key.endswith('_map') else key
 
 
-def prep_material(parsers, archive, prepper):
+def check_kinds(prepper, given, kinds):
+    """Raise a TypeError where a key of ``given``, what ``prepper`` gives
+    by parser kind, is none of ``kinds``, those of every parser the run
+    has, a disabled one's among them: its items would reach no map.
+    """
+    murphy = sorted(set(given) - set(kinds))
+    if murphy:
+        raise TypeError(
+            f"{type(prepper).__name__} gives items for "
+            f"{', '.join(map(repr, murphy))}, the kind of no parser")
+
+
+def prep_material(parsers, archive, prepper, kinds=None):
     """Read what ``prepper`` gives each of ``parsers`` for ``archive``,
-    ahead of the allocation round that feeds it to the maps.
+    ahead of the allocation round that feeds it to the maps, see
+    ``check_kinds()`` for ``kinds``, by default those of ``parsers``.
 
-    :returns:   ``{parser name: (files, items, regex_items, kinds)}``:
+    :returns:   ``{parser kind: (files, items, regex_items, kinds)}``:
                 the files to parse as ``[(path, content), ...]``, the items
                 in seeding order, the regex items, and the kind of each item
                 that is not a plain one, see ``SoSPrepper.item_kinds()``
@@ -61,6 +76,10 @@ def prep_material(parsers, archive, prepper):
             pname, prepper.get_items_for_map(pname, archive))
         material[pname] = (files, items, sorted(prepper.regex_items[pname]),
                            prepper.item_kinds(pname))
+    if kinds is None:
+        kinds = material
+    check_kinds(prepper, prepper.regex_items, kinds)
+    check_kinds(prepper, prepper.domains, kinds)
     return material
 
 
@@ -83,11 +102,18 @@ class Prepping():
 
     :param context:     What the run whose maps are prepped works with
     :type context:      ``RunContext``
+
+    :param kinds:       The kinds of every parser the run has, a disabled
+                        one's among them, see ``check_kinds()``; by default
+                        those of the context's parsers
+    :type kinds:        ``set``
     """
 
-    def __init__(self, context):
+    def __init__(self, context, kinds=None):
         self.context = context
         self.parsers = context.parsers
+        self.kinds = frozenset(
+            kinds if kinds is not None else map(parser_kind, self.parsers))
         # names the preppers know that are too short to be obfuscated
         self.short_names = set()
 
@@ -116,7 +142,7 @@ class Prepping():
         # waiting, is held only while the maps give out values
         prepped = [
             (prepper, archive,
-             prep_material(self.parsers, archive, prepper))
+             prep_material(self.parsers, archive, prepper, self.kinds))
             for prepper in self.preppers()
             for archive in archives
         ]
@@ -127,6 +153,7 @@ class Prepping():
         self._feed(prepped)
         self._load_audit_logs(archives)
         self.warn_of_short_names(sizes)
+        self.say_named_before()
 
     def _feed(self, prepped):
         """Pump what the preppers read, ``(prepper, archive, material)``,
@@ -163,8 +190,9 @@ class Prepping():
         for prepper in self.preppers():
             material = {parser_kind(parser): ([], [], [], {})
                         for parser in self.parsers}
-            given = {kind: found
-                     for kind, found in prepper.node_items(names).items()
+            given = prepper.node_items(names)
+            check_kinds(prepper, given, self.kinds)
+            given = {kind: found for kind, found in given.items()
                      if kind in material and found[0]}
             for kind, (items, regex_items) in given.items():
                 material[kind] = ([], items, sorted(regex_items), {})
@@ -194,7 +222,8 @@ class Prepping():
         """
         log_debug = self.context.log_debug
         if found is None:
-            found = prep_material(self.parsers, archive, prepper)
+            found = prep_material(self.parsers, archive, prepper,
+                                  self.kinds)
         for _parser in self.parsers:
             _parser.mapping.initializing = True
             pname = parser_kind(_parser)
@@ -262,7 +291,9 @@ class Prepping():
         """
         nikon = {}
         for prepper in preppers:
-            for kind, items in prepper.kept_items().items():
+            kept = prepper.kept_items()
+            check_kinds(prepper, kept, self.kinds)
+            for kind, items in kept.items():
                 nikon.setdefault(kind, set()).update(items)
         for parser in self.parsers:
             items = nikon.get(parser_kind(parser))
@@ -301,6 +332,8 @@ class Prepping():
         parsers_dict = {parser_kind(p): p for p in self.parsers}
         parser_audits_map = []
         for prepper in self.preppers():
+            if prepper.audit_logs_re:
+                check_kinds(prepper, [prepper.name], self.kinds)
             if prepper.audit_logs_re and prepper.name in parsers_dict.keys():
                 parser_audits_map.append(
                     (prepper, parsers_dict[prepper.name]))
@@ -407,6 +440,24 @@ class Prepping():
         for archive in archives:
             archive.packed_dirs = archive.load_packed_dirs()
             archive.prep_files = archive.members_read = None
+
+    def say_named_before(self):
+        """Name, on the console alone, the user names of three characters
+        or fewer that the mapping file holds, from a run that was given
+        them with --usernames: each is obfuscated wherever it stands in
+        this run too, as 'pm' is in '10:00 PM', see
+        ``SoSUsernameMap.too_short()``. Nothing else tells the user so.
+        """
+        if self.context.options.quiet:
+            return
+        for parser in self.parsers:
+            if parser.map_file_key != 'username_map':
+                continue
+            pool_on_the_roof = sorted(parser.mapping.named_before())
+            if pool_on_the_roof:
+                print(f"User names of three characters or fewer that the "
+                      f"mapping file holds, obfuscated wherever they stand: "
+                      f"{', '.join(pool_on_the_roof)}")
 
     def warn_of_short_names(self, sizes):
         """Say which names the preppers know to be real are left as

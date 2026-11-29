@@ -1022,6 +1022,29 @@ class MapRuleTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             SerialParser({})
 
+    def test_a_parser_with_compiled_regexes_looks_up_by_token(self):
+        class SerialParser(SoSCleanerParser):
+            name = 'Serial Parser'
+            regex_pattern = re.compile(r'\b(SN-[A-Z0-9]{8})\b')
+            map_file_key = 'serial_map'
+            map_class = _CountingMap
+
+        with self.assertRaises(TypeError):
+            SerialParser({})
+
+        class TokenMap(_CountingMap):
+            use_token_lookup = True
+
+        class TokenParser(SerialParser):
+            map_class = TokenMap
+
+        class PatternParser(SerialParser):
+            compile_regexes = False
+
+        for cls in (TokenParser, PatternParser):
+            with self.subTest(parser=cls.__name__):
+                self.assertIsInstance(cls({}).mapping, _CountingMap)
+
     def test_a_map_with_no_values_to_give_counts_the_item(self):
         # pylint: disable-next=abstract-method
         class NoValues(SoSMap):

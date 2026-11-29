@@ -456,7 +456,6 @@ class ArchiveRun():
                 name = name.removesuffix('-obfuscated')
             return (self.context.obfuscate_string(name),) + joined
         finally:
-            # a map frozen already is another caller's to thaw
             add_misses(misses, {p.map_file_key: p.mapping.thaw()
                                 for p in frozen})
 
