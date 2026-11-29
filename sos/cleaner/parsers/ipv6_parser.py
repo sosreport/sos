@@ -8,10 +8,8 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
-import ipaddress
 import re
-from sos.cleaner.codecs.ipv6 import (netstat_addresses,
-                                     socket_addresses, socket_form)
+from sos.cleaner.codecs.ipv6 import netstat_addresses
 from sos.cleaner.parsers import SoSCleanerParser
 from sos.cleaner.mappings import ADDRESS_ESCAPE, ESCAPE_END
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
@@ -21,21 +19,6 @@ _NAME_RUN = re.compile(
     r'(?<![0-9a-zA-Z:])([0-9a-fA-F]*:[0-9a-fA-F:]*)(?:/([0-9]{1,3}))?'
     r'(?![0-9a-zA-Z:])'
 )
-# an Open vSwitch flow's 128-bit register as it holds an address, in hex
-# without its leading zeros: matched, as 'xxreg0=0x20010db8...0009', with
-# or without a mask, or set or loaded, whole, as 'set_field:0x2001...->
-# xxreg1' or 'load:0x2001...->NXM_NX_XXREG0[]', or by its upper or lower
-# 64 bits, as 'load:0x20010db800770013->NXM_NX_XXREG0[64..127]' and
-# 'load:0x9->NXM_NX_XXREG0[0..63]'
-_XXREG_MATCH = re.compile(
-    r'\bxxreg[0-3]=0x([0-9a-f]{1,32})(?:/0x([0-9a-f]{1,32}))?'
-    r'(?![0-9a-zA-Z])')
-_XXREG_LOAD = re.compile(
-    r'\b(?:load|set_field):0x([0-9a-f]{1,32})(?:/0x([0-9a-f]{1,32}))?->'
-    r'(?:NXM_NX_XXREG|xxreg)([0-3])(?:\[(0\.\.127|64\.\.127|0\.\.63)?\])?'
-    r'(?![\w\[])')
-_UPPER, _LOWER = '64..127', '0..63'
-_HALF = (1 << 64) - 1
 
 
 class SoSIPv6Parser(SoSCleanerParser):
@@ -48,6 +31,7 @@ class SoSIPv6Parser(SoSCleanerParser):
     """
 
     name = 'IPv6 Parser'
+    priority = 30
     map_file_key = 'ipv6_map'
     map_class = SoSIPv6Map
     # Attention: note that this is a single long regex, not several entries
@@ -130,8 +114,9 @@ class SoSIPv6Parser(SoSCleanerParser):
                           for begin, end in columns)
             if dropped:
                 continue
-            if self._overlaps_written(start, match.end(1)):
-                # a value written before and what follows it is no address
+            if self._claimed(start, match.end(1)):
+                # what an earlier stage replaced, with what follows it, is
+                # no address
                 continue
             if line.endswith(' fh ', 0, start):
                 # tc's u32 filter handle, as 'fh 800::800': its hash
@@ -152,105 +137,10 @@ class SoSIPv6Parser(SoSCleanerParser):
         # between them, or has '::' in it. A time of day has neither
         return '::' in line or line.count(':') >= 7
 
-    def _parse_known_forms(self, line):
-        found = []
-        for start, end, forms in socket_addresses(line):
-            for address, swapped in forms:
-                if self.mapping.taken_as_fake(address.compressed):
-                    break
-                value = self.mapping.known(address.compressed)
-                if value is not None:
-                    found.append((start, end, socket_form(value, swapped)))
-                    break
-        if 'xxreg' in line or 'XXREG' in line:
-            found.extend(self._flow_registers(line))
-        if self._may_match(line):
-            found.extend(self._known_glued(line))
-        return self._put_outside(line, found)
-
-    def _flow_registers(self, line):
-        """The ``(start, end, value)`` of each address an Open vSwitch flow
-        writes in a 128-bit register, see _XXREG_MATCH and _XXREG_LOAD, that
-        the map knows, written as the flow writes it. A register holds
-        other numbers as well, so none is given a value here. The upper 64
-        bits loaded alone are the /64 they start; with the lower 64 bits of
-        the same register loaded on the line too, before or after, they
-        are the address both make, and both are written from its value.
-        """
-        found = []
-        for match in _XXREG_MATCH.finditer(line):
-            found.extend(self._known_register(match))
-        salami = {}
-        for match in _XXREG_LOAD.finditer(line):
-            part = match.group(4)
-            if part not in (_UPPER, _LOWER):
-                found.extend(self._known_register(match))
-                continue
-            held = salami.setdefault(match.group(3), {})
-            if part in held:
-                found.extend(self._known_half(held.pop(part)))
-            held[part] = match
-            if len(held) == 2:
-                found.extend(self._known_halves(held.pop(_UPPER),
-                                                held.pop(_LOWER)))
-        for held in salami.values():
-            for match in held.values():
-                found.extend(self._known_half(match))
-        return found
-
-    def _register_value(self, item):
-        """The value of ``item``, an address or a network, as an integer,
-        if the map knows it."""
-        if self.mapping.taken_as_fake(item):
-            return None
-        value = self.mapping.known(item)
-        if value is None:
-            return None
-        return int(ipaddress.IPv6Interface(value).ip)
-
-    def _known_register(self, match):
-        """The ``(start, end, value)`` of a whole register's address, or of
-        the network a prefix mask after it makes, if the map knows it."""
-        number = int(match.group(1), 16)
-        items = [ipaddress.IPv6Address(number).compressed]
-        if match.group(2) is not None:
-            mask = int(match.group(2), 16)
-            plen = 128 - (~mask & ((1 << 128) - 1)).bit_length()
-            if mask >> 128 == 0 and mask == ((1 << plen) - 1) << (128 - plen):
-                items.insert(0, ipaddress.IPv6Network(
-                    (number, plen), strict=False).compressed)
-        for item in items:
-            value = self._register_value(item)
-            if value is not None:
-                return [(match.start(1), match.end(1), f"{value:x}")]
-        return []
-
-    def _known_half(self, match):
-        """The ``(start, end, value)`` of the upper 64 bits of a register
-        loaded alone, as the /64 they start, if the map knows it. The
-        lower 64 bits alone cannot be told from any other number."""
-        if match.group(4) != _UPPER or len(match.group(1)) > 16:
-            return []
-        network = ipaddress.IPv6Network((int(match.group(1), 16) << 64, 64))
-        value = self._register_value(network.compressed)
-        if value is None:
-            return []
-        return [(match.start(1), match.end(1), f"{value >> 64:x}")]
-
-    def _known_halves(self, upper, lower):
-        """The ``(start, end, value)`` of both halves of a register loaded
-        on one line, from the value of the address they make, if the map
-        knows it, else of the upper half alone, see ``_known_half()``. A
-        host whose value is no address of its /64's value keeps its own
-        upper bits."""
-        if len(upper.group(1)) > 16 or len(lower.group(1)) > 16:
-            return []
-        whole = int(upper.group(1), 16) << 64 | int(lower.group(1), 16)
-        value = self._register_value(ipaddress.IPv6Address(whole).compressed)
-        if value is None:
-            return self._known_half(upper)
-        return [(upper.start(1), upper.end(1), f"{value >> 64:x}"),
-                (lower.start(1), lower.end(1), f"{value & _HALF:x}")]
+    def _parse_known_boundaries(self, line):
+        if not self._may_match(line):
+            return 0
+        return self._claim_outside(line, self._known_glued(line))
 
     def _known_glued(self, line):
         """The ``(start, end, value)`` of each match ``_matches()`` takes
@@ -308,7 +198,7 @@ class SoSIPv6Parser(SoSCleanerParser):
 
     def _parse_known_name(self, name):
         if ':' not in name:
-            return name, 0
+            return 0
         found = []
         for match in _NAME_RUN.finditer(name):
             text, plen = match.group(1), match.group(2)
@@ -322,4 +212,4 @@ class SoSIPv6Parser(SoSCleanerParser):
             value = self.mapping.known(text)
             if value is not None:
                 found.append((match.start(1), match.end(1), value))
-        return self._put_outside(name, found)
+        return self._claim_outside(name, found)

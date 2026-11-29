@@ -13,7 +13,8 @@ import re
 
 from sos.cleaner.finders import Finder
 from sos.cleaner.codecs.ipv6 import (compact_addresses, compact_form,
-                                     netstat_addresses)
+                                     netstat_addresses, socket_addresses,
+                                     socket_form)
 from sos.cleaner.codecs.mac import colons, eui64_mac, with_eui64
 
 # a link-local IPv6 address, which may end in an interface ID formed from a
@@ -41,6 +42,9 @@ class EUI64LinkLocal(Finder):
     map_file_key = 'mac_map'
     priority = 10
     counts_all = True
+
+    def prepare(self):
+        self.mapping.guid_values()
 
     def key(self, address):
         """The address the interface ID of the link-local IPv6 ``address``
@@ -94,5 +98,34 @@ class EUI64LinkLocal(Finder):
             address = ipaddress.IPv6Address(int(written, 16))
             return compact_form(with_eui64(address.compressed, value, flip))
         return with_eui64(written, value, flip)
+
+
+class EUI64SocketTable(Finder):
+    """The EUI-64 link-local addresses /proc/net/tcp6, udp6 and raw6 write
+    as 32 hex digits in host-endian 32-bit words, see
+    ``socket_addresses()``, where the MAC map knows the underlying MAC
+    address. Each slot is tried word-swapped first and then as it stands,
+    and is never given a value here.
+    """
+
+    map_file_key = 'mac_map'
+    priority = 100
+    gives_values = False
+    in_names = False
+
+    def resolve(self, line, claimed):
+        found = []
+        for start, end, forms in socket_addresses(line):
+            if claimed(start, end):
+                continue
+            for address, swapped in forms:
+                mac = eui64_mac(address.compressed)
+                fake = (None if mac is None or self.mapping.taken_as_fake(mac)
+                        else self.mapping.known(mac))
+                if fake is not None:
+                    found.append((start, end, socket_form(
+                        with_eui64(address.compressed, fake), swapped)))
+                    break
+        return found
 
 # vim: set et ts=4 sw=4 :

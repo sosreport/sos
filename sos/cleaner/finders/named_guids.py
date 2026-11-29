@@ -20,9 +20,9 @@ NAMED_GUID = re.compile(
 
 class NamedGUIDs(Finder):
     """Each GUID a line names as one, written as 16 digits. Pass two
-    first replaces every GUID the map knows, wherever it stands, in the
-    MAC parser's ``_parse_known_forms()``; this replaces what that left,
-    as a GUID after '0X', or counts it as a miss.
+    first replaces every GUID the map knows, wherever it stands, via
+    ``BareMacs``; this replaces what that left, as a GUID after '0X', or
+    counts it as a miss.
     """
 
     map_file_key = 'mac_map'

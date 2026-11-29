@@ -11,6 +11,7 @@ from os.path import join
 from unittest import mock
 
 from sos.cleaner.archives.generic import DataDirArchive
+from sos.cleaner.finders.held_words import HeldWords
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.engine.scan import ScanResult, module_words_in
@@ -588,7 +589,7 @@ class OrganizationLabelTests(unittest.TestCase):
         parser = SoSHostnameParser(config={})
         parser.mapping.add_domain('quintarra.net')
         parser.mapping.add_domain('nightjar.net')
-        parser.mapping.leave_module_words({'nightjar'})
+        parser.mapping.leave_report_words((), {'nightjar'})
         org = parser.mapping.get('quintarra')
         # as /etc/hosts' '10.77.1.5 quintarra' and '10.77.1.6 nightjar'
         # give them, after the host's own name loaded its domain
@@ -702,7 +703,7 @@ class OrganizationLabelTests(unittest.TestCase):
                                  'sys/module/snd_hda_intel/parameters/x',
                                  'sys/module/kvm/initstate', 'sys/kernel'])
         self.assertEqual(words, {'nightjar', 'intel'})
-        parser.mapping.leave_module_words(words)
+        parser.mapping.leave_report_words((), words)
         self.assertEqual(parser.parse_line(line)[0], line)
         self.assertEqual(parser.parse_line('a.lab.nightjar.net')[0].count(
             'nightjar'), 0)
@@ -919,8 +920,8 @@ class SingleLabelDomainTests(unittest.TestCase):
             for num in range(count):
                 parser.mapping.add(f"nas{num:03d}.lan")
             parser.generate_item_regexes()
-            self.assertEqual(len(parser.mapping._word_held) >
-                             parser.mapping._held_one_by_one, count == 40)
+            self.assertEqual(len(parser.mapping.held_words()) >
+                             HeldWords.one_by_one, count == 40)
             value = parser.mapping.get('nas002.lan')
             short = value.split('.')[0]
             for line, cleaned in (
@@ -932,6 +933,52 @@ class SingleLabelDomainTests(unittest.TestCase):
                     ('nas002 and nas003', 'nas002 and nas003')):
                 with self.subTest(count=count, line=line):
                     self.assertEqual(parser.parse_line(line)[0], cleaned)
+
+    def test_a_held_name_joined_to_a_word_by_an_underscore_is_left(self):
+        # there it is part of an identifier, not the host's name
+        parser = self._parser()
+        for name in ('proxy.halcyonix.net', 'smtp.halcyonix.net'):
+            parser.mapping.add(name)
+        parser.generate_item_regexes()
+        self.assertEqual(parser.mapping.held_words(), {'proxy', 'smtp'})
+        proxy = parser.mapping.get('proxy.halcyonix.net')
+        smtp = parser.mapping.get('smtp.halcyonix.net')
+        word, mail = proxy.split('.')[0], smtp.split('.')[0]
+        for line, cleaned in (
+                ('http_proxy=http://proxy.halcyonix.net:3128 '
+                 'https_proxy=http://proxy.halcyonix.net:3128 '
+                 'no_proxy=localhost',
+                 f"http_proxy=http://{proxy}:3128 "
+                 f"https_proxy=http://{proxy}:3128 no_proxy=localhost"),
+                ('smtp_tls_security_level=may for smtp.halcyonix.net',
+                 f"smtp_tls_security_level=may for {smtp}"),
+                ('proxy_hostname = proxy.halcyonix.net',
+                 f"proxy_hostname = {proxy}"),
+                # standing alone beside its full name it is the host's,
+                # and so it is still where joined otherwise
+                ('proxy.halcyonix.net is proxy', f"{proxy} is {word}"),
+                ('postfix/smtp[3011]: relay=smtp.halcyonix.net',
+                 f"postfix/{mail}[3011]: relay={smtp}"),
+                ('proxy=http://proxy.halcyonix.net:3128',
+                 f"{word}=http://{proxy}:3128")):
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line)[0], cleaned)
+
+    def test_a_held_name_that_holds_another_is_replaced_whole(self):
+        # the held names a line holds are claimed at once: of two that
+        # overlap, the one that starts first stands, as 'x-postfix' does
+        # over the word 'postfix' it ends in
+        parser = self._parser('lan')
+        parser.mapping.leave_report_words({'postfix'}, ())
+        for name in ('x-postfix.lan', 'postfix.example.com'):
+            parser.mapping.add(name)
+        parser.generate_item_regexes()
+        self.assertEqual(parser.mapping.held_words(),
+                         {'postfix', 'x-postfix'})
+        value = parser.mapping.get('x-postfix.lan')
+        line = 'x-postfix.lan postfix.example.com x-postfix'
+        self.assertEqual(parser.parse_line(line)[0].split()[-1],
+                         value.split('.')[0])
 
     def test_a_short_name_a_hosts_like_source_gives_is_replaced(self):
         parser = self._parser('home')

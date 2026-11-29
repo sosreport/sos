@@ -8,6 +8,7 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import itertools
 import re
 from sos.cleaner.parsers import SoSCleanerParser
 from sos.cleaner.mappings import ESCAPE_END
@@ -26,8 +27,9 @@ _LOGIN = re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} RHOST +|'
 
 
 # the rest of a host name from where one may start, its end group 4: the
-# same in each of the parser's patterns
-_NAME = r'[a-zA-Z0-9-\.]{1,200}\.[a-zA-Z]{1,63}(\b|_)'
+# same in each of the parser's patterns. A '_' after the name is left to
+# the next one, which may start there
+_NAME = r'[a-zA-Z0-9-\.]{1,200}\.[a-zA-Z]{1,63}(\b|(?=_))'
 
 
 def _name_pattern(start):
@@ -50,6 +52,7 @@ def _client_start(line):
 class SoSHostnameParser(SoSCleanerParser):
 
     name = 'Hostname Parser'
+    priority = 10
     map_file_key = 'hostname_map'
     map_class = SoSHostnameMap
     # the line match_kind() was last asked about, and _client_start() of it
@@ -99,52 +102,89 @@ class SoSHostnameParser(SoSCleanerParser):
         r'(?<![\w-])((?:dc\s*=\s*[a-z0-9-]+\s*,\s*)+dc\s*=\s*[a-z0-9-]+)'
         r'(?![\w-])', re.I)
     _dc = re.compile(r'dc\s*=', re.I)
+    # the names the pattern finds come before the items the map holds,
+    # then the short names held as words and the labels of organizations
+    line_stages = ('_look_up', '_parse_line', '_known_items', '_held_words',
+                   '_label_contexts')
+    finder_stages = frozenset(('pattern', 'known_forms', 'held_words',
+                               'label_contexts'))
+    # the last label of a name, with the separator before it, see _claim()
+    _last_label = re.compile(r'[._-][^._-]*\Z')
 
-    def _parse_stages(self, line, tokens):
-        """We are overriding parent method since we need to swap ordering of
-        _parse_line_with_compiled_regexes and _parse_line calls. A short
-        name kept as a word is replaced where the line holds its full name
-        too, see ``SoSHostnameMap.held_with_full_name()``, and the label of
-        an organization where it names the organization's domain, see
-        ``SoSHostnameMap.label_contexts()``.
+    def _claim(self, found, ordered=False):
+        """A value claims the labels it ends with as the name is written,
+        but for case, as a domain of one label the map keeps or the
+        top-level domain, as an open tail, see ``LineClaims``: a later
+        parser replaces what it finds there, as the keyword parser does
+        such a label given as a keyword, and the value stands elsewhere.
         """
-        held = self.mapping.held_with_full_name(line)
-        line, count = self._look_up(line)
-        line, _count = self._parse_line(line)
-        count += _count
-        if self.compile_regexes:
-            line, _rcount = self._parse_line_with_compiled_regexes(line,
-                                                                   tokens)
-            count += _rcount
-        for word in held:
-            line, _hcount = self._put_known(
-                line, word, self.mapping.get_regex_result(word))
-            count += _hcount
-        line, _lcount = self._put_outside(
-            line, self.mapping.label_contexts(line, tokens))
-        return line, count + _lcount
+        return super()._claim(self._opened(found), ordered)
+
+    def _opened(self, found):
+        """Each of ``found`` with where its open tail starts."""
+        line = self._claims.line
+        for start, end, value in found:
+            text = line[start:end]
+            text_end, value_end = len(text), len(value)
+            while True:
+                cut = self._last_label.search(text, 0, text_end)
+                kept = self._last_label.search(value, 0, value_end)
+                if not (cut and kept and cut.start() and kept.start()) or \
+                        len(cut.group()) != len(kept.group()) or \
+                        cut.group().lower() != kept.group().lower():
+                    break
+                text_end, value_end = cut.start(), kept.start()
+            yield start, end, value, start + text_end
+
+    def _held_words(self, line):
+        """The stage that replaces a short name kept as a word where the
+        line holds its full name too: the finders of the stage
+        'held_words', see ``HeldWords``.
+
+        :returns: The number of places replaced
+        :rtype: ``int``
+        """
+        return self._run_lookups(line, 'held_words')
+
+    def _label_contexts(self, line):
+        """The stage that replaces the label of an organization where it
+        names the organization's domain: the finders of the stage
+        'label_contexts', see ``LabelContexts``.
+
+        :returns: The number of labels replaced
+        :rtype: ``int``
+        """
+        return self._run_lookups(line, 'label_contexts')
 
     def _matches(self, line):
         """The matches of the pattern and, where there are any, of the
         runs of dc= components that write a domain as an LDAP DN and of
-        the names the map knows that hold a '_', in order: of two that
-        overlap, the one that starts first.
+        the patterns of the finders of the stage 'pattern', see
+        ``UnderscoreNames``, in order: of two that overlap, the one that
+        starts first, and of two that start in one place, a finder's.
         """
         # a DN holds 'dc=' in some case, and under re.I only 'D' and 'C'
         # match 'd' and 'c' besides themselves
         dns = list(self.dn_pattern.finditer(line)) \
             if '=' in line and self._dc.search(line) else []
-        named = self.mapping.underscore_names() if '_' in line else None
-        if named is not None:
-            # first, of two that start in one place
-            dns = list(named.finditer(line)) + dns
+        for finder in self._running.looking_up:
+            named = finder.pattern(line) if finder.stage == 'pattern' \
+                else None
+            if named is not None:
+                dns = list(named.finditer(line)) + dns
         pattern = self._pattern(line)
         if not dns:
             return self._not_settings(line, pattern.finditer(line))
         found = []
         done = 0
-        for match in sorted(dns + list(pattern.finditer(line)),
-                            key=lambda match: match.start(1)):
+
+        def start(match):
+            # a name the pattern starts at its '_' starts after it, where the
+            # match of a known name may start too, and wins
+            return match.start(1) + (match.re is pattern and
+                                     match.group(1).startswith('_'))
+
+        for match in sorted(dns + list(pattern.finditer(line)), key=start):
             if match.start(1) >= done:
                 found.append(match)
                 done = match.end(1)
@@ -177,23 +217,30 @@ class SoSHostnameParser(SoSCleanerParser):
     def _setting(line, match):
         """Whether ``match`` is written where a setting's name is"""
         start, end = match.start(1), match.end(1)
+        # the '_' the name leaves to the next is the setting's too
+        end += line.startswith('_', end)
         after = line[end:end + 1]
         return after == '=' or \
             (after == '}' and line[max(0, start - 2):start] == '${')
 
     def _parse_name(self, name):
-        name, count = self._parse_known_forms(name)
-        name, more = self._replace_matches(name, self.mapping.get_in_name)
-        return name, count + more
+        return self._known_forms(name) + \
+            self._replace_matches(name, self.mapping.get_in_name)
 
     def prepare_lookups(self):
+        super().prepare_lookups()
         self.mapping.make_lookup_tables()
 
-    def _parse_known_forms(self, line):
+    def _look_up(self, line):
+        """The lookups of every parser, then ``_known_forms()``."""
+        return super()._look_up(line) + self._known_forms(line)
+
+    def _known_forms(self, line):
         """Replace the names and domains the map knows where they are
-        written in another form, see ``SoSHostnameMap.known_forms()``.
+        written in another form: the finders of the stage
+        'known_forms', see ``Finder.stage``.
         """
-        return self._put_outside(line, self.mapping.known_forms(line))
+        return self._run_lookups(line, 'known_forms')
 
     def _cuts(self, word):
         """Also what the pattern takes: a domain inside a user name or a
@@ -202,14 +249,18 @@ class SoSHostnameParser(SoSCleanerParser):
             self.parse_string_for_keys(word) != word
 
     def scan_name(self, name):
-        return self._scan_matches(name, self.mapping.candidate_in_name)
+        return list(self._scan_matches(name, self.mapping.candidate_in_name))
 
-    def scan_line(self, line):
+    def scan_items(self, line):
         """A line that names the client of a login, see _LOGIN, is scanned
         as an audit record is from where it does, see scan_record().
         """
-        found = super().scan_line(line)
-        start = _client_start(line) if found else None
+        found = iter(super().scan_items(line))
+        first = next(found, None)
+        if first is None:
+            return ()
+        found = itertools.chain((first,), found)
+        start = _client_start(line)
         if start is None:
             return found
         return self._without_held(found, start)
@@ -219,7 +270,7 @@ class SoSHostnameParser(SoSCleanerParser):
         record held back its key, see ``SoSHostnameMap.add_item()``: such a
         name's candidate is that short name.
         """
-        found = super().scan_line(text)
+        found = list(super().scan_items(text))
         if not found:
             return found
         return self._without_held(found)

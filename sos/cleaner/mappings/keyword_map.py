@@ -28,6 +28,8 @@ class SoSKeywordMap(SoSMap):
 
     _value_re = re.compile(r'^obfuscatedword(\d+)$')
     takes_word_values = True
+    # keywords and people's full names, see add_item()
+    obfuscated_everywhere = True
     # a Java system property, as a command line or a unit file sets one:
     # '-Dnightjar.db.host=db1' holds the word 'nightjar'
     _define = re.compile(r'(?<![\w-])-D(?=[A-Za-z0-9])')
@@ -157,6 +159,11 @@ class SoSKeywordMap(SoSMap):
         whole = self._apply_word_boundaries(pattern)
         after_define = rf'(?<=(?<![\w-])(?-i:-D)){pattern}(?![a-z0-9])'
         return re.compile(rf"{after_define}|{whole}", re.I)
+
+    def form_key(self, text):
+        """As ``SoSMap.form_key()``, with the words of ``text`` joined by
+        one space, as they are found joined in any way."""
+        return ' '.join(re.split(r'[\s._-]+', text.lower())).strip()
 
     def sanitize_item(self, item):
         while True:

@@ -44,9 +44,10 @@ status 3.
 .LP
 A file that cannot be obfuscated, because it cannot be read as its type requires or because a
 parser fails on it, is removed from the archive and named in a warning, as files that cannot be
-obfuscated are by default; this does not change the exit status. A directory whose obfuscated
-name something beside it has already, as when two names obfuscate to one, is given that name with
-\-1, \-2 and so on appended. A directory that still cannot be renamed keeps its name and is counted
+obfuscated are by default; this does not change the exit status. A file, directory or symbolic
+link whose obfuscated name something beside it has already, as when two names obfuscate to one, is
+given that name with \-1, \-2 and so on appended, the same one on every run. A directory that still
+cannot be renamed keeps its name and is counted
 in a warning, the other directories are still renamed, and the command then exits with status 3.
 In a report collected by
 \fBsos collect\fR, a node's report that cannot be obfuscated is left out and named in a warning,
@@ -118,12 +119,22 @@ such as 'samba', is left as written where it stands alone, since it would otherw
 replaced in ordinary text and paths throughout the report. The full name is still
 obfuscated, and so is the short name on a line that also holds the full name, as an
 \fI/etc/hosts\fR entry does. A warning says how many short names are left so, and the
-console names them; no log does, since the logs ship in the archive. Any other short name is obfuscated in the names of files too, as those of
+console names them, at most ten with a count of the rest; no log does, since the logs ship
+in the archive. Any other short name is obfuscated in the names of files too, as those of
 virtual machines and cluster nodes are, which sos names files after. The short name of a
 host that only audit records, sshd's and PAM's log lines, or faillock's list of failed
 logins name as the client of a login is also left as written where it stands alone. This
 does not apply to the name of the host that generated the report, which is always
 obfuscated.
+
+An IPv4 address written right after a host's obfuscated name and a dot, as rsyslog writes
+\fIremote/foo.10.0.0.1.log\fR, is obfuscated too, and so is any other run of four numbers
+written there but a version, as an OID may be. After a short name left as written, after a
+word given only with \fB\-\-keywords\fR, after a host's short name that starts a name in a
+domain the report does not name, as \fIfoo.example.net\fR, and after any other word and a
+dot, where versions and libraries are written so, as in \fIlibfoo.so.10.0.0.1\fR, an
+address is obfuscated only where the report also names it elsewhere. Once obfuscated, an
+address is obfuscated wherever the report writes it, even as a version.
 
 A name under such a domain that is written after '*.', as 'apps.redhat.com' is in the
 wildcard '*.apps.redhat.com', is obfuscated as a domain itself, so that the wildcard, the name
@@ -185,15 +196,17 @@ discovered by the username parser.
 
 A host or user name of three characters or fewer that sos finds on its own is
 left as written, since so short a name is usually also an ordinary word. A
-warning says how many of them the host's own names, /etc/hosts and the
-configuration files sos reads name, on every run that meets them; one named
-only elsewhere, as in a log, is not counted. The names themselves are printed
-on the console only, since the logs ship in the archive, where the names stay as
-written. A username of two or three characters given with this option is
-obfuscated, and any such name can be given with \fB\-\-keywords\fR. Such a
-name is then held in the mapping file, and every later run that uses the file
-obfuscates it wherever it stands too, given again or not, as 'pm' is in the
-time '10:00 PM': the console names those names at the start of the run.
+warning says how many of them the run met, on every run that meets them,
+once it has read every file for names: those the host's own names, /etc/hosts
+and the configuration files sos reads name, and those only a log names, as
+the 'db1' of a 'db1.example.com' that a log alone holds. The names themselves
+are printed on the console only, at most ten of them with a count of the rest,
+since the logs ship in the archive, where the names stay as written. A
+username of two or three characters given with this option is obfuscated, and
+any such name can be given with \fB\-\-keywords\fR. Such a name is then held
+in the mapping file, and every later run that uses the file obfuscates it
+wherever it stands too, given again or not, as 'pm' is in the time '10:00 PM':
+the console names those names at the start of the run.
 
 A username longer than eight characters is also obfuscated where \fBps\fR,
 \fBtop\fR, \fBw\fR, \fBwho\fR or \fBlast\fR cut it short, as in 'crashov+'
@@ -204,8 +217,10 @@ left as written, since it may be an ordinary word, as 'security' is.
 .B \-\-treat-certificates {obfuscate|keep|remove}
 How to treat certificate files (.csr, .crt, .cert, .cer, .pem, .key, in lower
 case) found in the archive.
-\fBobfuscate\fR converts a certificate in PEM form to text and then obfuscates
-it, and removes a certificate request, which cannot be converted. A certificate
+\fBobfuscate\fR converts a certificate in PEM form to text, written as the
+file's name with .text appended, and then obfuscates it, and removes a
+certificate request, which cannot be converted. A symbolic link to a
+certificate so converted points to its text. A certificate
 in DER form, as a .cer file may be, is a binary file, removed unless
 \fB\-\-keep-binary-files\fR is given. \fBkeep\fR leaves the
 file in place unmodified, and \fBremove\fR deletes it. A file so named that
@@ -260,6 +275,12 @@ from this run are not written to FILE, while the other sections are loaded and u
 What only that section holds, such as keywords given to an earlier run, is not obfuscated unless it
 is given again.
 
+A section that gives one value to more than one item, as a file edited by hand may, is loaded as
+it is, and those items are written alike in the obfuscated archive. The run warns of it, naming
+each such section and how many of its values are shared, but no item or value. Two spellings of
+one item, as a name in upper and in lower case, or an address with and without its prefix
+length, share a value by design and are not counted.
+
 If FILE is a symbolic link, the file it points to is the one read, locked and replaced, so
 long as the link is root's or that of the user running sos, and is not in a directory anyone
 may write to; any other link stops the run before anything is read. A link put at the path
@@ -276,9 +297,12 @@ Default: /etc/sos/cleaner/default_mapping
 The number of worker processes that clean the files of an archive, in both passes. It must be at
 least 1. A text file larger than 16 MiB is cut at the ends of its lines into up to this many
 parts, which the workers clean side by side; it is written as it would be whole. A line is
-cleaned whole, however long, so a worker needs memory of up to about 50 times the longest line
-it cleans, more as the line holds more names and addresses: about 800 MiB for a JSON file of
-32 MiB written on one line, or for one of 16 MiB that lists addresses. Each part is
+cleaned whole, however long, so a worker needs memory of about 6 times the longest line it
+cleans: about 220 MiB for a JSON file of 32 MiB written on one line, and about 400 MiB for one
+of 64 MiB. A line dense with names and addresses, as an OVSDB dump may be, needs more: about
+100 bytes in the worker for each it holds, and in every process, the main one too, about 1 KiB
+for each distinct one, so that a line of 32 MiB of distinct addresses alone needs about 1.7 GiB
+in its worker and 1.5 GiB in the main process. Each part is
 cleaned into a copy beside the file, and the copies are put together when the pass ends, so the
 files larger than 16 MiB need about as much free room again. The nodes of a report collected by
 \fBsos collect\fR are all scanned before any is cleaned: each node's report is read once by a
@@ -353,7 +377,8 @@ Note that uncompressed tarballs produced by the report \fB\-\-pack-dir\fR option
 option: each is unpacked where its directory was, obfuscated as the rest of the report
 is, and packed again under its obfuscated name. One that cannot be unpacked safely, as
 when a member lies outside its directory or under a link, is removed with a warning.
-\fB\-\-dry-run\fR on a directory does not look inside them.
+\fB\-\-dry-run\fR on a directory, which it leaves as it is, unpacks them in the temporary
+directory instead and scans them there.
 
 Files under /sys/firmware, /sys/fs, /sys/kernel/debug and /sys/module that cannot be
 obfuscated, such as ACPI tables, are the kernel's own data and are kept with or without
@@ -419,7 +444,9 @@ The following exit statuses say what became of the obfuscation, for \fBsos clean
 .B 0
 The obfuscation is complete as far as the run can tell: nothing that status 3 describes
 happened. An item written in a form that no parser recognizes is neither found nor counted, so
-review the archive before it is shared.
+review the archive before it is shared. Among such forms are the relative owner names of a DNS
+reverse zone, as the zone files of a BIND server often write them: their octets, or the nibbles
+of an IPv6 address, through which a MAC address may be read back, are kept.
 .TP
 .B 3
 The obfuscation is incomplete. The archive was written, but items were left in it as they were

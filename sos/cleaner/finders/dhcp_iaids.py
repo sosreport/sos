@@ -46,6 +46,10 @@ class DHCPIAIDs(Finder):
     priority = 80
     gives_values = False
 
+    def prepare(self):
+        self.mapping.iaid_values()
+        self.mapping.shared_iaids()
+
     def find(self, line):
         found = []
         if 'ia-' in line or 'IA_' in line:

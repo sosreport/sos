@@ -21,10 +21,12 @@ from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.finders.ipv6_with_port import IPv6WithPort
 from sos.cleaner.finders.octal_client_ids import OctalClientIDs
+from sos.cleaner.finders.reversed_domains import ReversedDomains
 from sos.cleaner.engine.scan import ScanResult, allocation_order
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _content, _frozen,
-                                                         _pass_two)
+                                                         _pass_two,
+                                                         _take_shaped, _thaw)
 
 
 class AddressPatternTests(unittest.TestCase):
@@ -92,12 +94,12 @@ class AddressPatternTests(unittest.TestCase):
             parsers.reverse()
         cleaned = []
         for parser in parsers:
-            parser.mapping.freeze()
+            parser.mapping.run_pass.freeze()
         for line in lines:
             for parser in parsers:
                 line = parser.parse_line(line)[0]
             cleaned.append(line)
-        return cleaned, [parser.mapping.thaw() for parser in parsers]
+        return cleaned, [_thaw(parser.mapping) for parser in parsers]
 
     def test_an_ipv4_address_in_an_ipv6_one(self):
         # its first 96 bits are the IPv6 map's and its last 32 the IPv4
@@ -683,17 +685,17 @@ class RememberedAnswerTests(unittest.TestCase):
         for cls in (SoSIPParser, SoSIPv6Parser):
             plain, keeping = self._pair(cls)
             for parser in (plain, keeping):
-                parser.mapping.freeze()
+                parser.mapping.run_pass.freeze()
             for at, line in enumerate(self.LINES * 2):
                 for parser in (plain, keeping):
-                    parser.mapping.miss_context = f"file{at}"
+                    parser.mapping.run_pass.miss_context = f"file{at}"
                 self.assertEqual(keeping.parse_line(line),
                                  plain.parse_line(line), line)
             self.assertTrue(keeping._answers, plain.name)
-            misses = plain.mapping.thaw()
+            misses = _thaw(plain.mapping)
             self.assertTrue(misses, plain.name)
             # each miss noted once, under the file that had it first
-            self.assertEqual(keeping.mapping.thaw(), misses)
+            self.assertEqual(_thaw(keeping.mapping), misses)
 
     def test_answers_of_one_pass_do_not_answer_the_other(self):
         for cls in (SoSIPParser, SoSIPv6Parser):
@@ -702,7 +704,7 @@ class RememberedAnswerTests(unittest.TestCase):
                 self.assertEqual(keeping.scan_line(line),
                                  plain.scan_line(line), line)
             for parser in (plain, keeping):
-                parser.mapping.freeze()
+                parser.mapping.run_pass.freeze()
             for line in self.LINES:
                 self.assertEqual(keeping.parse_line(line),
                                  plain.parse_line(line), line)
@@ -737,7 +739,7 @@ class RunawayLineTests(unittest.TestCase):
                 # each label of the run started a read of all of it, and
                 # each read tried all its first labels
                 (lambda line: [line[start:end] for start, end, _
-                               in names.known_forms(line)],
+                               in ReversedDomains(names).find(line)],
                  'com.' * 2000 + 'ellingson.sub', ['com.ellingson.sub'])):
             with self.subTest(line=line[:20]):
                 start = time.process_time()
@@ -830,13 +832,13 @@ class MacLongRunTests(unittest.TestCase):
                         for parser in (ips, macs):
                             for item, _ in parser.scan_line(line):
                                 parser.mapping.get(item)
-                            parser.mapping.values_real = True
-                            parser.mapping.freeze()
+                            parser.mapping.run_pass.values_real = True
+                            parser.mapping.run_pass.freeze()
                         cleaned = line
                         for parser in (ips, macs):
                             cleaned = parser.parse_line(cleaned)[0]
                         for parser in (ips, macs):
-                            self.assertFalse(parser.mapping.thaw())
+                            self.assertFalse(_thaw(parser.mapping))
                         self.assertNotIn(f"52{joiner}54", cleaned)
 
     def test_an_address_glued_to_an_ip_address_is_found_in_both_passes(
@@ -1057,7 +1059,7 @@ class MacLongRunTests(unittest.TestCase):
     def test_hardware_type_before_an_address_is_kept(self):
         parser = self._parser()
         # as in an archive sos clean cleaned before
-        parser.mapping.values_real = False
+        parser.mapping.run_pass.values_real = False
         dashed = self.MAC.replace(':', '-')
         for line, cleaned in (
                 (f'pxelinux.cfg/01-{dashed}', f'pxelinux.cfg/01-{self.FAKE}'),
@@ -1106,7 +1108,7 @@ class LinkLocalMacTests(_ArchiveFixture, unittest.TestCase):
     def test_interface_id_follows_the_fake_mac(self):
         parser = SoSMacParser(config={})
         # as in an archive sos clean cleaned before
-        parser.mapping.values_real = False
+        parser.mapping.run_pass.values_real = False
         line, _ = parser.parse_line(
             f'inet6 {self.LINK_LOCAL}/64 scope link\n')
         fake = parser.mapping.dataset[self.MAC]
@@ -1195,7 +1197,7 @@ class LinkLocalMacTests(_ArchiveFixture, unittest.TestCase):
     def test_pass_one_finds_the_mac_of_a_link_local_address(self):
         parser = SoSMacParser(config={})
         # as in an archive sos clean cleaned before
-        parser.mapping.values_real = False
+        parser.mapping.run_pass.values_real = False
         line = f'neighbor {self.LINK_LOCAL} reachable'
         self.assertEqual(parser.scan_line(line),
                          [(self.MAC, line.index('fe80'))])
@@ -1209,7 +1211,7 @@ class LinkLocalMacTests(_ArchiveFixture, unittest.TestCase):
         # its MAC is a value by its shape alone, as the parser takes the
         # MAC itself
         parser = SoSMacParser(config={})
-        parser.mapping.values_real = False
+        parser.mapping.run_pass.values_real = False
         acid_burn = '53:4f:53:00:00:01'
         line = f'neighbor {with_eui64(self.LINK_LOCAL, acid_burn)} reachable'
         self.assertEqual(parser.scan_line(line), [])
@@ -1217,7 +1219,7 @@ class LinkLocalMacTests(_ArchiveFixture, unittest.TestCase):
         self.assertEqual(parser.parse_line(f'lladdr {acid_burn}')[0],
                          f'lladdr {acid_burn}')
         # no MAC is given it, nor the 64-bit forms of the values
-        self.assertEqual(parser.mapping.take_shaped(), {acid_burn})
+        self.assertEqual(_take_shaped(parser.mapping), {acid_burn})
         for value in ('53:4f:53:ff:fe:00:00:01', '534f:53ff:fe00:0001'):
             self.assertTrue(parser.mapping.taken_as_fake(value))
         self.assertEqual(parser.mapping.dataset, {})
@@ -1253,7 +1255,7 @@ class InfinibandGuidTests(_ArchiveFixture, unittest.TestCase):
         quads = ':'.join(digits[at:at + 4] for at in range(0, 16, 4))
         flipped = f"{int(digits[:2], 16) ^ 2:02x}{digits[2:]}"
         local = ipaddress.IPv6Address(int('fe80' + '0' * 12 + flipped, 16))
-        parser.mapping.freeze()
+        parser.mapping.run_pass.freeze()
         for line, cleaned in zip(self.FORMS, (
                 f'Port GUID: 0x{digits}',
                 f'Port GUID: 0x{digits.upper()}',
@@ -1278,7 +1280,7 @@ class InfinibandGuidTests(_ArchiveFixture, unittest.TestCase):
         self.assertEqual(list(parser.mapping.dataset),
                          ['00:02:c9:03:00:a1:b2:c5'])
         fake = parser.mapping.dataset['00:02:c9:03:00:a1:b2:c5']
-        parser.mapping.freeze()
+        parser.mapping.run_pass.freeze()
         try:
             self.assertEqual(parser.parse_line(rdma)[0], rdma)
             # nor does a GUID on its own get another value
@@ -1287,7 +1289,7 @@ class InfinibandGuidTests(_ArchiveFixture, unittest.TestCase):
                     parser.parse_line(line)[0],
                     line.replace('00:02:c9:03:00:a1:b2:c5', fake))
         finally:
-            parser.mapping.thaw()
+            _thaw(parser.mapping)
 
     def test_only_known_guids_and_named_ones_are_taken(self):
         parser = SoSMacParser(config={})
@@ -1363,13 +1365,13 @@ class MulticastTests(_ArchiveFixture, unittest.TestCase):
         for line in lines + (host,):
             for item, _ in parser.scan_line(line):
                 parser.mapping.get(item)
-        parser.mapping.freeze()
+        parser.mapping.run_pass.freeze()
         parser.prepare_lookups()
         self.assertEqual(list(parser.mapping.dataset), ['52_54_00_12_34_56'])
         for line in lines:
             self.assertEqual(parser.parse_line(line)[0], line)
         self.assertNotIn('12_34_56', parser.parse_line(host)[0])
-        parser.mapping.thaw()
+        _thaw(parser.mapping)
 
     def test_a_group_that_holds_a_prefix_is_replaced(self):
         parser = SoSIPv6Parser(config={})
@@ -1412,19 +1414,19 @@ class MulticastTests(_ArchiveFixture, unittest.TestCase):
 
     def test_the_group_of_several_hosts_follows_the_lowest(self):
         written = SoSIPv6Map()
-        with written.values_as_real(True):
+        with written.run_pass.values_as_real(True):
             written.get('2001:db8:77:2::5')
             written.get('2001:db8:77:1::9')
             lowest = written.get('2001:db8:77:1::5')
         # as the map loaded from the file holds its hosts, in another order
         for groups in (written, SoSIPv6Map(config=written.export_section())):
-            with groups.values_as_real(True):
+            with groups.run_pass.values_as_real(True):
                 self.assertEqual(groups.get('ff02::1:ff00:5'),
                                  self._group_of(lowest))
 
     def test_a_group_of_no_known_host_is_a_group_in_the_file(self):
         groups = SoSIPv6Map()
-        with groups.values_as_real(True):
+        with groups.run_pass.values_as_real(True):
             host = groups.get('2001:db8:77:1::10')
             other = groups.get('2001:db8:77:1::11')
             # the groups of link-local addresses, which it leaves alone
@@ -1450,21 +1452,21 @@ class MulticastTests(_ArchiveFixture, unittest.TestCase):
                            ('2001:db8:77:1::12', 'ff02::1:ff00:9')):
             odd = SoSIPv6Map(config={'version': 1, 'entries': {real: fake}})
             self.assertTrue(odd.section_discarded, (real, fake))
-        with loaded.values_as_real(True):
+        with loaded.run_pass.values_as_real(True):
             self.assertEqual(loaded.get('ff02::1:ff77:aa01'), first)
             self.assertEqual(loaded.get('ff02::1:ff77:aa03'),
                              'ff02::1:ffff:fffd')
         # a report cleaned before holds the values, and the group of a
         # fake host it was not seen with
-        with loaded.values_as_real(False):
+        with loaded.run_pass.values_as_real(False):
             for value in (first, hosts, self._group_of(other)):
                 self.assertTrue(loaded.taken_as_fake(value), value)
             self.assertFalse(loaded.taken_as_fake('ff02::1:ff00:77'))
-        with loaded.values_as_real(True):
+        with loaded.run_pass.values_as_real(True):
             self.assertFalse(loaded.taken_as_fake(self._group_of(other)))
         # a spelling seen later keeps its group's value, though a real
         # group of that text has turned up since
-        with groups.values_as_real(True):
+        with groups.run_pass.values_as_real(True):
             self.assertNotEqual(groups.get(hosts), hosts)
             self.assertEqual(groups.get('ff02:0:0:0:0:1:ff00:10'), hosts)
         self.assertEqual(groups.unallocated, {})
@@ -1493,7 +1495,7 @@ class CompactIPv6Tests(_ArchiveFixture, unittest.TestCase):
     def test_compact_addresses_take_the_values_of_ip_forms(self):
         parser = SoSIPv6Parser(config={})
         # as in an archive sos clean cleaned before
-        parser.mapping.values_real = False
+        parser.mapping.run_pass.values_real = False
         addr = parser.parse_line(
             'inet6 fd12::1:5054:0:12:3456/64 scope global\n')[0]
         fake = addr.split()[1]
@@ -1593,7 +1595,7 @@ class OIDRunTests(unittest.TestCase):
         get = self.parser.mapping.get
         fakes = (get('2.3.4.5'), get('2.3.4.6'))
         _frozen(self, self.parser)
-        self.parser.mapping.miss_context = 'var/log/messages'
+        self.parser.mapping.run_pass.miss_context = 'var/log/messages'
         self.assertEqual(self.parser.parse_line(lines[0])[0],
                          f"IP {fakes[0]}.22 > x")
         self.assertEqual(self.parser.parse_line(lines[1])[0],

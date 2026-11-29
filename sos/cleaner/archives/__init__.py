@@ -971,18 +971,32 @@ class SoSObfuscationArchive():
             self.log_warn(f"Removed '{rel}', as it could not be listed")
             self.engine.failed_files.append(f"{rel}/")
 
-    def unpack_dirs(self):
+    def unpack_dirs(self, into=None):
         """Unpack each tarball of ``packed_dirs`` where sos report packed
         its directory from, so that its files are cleaned as every other
         file is, and ``repack_dirs()`` packs it again. One that cannot be
         unpacked stays as it is, and pass two removes it as a file that
         cannot be obfuscated.
 
+        With ``into``, a scratch directory, each is unpacked there instead,
+        as that directory of an archive whose root ``into`` is, and the
+        archive is left as it is, as a dry run of a directory target needs,
+        see ``ArchiveRun.shadow_packed()``. One that is in a directory
+        unpacked there is taken from there.
+
+        :returns:   Whether any was unpacked
+        :rtype:     ``bool``
+
         :raises CleanerFatalError: if the system fails the unpacking
         """
-        root = os.path.realpath(self.extracted_path)
+        unpacked = False
         for rel_tar in self.packed_dirs:
-            path = os.path.join(self.extracted_path, rel_tar)
+            top = self.extracted_path
+            if into is not None and \
+                    os.path.lexists(os.path.join(into, rel_tar)):
+                top = into
+            root = os.path.realpath(top)
+            path = os.path.join(top, rel_tar)
             if os.path.islink(path) or not os.path.isfile(path):
                 continue
             if not os.path.realpath(path).startswith(root + os.sep):
@@ -993,18 +1007,26 @@ class SoSObfuscationArchive():
                 continue
             rel_dir = rel_tar[:-len('.tar')]
             try:
-                self._unpack_dir(path, rel_dir)
-                os.remove(path)
+                if into is None:
+                    self._unpack_dir(path, rel_dir)
+                else:
+                    unpack_dir(path, into, rel_dir)
+                if into is None or top == into:
+                    os.remove(path)
             except Exception as err:
                 if system_failure(err):
                     raise CleanerFatalError(
                         f"'{rel_tar}' could not be unpacked: "
                         f"{error_text(err)}"
                     ) from err
+                done = 'scanned' if into is not None else 'obfuscated'
                 self.log_info(f"'{rel_tar}' could not be unpacked to be "
-                              f"obfuscated: {error_text(err)}")
+                              f"{done}: {error_text(err)}")
                 continue
-            self.unpacked_dirs.append(rel_dir)
+            unpacked = True
+            if into is None:
+                self.unpacked_dirs.append(rel_dir)
+        return unpacked
 
     def _unpack_dir(self, path, rel_dir):
         """Unpack the tarball at ``path`` as the directory ``rel_dir`` of

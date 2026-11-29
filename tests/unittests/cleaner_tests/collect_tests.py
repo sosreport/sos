@@ -310,6 +310,37 @@ class NestedArchiveTests(unittest.TestCase):
                          r'^samba: share up\nconnected to host\d+\.'
                          r'obfuscateddomain\d+\.com\n$')
 
+    def test_an_address_after_a_host_another_node_names_is_replaced(self):
+        workdir = _workdir(self)
+        outer = join(workdir, 'sos-collector-gibson')
+        os.makedirs(join(outer, 'sos_logs'))
+        nodes = {
+            'acidburn': {
+                'etc/hosts': '10.0.0.2 acidburn.example.com\n'
+                             '10.0.0.7 jumpbox.example.com jumpbox\n'},
+            'plague': {
+                'etc/hosts': '10.0.0.4 plague.example.com\n',
+                'var/log/messages':
+                    'writing /var/log/remote/jumpbox.81.169.9.12.log\n'}}
+        for node, files in nodes.items():
+            root = join(workdir, f"sosreport-{node}")
+            _write_tree(root, files)
+            _pack(root, join(outer, f"sosreport-{node}.tar.xz"))
+        _write_tree(outer, {'sos_logs/sos.log': 'collected\n'})
+        target = f"{outer}.tar.xz"
+        _pack(outer, target)
+        cleaner = self._clean(workdir, target)
+        _, written = cleaner.execute()
+        cleaner.finalize()
+        members = {}
+        for tarball in written:
+            for name, content in self._members(tarball).items():
+                members[name.split('/', 1)[1]] = content
+        self.assertRegex(members['var/log/messages'],
+                         r'^writing /var/log/remote/host\d+\.'
+                         r'\d+\.\d+\.\d+\.\d+\.log\n$')
+        self.assertNotIn('81.169.9.12', members['var/log/messages'])
+
     def test_links_and_fifos_among_the_collects_own_files_are_kept(self):
         from sos.archive import TarFileArchive
         from sos.policies import Policy

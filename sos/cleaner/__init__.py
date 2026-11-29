@@ -42,14 +42,8 @@ from sos.cleaner.engine.pipeline import (NODE_LIMIT, ArchivePipeline,
                                          free_path, unrenamed_text)
 from sos.cleaner.engine.prep import Prepping, dataset_sizes, parser_kind
 from sos.cleaner.engine.workers import Children
-from sos.cleaner.mappings.hostname_map import SoSHostnameMap
-from sos.cleaner.parsers.ip_parser import SoSIPParser
-from sos.cleaner.parsers.mac_parser import SoSMacParser
+from sos.cleaner.parsers import parser_classes
 from sos.cleaner.preppers.keywords import read_keyword_file
-from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
-from sos.cleaner.parsers.keyword_parser import SoSKeywordParser
-from sos.cleaner.parsers.username_parser import SoSUsernameParser
-from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser
 from sos.cleaner.archives.sos import (SoSReportArchive, SoSReportDirectory,
                                       SoSCollectorArchive,
                                       SoSCollectorDirectory,
@@ -418,22 +412,12 @@ class SoSCleaner(SoSComponent):
             self.opts.strict_tokenisation,
         ]
 
-        parser_classes = [
-            SoSHostnameParser,
-            SoSIPParser,
-            SoSIPv6Parser,
-            SoSMacParser,
-            SoSKeywordParser,
-            SoSUsernameParser,
-        ]
-        parser_names = [
-            cls.__name__ for cls in parser_classes
-        ]
-
+        enabled = list(parser_classes())
         for _parser in self.opts.disable_parsers:
             found = False
-            for pname in parser_names:
-                parser_name = pname[3:-6].lower()  # strip "SoS" and "Parser"
+            for cls in enabled:
+                # strip "SoS" and "Parser"
+                parser_name = cls.__name__[3:-6].lower()
                 if _parser.lower().strip() == parser_name:
                     self.log_info(f"Disabling parser: {parser_name}")
                     self.ui_log.warning(
@@ -441,7 +425,7 @@ class SoSCleaner(SoSComponent):
                         "Be aware that this may leave sensitive plain-text "
                         "data in the archive."
                     )
-                    parser_names.remove(pname)  # pylint: disable=W4701
+                    enabled.remove(cls)  # pylint: disable=W4701
                     found = True
                     break
             if not found:
@@ -449,10 +433,7 @@ class SoSCleaner(SoSComponent):
                     f"Failing to disable an unknown parser '{_parser}'."
                 )
 
-        self.parsers = [
-            globals()[cls_name](*parser_args)
-            for cls_name in parser_names
-        ]
+        self.parsers = [cls(*parser_args) for cls in enabled]
         for _parser in self.parsers:
             _parser.take_options(self.opts)
         self.rounds = AllocationRounds(self.map_file, self.parsers,
@@ -466,11 +447,12 @@ class SoSCleaner(SoSComponent):
             self.parsers, self.rounds, self.children, self.cleaner_md,
             self.soslog, self.ui_log)
         self.prep = Prepping(self.context,
-                             {parser_kind(cls) for cls in parser_classes})
+                             {parser_kind(cls) for cls in parser_classes()})
         self.prep.keep_items(self.prep.preppers())
         # how much of each map the mapping file filled
         self.loaded_sizes = dataset_sizes(self.parsers)
         self.report_discarded_sections()
+        self.report_shared_values()
 
         self.archive_types = [
             SoSReportDirectory,
@@ -617,6 +599,28 @@ class SoSCleaner(SoSComponent):
             f"because these sections could not be loaded and start fresh, "
             f"and this run's take their place in it, so their obfuscation "
             f"will not correlate with earlier runs: {detail}"
+        )
+
+    def report_shared_values(self):
+        """Say which sections of the mapping file give one value to more
+        than one item, as a file edited by hand may, see
+        ``SoSMap.shared_values()``: they are loaded as they are, and those
+        items are written alike. The sections and how many such values
+        each holds are named, but no item or value, as the log may ship in
+        the archive.
+        """
+        shared = [(p.map_file_key, p.mapping.section_shared)
+                  for p in self.parsers if p.mapping.section_shared]
+        if not shared:
+            return
+        detail = '; '.join(f"{key}: {count} "
+                           f"{'value' if count == 1 else 'values'}"
+                           for key, count in shared)
+        self._map_file_log(
+            'warning',
+            f"Mapping file {self.map_file.path} gives one value to more "
+            f"than one item in these sections, which are loaded as they "
+            f"are, so that those items are written alike: {detail}"
         )
 
     def print_disclaimer(self):
@@ -779,47 +783,14 @@ third party.
         if self.nested_archive:
             self.nested_archive.ui_name = self.nested_archive.description
 
-    def _take_labels_as_keywords(self):
-        """Take a --domains value of one label, as a site that names its
-        hosts 'x.ellingson' gives, as a keyword too: as a domain it is
-        kept as a top-level domain is, see ``SoSHostnameMap.add_domain()``,
-        and only the names under it are obfuscated. Not a word the map
-        keeps as one, as 'lan' or 'office', which a report writes as a
-        word too: such a label, unless it names no site, is said to stay as
-        written. The console alone says so, as the logs ship in the
-        archive. With the keyword parser disabled, the label is a domain
-        alone, and the warning of domains kept as written names it.
-        """
-        keywords = {word.lower() for word in self.opts.keywords}
-        given = [_dom for _dom in self.opts.domains if '.' not in _dom and
-                 _dom.lower() not in keywords]
-        words = [_dom for _dom in given if SoSHostnameMap.word_label(_dom)]
-        quiet = getattr(self.opts, 'quiet', False)
-        party_going = [_dom for _dom in words
-                       if _dom.lower() not in SoSHostnameMap.generic_labels]
-        if party_going and not quiet:
-            print(f"Domains of one label kept as written, as words a report "
-                  f"also writes, and only the names under them obfuscated: "
-                  f"{', '.join(party_going)}")
-        if any(_parser.lower().strip() == 'keyword'
-               for _parser in self.opts.disable_parsers):
-            return
-        labels = [_dom for _dom in given if _dom not in words]
-        if not labels:
-            return
-        self.opts.keywords = self.opts.keywords + labels
-        if not quiet:
-            print(f"Domains of one label, also obfuscated as keywords "
-                  f"wherever they stand: {', '.join(labels)}")
-
     def review_parser_values(self):
         """Check any values passed to the parsers via the commandline:
         - Take --keywords, --usernames and --domains values without the
           space around them, as 'a, b' gives ' b', which would be found
           only after a space.
-        - For the --domains option, ensure that they are valid for the parser
-          in question: '.example.com', as krb5 writes a domain, is
-          'example.com', and a value with an empty label is refused.
+        - Have each parser's map check and settle the values that are its
+          own, as the --domains values are the hostname map's, see
+          ``SoSMap.review_options()``.
         - Convert --skip-cleaning-files from globs to regular expressions.
         - A --keyword-file that cannot be read, or read as text, would
           leave its keywords in the archive without a word said, so it is
@@ -828,16 +799,11 @@ third party.
         for opt in ('keywords', 'usernames', 'domains'):
             setattr(self.opts, opt, [value.strip() for value in
                                      getattr(self.opts, opt) if value.strip()])
-        self.opts.domains = [_dom.strip('.') for _dom in self.opts.domains]
-        for _dom in self.opts.domains:
-            if '' in _dom.split('.') or \
-                    '.' not in _dom and not SoSHostnameMap.takes_label(_dom):
-                raise Exception(
-                    f"Invalid value '{_dom}' given: --domains values must be "
-                    "actual domains, or a site's own top-level domain of "
-                    "three characters or more"
-                )
-        self._take_labels_as_keywords()
+        quiet = getattr(self.opts, 'quiet', False)
+        for parser_cls in parser_classes():
+            for line in parser_cls.map_class.review_options(self.opts):
+                if not quiet:
+                    print(line)
         if self.opts.keyword_file:
             try:
                 read_keyword_file(self.opts.keyword_file)

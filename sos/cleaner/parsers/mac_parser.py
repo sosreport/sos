@@ -10,10 +10,7 @@
 
 import re
 
-from sos.cleaner.codecs.ipv6 import socket_addresses, socket_form
-from sos.cleaner.codecs.mac import (as_written, colons,
-                                    eui64_mac, held_spans,
-                                    with_eui64)
+from sos.cleaner.codecs.mac import as_written, colons, held_spans
 from sos.cleaner.parsers import SoSCleanerParser
 from sos.cleaner.mappings import ADDRESS_ESCAPE
 from sos.cleaner.mappings.mac_map import SoSMacMap
@@ -82,31 +79,6 @@ TYPED_MAC = re.compile(
 # how many octets an address the map holds may have, longest first: a
 # 64-bit address, a 48-bit one with an octet before it, a 48-bit one
 KEY_OCTETS = (8, 7, 6)
-# an address an Open vSwitch flow loads into a field that holds one, as
-# 'load:0x163e112233->NXM_OF_ETH_DST[]': a number in hex without its
-# leading zeros. Twelve digits are a bare address, see bare_macs()
-FLOW_MAC = re.compile(
-    r'\b(?:load|set_field):0x([0-9a-f]{1,11})->'
-    r'(?:NXM_OF_ETH_(?:SRC|DST)\[\]|NXM_NX_ARP_[ST]HA\[\]|'
-    r'NXM_NX_ND_[ST]LL\[\]|eth_(?:src|dst)|arp_[st]ha|nd_[st]ll)')
-# a 48-bit address written as 12 digits with no separators, or as Cisco
-# writes it, three groups of four joined by dots. Neither is told from
-# other hex by its shape, so either is only looked up. A match runs on to
-# the end of the hex digits it ends in, so one longer than either form is
-# inside a longer run; what comes before it is checked by bare_macs()
-BARE_MAC = re.compile(
-    r'[0-9a-fA-F]{4}(?:[0-9a-fA-F]{8}|\.[0-9a-fA-F]{4}\.[0-9a-fA-F]{4})'
-    r'[0-9a-fA-F]*'
-)
-# a 48-bit address after a separator that ends a word of hex digits other
-# than one octet, as in 'fdb add:aa:bb:cc:dd:ee:ff' or 'vlan-1-aa-bb-...':
-# the pattern takes such a word for the start of a longer run and matches
-# nothing there, so only an address the map knows is replaced
-AFTER_HEX_WORD = re.compile(
-    r'(?<![0-9a-fA-F])(?:[0-9a-fA-F]|[0-9a-fA-F]{3,})[:\-_]'
-    r'((?:[0-9a-fA-F]{2}[:\-_]){5}[0-9a-fA-F]{2})'
-    r'(?![0-9a-fA-F])(?![:\-_][0-9a-fA-F])'
-)
 # seven octets and their separators, as the pattern may match
 SEVEN_OCTETS = 20
 # the rest of an IPv4 address whose first octet ends such a run
@@ -121,21 +93,12 @@ RANGE = re.compile(
 RANGE_END = re.compile(
     r'-((?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})(?![0-9a-fA-F]|:[0-9a-fA-F])'
 )
-HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
-# the lengths in digits of a client identifier or DUID written as bare hex
-# that may hold a 48-bit address, as NetworkManager writes one in a lease,
-# 'CLIENTID=010050569a3c1e': the hardware type of Ethernet then the
-# address, and each length of LONG_RUN_LAYOUTS that holds one
-BARE_ID_DIGITS = frozenset((14, 20, 28, 30, 38))
 # a run of what a key is written with, in a name
 NAME_RUN = re.compile(r'(?<![0-9a-zA-Z:])[0-9a-fA-F:]+(?![0-9a-zA-Z:])')
 # a 64-bit address as four groups of four digits, as ibv_devinfo writes a
 # GUID; it is stored as its eight octets, as IPoIB writes the GUID
 QUAD = re.compile(r'([0-9a-fA-F]{4})([:-])([0-9a-fA-F]{4})\2([0-9a-fA-F]{4})'
                   r'\2([0-9a-fA-F]{4})')
-# a GUID as 16 digits, after '0x' as ibstat writes one, or alone
-GUID_DIGITS = re.compile(
-    r'(?<![0-9a-zA-Z])(?:0x)?([0-9a-fA-F]{16})(?![0-9a-zA-Z])')
 
 
 # six octets, as a mask is written after a MAC
@@ -165,55 +128,6 @@ def _masked(line, text, start):
     end = start + len(text)
     return text.endswith(':00:00:00') and line[end:end + 1] == '/' and \
         _is_mask(line[end + 1:end + 18])
-
-
-def bare_macs(line):
-    """The ``(start, end, digits)`` of each 48-bit address in ``line``
-    written as 12 hex digits, with no separators or as Cisco writes it,
-    with the 12 ``digits`` as they are written. Neither form may be part
-    of a longer run of hex digits, nor the dotted form of a dotted run,
-    but for what a client identifier or DUID written in bare hex holds,
-    see _bare_id_macs().
-    """
-    found = []
-    for match in BARE_MAC.finditer(line):
-        start, end = match.span()
-        if start and line[start - 1] in HEX_DIGITS:
-            continue
-        if end - start == 12:
-            found.append((start, end, match.group()))
-        elif end - start == 14 and line[start + 4] == '.':
-            if (start and line[start - 1] == '.') or \
-                    (line[end:end + 1] == '.' and
-                     line[end + 1:end + 2] in HEX_DIGITS):
-                continue
-            found.append((start, end, match.group().replace('.', '')))
-        elif end - start in BARE_ID_DIGITS and line[start + 4] != '.':
-            found.extend(_bare_id_macs(match.group(), start))
-    return found
-
-
-def _bare_id_macs(digits, start):
-    """The ``(start, end, digits)`` of the address that ``digits``, a run
-    of hex digits at ``start`` of a line, holds as a client identifier or
-    DUID, see BARE_ID_DIGITS, with its 12 digits; and of a client
-    identifier's IAID made of the address's last four octets, with the
-    address's 12 digits too: 8 digits long, it is written from the last
-    four octets of the address's value. A run of no layout that holds an
-    address has none.
-    """
-    octets = [digits[at:at + 2].lower() for at in range(0, len(digits), 2)]
-    if len(octets) == 7:
-        spans = (range(1, 7),) if octets[0] == '01' else ()
-    else:
-        spans = [span for span in held_spans(octets) if len(span) == 6]
-    found = []
-    for span in spans:
-        mac = digits[2 * span.start:2 * span.stop]
-        found.append((start + 2 * span.start, start + 2 * span.stop, mac))
-        if octets[0] == 'ff' and octets[1:5] == octets[-4:]:
-            found.append((start + 2, start + 10, mac))
-    return found
 
 
 def _quads(value, sep):
@@ -259,6 +173,7 @@ class SoSMacParser(SoSCleanerParser):
     """Handles parsing for MAC addresses"""
 
     name = 'MAC Parser'
+    priority = 40
     # Cheap pre-filter. From its first separator on, every match of the
     # pattern has four pairs that each end in a separator, or two quads
     # that do, and it starts no more than LEAD characters before that
@@ -269,8 +184,6 @@ class SoSMacParser(SoSCleanerParser):
         r'[:\-_](?:(?:[0-9a-fA-F]{2}[:\-_]){4}|(?:[0-9a-fA-F]{4}[:-]){2})'
     )
     LEAD = 4
-    # the line _may_match() was last asked about, and its answer
-    _asked = (None, False)
     regex_pattern = re.compile(
         rf'(({IPV6_REG_8HEX})|({IPV6_REG_4HEX})|({IPV4_REG}))'
     )
@@ -421,124 +334,9 @@ class SoSMacParser(SoSCleanerParser):
             return text, None
         return colons(''.join(quad.group(1, 3, 4, 5))), quad.group(2)
 
-    def prepare_lookups(self):
-        self.mapping.bare_values()
-        self.mapping.guid_values()
-        self.mapping.iaid_values()
-        self.mapping.shared_iaids()
-
-    def _parse_known_forms(self, line):
-        # every form _digit_runs() looks for holds a match of BARE_MAC, a
-        # scan that costs a fraction of theirs
-        found = self._digit_runs(line) if BARE_MAC.search(line) else []
-        for start, end, forms in socket_addresses(line):
-            for address, swapped in forms:
-                mac = eui64_mac(address.compressed)
-                fake = (None if mac is None or self.mapping.taken_as_fake(mac)
-                        else self.mapping.known(mac))
-                if fake is not None:
-                    found.append((start, end, socket_form(
-                        with_eui64(address.compressed, fake), swapped)))
-                    break
-        found.extend(self._flow_macs(line))
-        found.extend(self._after_hex_words(line))
-        return self._put_outside(line, found)
-
-    def _digit_runs(self, line):
-        """The ``(start, end, value)`` of each address the map knows that
-        ``line`` writes as a run of digits: 12 hex digits or Cisco's dotted
-        form, see bare_macs(), with a client identifier's IAID made of it,
-        16 of a GUID, and an Open vSwitch datapath ID, see
-        _datapath_ids()."""
-        found = []
-        written = bare_macs(line)
-        if written:
-            bare = self.mapping.bare_values()
-            for start, end, digits in written:
-                fake = bare.get(digits.lower())
-                if fake is None or self.mapping.taken_as_fake(colons(digits)):
-                    continue
-                if end - start == 14:
-                    fake = f"{fake[:4]}.{fake[4:8]}.{fake[8:]}"
-                elif end - start == 8:
-                    fake = fake[4:]
-                found.append((start, end, as_written(fake, digits)))
-        guids = self.mapping.guid_values()
-        for match in GUID_DIGITS.finditer(line) if guids else ():
-            digits = match.group(1)
-            fake = guids.get(digits.lower())
-            if fake is None or self.mapping.taken_as_fake(colons(digits)):
-                continue
-            found.append((match.start(1), match.end(1),
-                          as_written(fake, digits)))
-        found.extend(self._datapath_ids(line, guids))
-        return found
-
-    def _datapath_ids(self, line, guids):
-        """The ``(start, end, value)`` of the address of each Open vSwitch
-        datapath ID the map knows, 16 digits that are '0000' and the MAC of
-        the bridge, as 'dpid:0000525400123456' of ovs-ofctl show and the
-        datapath_id of ovs-vsctl list bridge: a bridge such as br-ex takes
-        the MAC of its port, a NIC's. A run of 16 digits may be no MAC, so
-        one is looked up, never given a value.
-        """
-        if '0000' not in line:
-            return []
-        bare = self.mapping.bare_values()
-        found = []
-        for match in GUID_DIGITS.finditer(line) if bare else ():
-            digits = match.group(1)
-            if not digits.startswith('0000') or digits.lower() in guids:
-                continue
-            fake = bare.get(digits[4:].lower())
-            if fake is None or \
-                    self.mapping.taken_as_fake(colons(digits[4:])):
-                continue
-            found.append((match.start(1) + 4, match.end(1),
-                          as_written(fake, digits[4:])))
-        return found
-
-    def _flow_macs(self, line):
-        """The ``(start, end, value)`` of each address the map knows that
-        an Open vSwitch flow loads, see FLOW_MAC, written as the flow
-        writes it."""
-        if '0x' not in line:
-            return []
-        found = []
-        for match in FLOW_MAC.finditer(line):
-            digits = match.group(1).zfill(12)
-            fake = self.mapping.bare_values().get(digits)
-            if fake is not None and \
-                    not self.mapping.taken_as_fake(colons(digits)):
-                found.append((match.start(1), match.end(1),
-                              fake.lstrip('0') or '0'))
-        return found
-
-    def _after_hex_words(self, line):
-        """The ``(start, end, value)`` of each address the map knows that
-        stands after a word of hex digits, see AFTER_HEX_WORD, written with
-        the separators and case it has."""
-        if not self._may_match(line):
-            return []
-        found = []
-        for match in AFTER_HEX_WORD.finditer(line):
-            written = match.group(1)
-            digits = ''.join(written[at:at + 2]
-                             for at in range(0, len(written), 3))
-            fake = self.mapping.bare_values().get(digits.lower())
-            if fake is None or self.mapping.taken_as_fake(colons(digits)):
-                continue
-            value = ''.join(fake[2 * octet:2 * octet + 2] +
-                            written[3 * octet + 2:3 * octet + 3]
-                            for octet in range(6))
-            found.append((match.start(1), match.end(1),
-                          as_written(value, written)))
-        return found
-
     def _parse_known_name(self, name):
-        name, count = self._parse_known_forms(name)
         if ':' not in name:
-            return name, count
+            return 0
         found = []
         for match in NAME_RUN.finditer(name):
             if self.mapping.taken_as_fake(match.group()):
@@ -546,15 +344,10 @@ class SoSMacParser(SoSCleanerParser):
             fake = self.mapping.known(match.group())
             if fake is not None:
                 found.append((match.start(), match.end(), fake))
-        name, more = self._put_outside(name, found)
-        return name, count + more
+        return self._claim_outside(name, found)
 
     def _may_match(self, line):
-        # asked twice of each line, by _after_hex_words() and _parse_line(),
-        # which mostly have it as one str
-        if line is not self._asked[0]:
-            self._asked = (line, self._quick_check.search(line) is not None)
-        return self._asked[1]
+        return self._quick_check.search(line) is not None
 
     def _pattern_texts(self, line):
         """The text and start of each MAC address the pattern finds in
@@ -583,7 +376,7 @@ class SoSMacParser(SoSCleanerParser):
         found = []
         for text, start in self._pattern_texts(line):
             end = start + len(text)
-            if self._is_written(start, end):
+            if self._claimed(start, end):
                 continue
             count += 1
             if self._taken_as_fake(text):
@@ -602,11 +395,12 @@ class SoSMacParser(SoSCleanerParser):
                 if start >= 27 and line[start - 1] in ':-_' else None
             if iaid is not None:
                 found.append(iaid)
-        return self._put_values(line, found)[0], count
+        self._claim(found)
+        return count
 
     def _taken_as_fake(self, text):
         """Whether the MAC ``text`` is taken for a value: in an archive
         sos clean has cleaned before, every address that starts as the
         values do, see ``SoSMap.taken_as_fake()``."""
-        return self.mapping.values_real is False and \
+        return self.mapping.run_pass.values_real is False and \
             text.startswith(self.obfuscated_patterns)

@@ -116,8 +116,11 @@ class ScanResult():
         # key of the file and the index of the part, until join_parts()
         self.parts = {}
         # per map, the texts it took for its values by their shape alone,
-        # see SoSMap.take_shaped()
+        # see Pass.take_shaped()
         self.held = {}
+        # per map, the items that are items only if what is written right
+        # before them is, see note()
+        self.noted = {}
 
     def add(self, key, item, position, kind=None):
         """Record ``item`` for map ``key`` at ``position``, keeping the
@@ -144,13 +147,33 @@ class ScanResult():
                     (None,) + LESSER_KINDS + YIELDING_KINDS:
                 kinds[item] = kind
 
+    def note(self, key, item, position, before):
+        """Record ``item`` for map ``key`` at ``position``, right after
+        ``before``, a text that decides whether it is an item, as a host's
+        name decides for an address after it and a dot, see
+        ``Rounds.allocate_noted()``. It is kept apart from the items, with
+        the least position seen and every text seen before it.
+        """
+        found = self.noted.setdefault(key, {})
+        seen = found.get(item)
+        if seen is None:
+            found[item] = [position, {before}]
+            return
+        if position < seen[0]:
+            seen[0] = position
+        seen[1].add(before)
+
+    def _note_all(self, key, item, position, texts):
+        for before in texts:
+            self.note(key, item, position, before)
+
     def kind(self, key, item):
         """The kind of ``item`` of map ``key``, None for a plain one"""
         return self.kinds.get(key, {}).get(item)
 
     def hold(self, key, texts):
         """Record ``texts`` as values of map ``key`` that an archive holds
-        and the map does not, see ``SoSMap.take_shaped()``"""
+        and the map does not, see ``Pass.take_shaped()``"""
         if texts:
             self.held.setdefault(key, set()).update(texts)
 
@@ -175,6 +198,11 @@ class ScanResult():
                 if source is not None:
                     position = (source,) + position
                 self.add(key, item, position, other.kind(key, item))
+        for key, found in other.noted.items():
+            for item, (position, texts) in found.items():
+                if source is not None:
+                    position = (source,) + position
+                self._note_all(key, item, position, texts)
 
     def add_part(self, part, rel_name, lines, found):
         """Record what pass one ``found``, a ``ScanResult``, in ``part``,
@@ -206,6 +234,10 @@ class ScanResult():
                     for item, (path, line, column) in items.items():
                         self.add(key, item, (path, line + before, column),
                                  found.kind(key, item))
+                for key, items in found.noted.items():
+                    for item, ((path, line, column), texts) in items.items():
+                        self._note_all(key, item,
+                                       (path, line + before, column), texts)
                 before += lines
         self.parts = {}
 

@@ -45,7 +45,7 @@ from sos.cleaner.engine import MANIFEST, SPLIT_SIZE, FilePart, part_count
 from sos.cleaner.exceptions import (CleanerFatalError, error_text,
                                     system_failure)
 from sos.cleaner.archives.members import member_parts
-from sos.cleaner.engine.pipeline import scan_names
+from sos.cleaner.engine.pipeline import add_summary, scan_names
 from sos.cleaner.engine.scan import ScanResult
 from sos.cleaner.engine.workers import Step, send_up
 from sos.utilities import ProgressBar, get_human_readable
@@ -163,8 +163,7 @@ def stream_node(scan, index):
         _unpack(scan, index, root, rel_tar, seen)
     archive.extracted_path = root
     names = ScanResult()
-    for parser in scan.parsers:
-        parser.mapping.values_real = not archive.cleaned_before
+    scan.context.run_pass.values_real = not archive.cleaned_before
     scan_names(archive, scan.parsers, names)
     return names, twice
 
@@ -272,8 +271,7 @@ def walk_own_files(scan, index, leave):
         if path not in leave:
             scan.hand(index, archive.extracted_path, path, owned=False)
     names = ScanResult()
-    for parser in scan.parsers:
-        parser.mapping.values_real = not archive.cleaned_before
+    scan.context.run_pass.values_real = not archive.cleaned_before
     scan_names(archive, scan.parsers, names)
     return names, set()
 
@@ -298,8 +296,8 @@ def scan_worker(scan, pipe):
                 # a remembered answer holds only for the archive it was
                 # given for
                 real = not archive.cleaned_before
+                scan.context.run_pass.values_real = real
                 for parser in scan.parsers:
-                    parser.mapping.values_real = real
                     parser.remember()
             found = results.setdefault(index, ScanResult())
             part = path if isinstance(path, FilePart) else None
@@ -668,14 +666,21 @@ class CollectScan():
             if archive in self._found:
                 result.merge(self._found.pop(archive), source=index)
         rounds = context.rounds
+
+        def real(at):
+            return not self.archives[at[0]].cleaned_before
+
         with rounds.locked():
-            summary = rounds.allocate(
-                result,
-                real=lambda at: not self.archives[at[0]].cleaned_before)
-        # over every report: one node's name would rewrite another's files
-        context.leave_plugin_words(
-            result.plugins,
-            (path for files in self.files.values() for path in files))
+            summary = rounds.allocate(result, real=real)
+            # over every report: one node's name would rewrite another's
+            # files
+            context.leave_plugin_words(
+                result.plugins,
+                (path for files in self.files.values() for path in files))
+            context.heed_keywords()
+            add_summary(summary, rounds.allocate_noted(result, real=real))
+        context.add_short_names(summary)
+        context.warn_of_short_names()
         if self.dry:
             for key, found in summary.items():
                 for item, at in found.items():

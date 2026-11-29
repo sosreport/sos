@@ -9,6 +9,7 @@
 import io
 import json
 import os
+import re
 import string
 import tarfile
 import time
@@ -17,13 +18,15 @@ from os.path import join
 from unittest import mock
 
 from sos.cleaner.archives.members import FIRST_USER_ID, MemberLedger
-from sos.cleaner.engine.context import RunContext
+from sos.cleaner.engine.context import RunContext, RunOptions
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.keyword_parser import SoSKeywordParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser
 from sos.cleaner.parsers.username_parser import SoSUsernameParser
+from sos.cleaner.parsers.claims import LineClaims
+from sos.cleaner.mappings import LineTokens
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings.username_map import SoSUsernameMap, bare_name
 from sos.cleaner.engine.scan import plugins_in, plugins_of
@@ -35,11 +38,11 @@ from sos.cleaner.engine.rounds import AllocationRounds
 from sos.options import SoSOptions
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _clean_in_place,
-                                                         _content,
-                                                         _fold_in,
+                                                         _content, _fold_in,
                                                          _in_place_cleaner,
                                                          _pack, _stub_report,
-                                                         _workdir, _write_tree)
+                                                         _thaw, _workdir,
+                                                         _write_tree)
 
 
 class CommonWordHostTests(unittest.TestCase):
@@ -176,8 +179,8 @@ class ReportWordTests(_ArchiveFixture, unittest.TestCase):
                      'gibson.ellingson.com', 'samba.ellingson.com',
                      'zerocool.ellingson.com', 'nova.ellingson.com'):
             parser.mapping.add(name)
-        held = parser.mapping.leave_plugin_words(
-            {'samba', 'openstack_nova', 'ceph_mon'})
+        held = parser.mapping.leave_report_words(
+            {'samba', 'openstack_nova', 'ceph_mon'}, ())
         # a guest named after its host names a file after the host, but
         # no path holds a name back any more; the report's own host is
         # replaced wherever it stands
@@ -193,6 +196,47 @@ class ReportWordTests(_ArchiveFixture, unittest.TestCase):
             self.assertEqual(parser.parse_string_for_keys(path), path)
         parser.mapping.add_regex_item('samba')
         self.assertEqual(parser.parse_line('samba')[0], 'samba')
+
+    def test_the_words_kept_are_those_given_in_any_order(self):
+        # a plugin's word is no organization's label, which names no file,
+        # and a kernel module's is, whichever the map is given first
+        flu_shot = 'QUINTARRA\\dade [nightjar-base]'
+        for words_first in (True, False):
+            parser = SoSHostnameParser(config={})
+            if words_first:
+                parser.mapping.leave_report_words({'quintarra'}, {'nightjar'})
+            for domain in ('quintarra.org', 'nightjar.net'):
+                parser.mapping.add_domain(domain)
+            if not words_first:
+                parser.mapping.leave_report_words({'quintarra'}, {'nightjar'})
+            parser.heed_whole_words({}, set())
+            with self.subTest(words_first=words_first):
+                self.assertEqual(
+                    parser.parse_line(flu_shot)[0],
+                    flu_shot.replace('QUINTARRA',
+                                     parser.mapping.get('quintarra')))
+        # a keyword is replaced wherever it stands, given before the words
+        # of the report or after them
+        for words_first in (True, False):
+            parser = SoSHostnameParser(config={})
+            parser.mapping.add('ellingson.com')
+            host = parser.mapping.add('samba.ellingson.com').split('.')[0]
+            if words_first:
+                parser.mapping.leave_report_words({'samba'}, ())
+            parser.heed_whole_words({}, {'samba'})
+            if not words_first:
+                parser.mapping.leave_report_words({'samba'}, ())
+            with self.subTest(words_first=words_first):
+                self.assertEqual(parser.parse_line('host samba up')[0],
+                                 f"host {host} up")
+        # and the words of a report cleaned before are kept no more
+        parser.heed_whole_words({}, set())
+        self.assertEqual(parser.parse_line('host samba up')[0],
+                         'host samba up')
+        parser.mapping.leave_report_words({'kernel'}, ())
+        parser.heed_whole_words({}, set())
+        self.assertEqual(parser.parse_line('host samba up')[0],
+                         f"host {host} up")
 
     def test_a_host_named_as_a_directory_of_sos_leaves_it_alone(self):
         parser = SoSHostnameParser(config={})
@@ -320,6 +364,21 @@ class ReportWordTests(_ArchiveFixture, unittest.TestCase):
         self.assertTrue(os.path.isfile(
             join(root, 'usr/lib/systemd/system/sshd.service')))
 
+    def test_the_console_names_ten_names_kept_as_words_and_counts_more(self):
+        parser = SoSHostnameParser(config={})
+        held = sorted(f"word{n:02}" for n in range(12))
+        context = RunContext(RunOptions(), [parser], None, None, None,
+                             mock.Mock(), mock.Mock())
+        with mock.patch.object(parser.mapping, 'leave_report_words',
+                               return_value=set(held)), \
+                mock.patch('sys.stdout', new_callable=io.StringIO) as out:
+            context.leave_plugin_words(set(), [])
+        self.assertIn(': 12 of them',
+                      context.ui_log.warning.call_args.args[0])
+        self.assertEqual(out.getvalue(),
+                         f"Names kept as words, listed here and in no log: "
+                         f"{', '.join(held[:10])} and 2 more\n")
+
 
 class AuditNameTests(unittest.TestCase):
     """A name only an audit record gives is replaced in full, but its short
@@ -354,12 +413,12 @@ class AuditNameTests(unittest.TestCase):
         self.assertEqual(
             again.scan_line(f"Invalid user admin from {self.SCANNER}"),
             [('static', 24)])
-        again.mapping.freeze()
+        again.mapping.run_pass.freeze()
         for item in (self.SCANNER, 'static'):
             again.mapping.get(item)
             self.assertNotIn('static', again.mapping.dataset)
         self.assertEqual(again.mapping.get(self.SCANNER), value)
-        again.mapping.thaw()
+        _thaw(again.mapping)
         self.assertEqual(
             again.scan_line(f"Invalid user admin from {self.SCANNER}"),
             [('static', 24)])
@@ -665,7 +724,7 @@ class ShortNameTests(unittest.TestCase):
             printed = io.StringIO()
             with self.subTest(quiet=quiet), \
                     mock.patch('sys.stdout', printed):
-                Prepping(context).say_named_before()
+                Prepping(context).say_map_notices()
                 self.assertEqual(printed.getvalue(), '' if quiet else (
                     'User names of three characters or fewer that the '
                     'mapping file holds, obfuscated wherever they stand: '
@@ -698,11 +757,34 @@ class ShortNameTests(unittest.TestCase):
         files = dict(self.FILES)
         files['sos_commands/host/hostname_-f'] = 'gibson.ellingson.com\n'
         files['sos_commands/login/lastlog_-u_1000-60000'] = 'zerocool x\n'
+        files['var/log/secure'] = 'gibson.ellingson.com sshd: amy is in\n'
         # a domain of one label is kept as a domain is, whatever its length
         files['etc/resolv.conf'] = 'search lan\n'
         with mock.patch.object(self, 'FILES', files):
             _, said, _ = self._clean()
         self.assertFalse([line for line in said if 'three char' in line])
+
+    def test_a_short_name_met_only_in_a_log_is_warned_of(self):
+        # 'db1.ellingson.com' is in var/log/secure alone, and 'joe' is a
+        # prepper's
+        files = dict(self.FILES)
+        files['sos_commands/host/hostname_-f'] = 'gibson.ellingson.com\n'
+        with mock.patch.object(self, 'FILES', files):
+            secure, said, _ = self._clean()
+        warned = [line for line in said if 'three characters' in line]
+        self.assertEqual(len(warned), 1)
+        self.assertIn('WARNING: 2 host or user names', warned[0])
+        # said once pass one gave its values, before pass two
+        self.assertLess(said.index(warned[0]),
+                        [said.index(line) for line in said
+                         if 'Beginning obfuscation' in line][0])
+        self.assertIn('left as written, listed here and in no log: db1, '
+                      'joe\n', self.printed)
+        self.assertEqual(secure[0], 'db1 sshd: session opened for user joe '
+                                    'by (uid=0)')
+        self.assertNotRegex('\n'.join(line for line in self.logged
+                                      if 'three char' in line),
+                            r'\b(db1|joe)\b')
 
     def test_given_items_survive_a_fold_in(self):
         _map = SoSUsernameMap()
@@ -908,6 +990,118 @@ class WholeWordTests(unittest.TestCase):
         self.assertEqual(hosts.parse_string_for_keys('home_cereal_killer'),
                          'home_cereal_killer')
 
+    def test_a_user_name_holding_a_keyword_is_replaced_whole(self):
+        # as the engine cleans a line, the parsers sharing its claims: the
+        # keyword parser claims first, and its word gives way to the
+        # longer user name
+        words, users = (SoSKeywordParser(config={}),
+                        SoSUsernameParser(config={}))
+        word = words.mapping.get('cereal')
+        user = users.mapping.get('cereal_killer')
+        parsers = (words, users)
+        for parser in parsers:
+            parser.generate_item_regexes()
+        RunContext.prepare_lookups(self._context(parsers))
+        for line, cleaned, count in (
+                ('home /home/cereal_killer', f"home /home/{user}", 1),
+                ('cereal and CEREAL_KILLER up', f"{word} and {user} up", 2),
+                ('cereal_killers', f"{word}_killers", 1)):
+            claims = LineClaims(line, LineTokens(line))
+            with self.subTest(line=line):
+                self.assertEqual(sum(parser.claim_line(claims)
+                                     for parser in parsers), count)
+                self.assertEqual(claims.text(), cleaned)
+        claims = LineClaims('var/spool/mail/cereal_killer')
+        for parser in parsers:
+            parser.claim_name(claims)
+        self.assertEqual(claims.text(), f"var/spool/mail/{user}")
+
+    def test_a_name_after_a_domain_and_a_dot_is_replaced_whole(self):
+        hosts, words, users = (SoSHostnameParser(config={}),
+                               SoSKeywordParser(config={}),
+                               SoSUsernameParser(config={}))
+        hosts.mapping.add_domain('ellingson.com')
+        for name in ('gibson.ellingson.com', 'da-vinci.ellingson.com'):
+            hosts.mapping.get(name)
+        users.mapping.get('cereal_killer')
+        users.mapping.get('eugene.belford')
+        word = words.mapping.get('belford-labs')
+        parsers = (hosts, words, users)
+        for parser in parsers:
+            parser.generate_item_regexes()
+        RunContext.prepare_lookups(self._context(parsers))
+        domain, gibson, user, vinci = (
+            hosts.mapping.get('ellingson.com'),
+            hosts.mapping.get('gibson.ellingson.com'),
+            users.mapping.get('cereal_killer'), hosts.mapping.get('da-vinci'))
+        for line, cleaned in (
+                ('ellingson.com.cereal_killer', f"{domain}.{user}"),
+                ('gibson.ellingson.com.cereal_killer', f"{gibson}.{user}"),
+                ('gibson.ellingson.com.da-vinci', f"{gibson}.{vinci}"),
+                ('ellingson.com.da-vinci up', f"{domain}.{vinci} up"),
+                # a keyword the user name ends inside of stays whole
+                ('login eugene.belford-labs ok', f"login eugene.{word} ok")):
+            claims = LineClaims(line, LineTokens(line))
+            with self.subTest(line=line):
+                for parser in parsers:
+                    parser.claim_line(claims)
+                self.assertEqual(claims.text(), cleaned)
+
+    def test_a_name_a_keyword_starts_after_a_domain_is_replaced_whole(self):
+        # the keyword 'lord' cuts the host name's open tail,
+        # '.com.lord.nikon', and the user name takes the keyword's place
+        # and the rest of the tail
+        hosts, words, users = (SoSHostnameParser(config={}),
+                               SoSKeywordParser(config={}),
+                               SoSUsernameParser(config={}))
+        hosts.mapping.add_domain('vandelay.com')
+        hosts.mapping.get('killer.vandelay.com')
+        for word in ('cereal', 'lord', 'doe-labs'):
+            words.mapping.get(word)
+        for name in ('cereal_killer', 'lord.nikon', 'janet.doe'):
+            users.mapping.get(name)
+        parsers = (hosts, words, users)
+        for parser in parsers:
+            parser.generate_item_regexes()
+        RunContext.prepare_lookups(self._context(parsers))
+        domain, killer = (hosts.mapping.get('vandelay.com'),
+                          hosts.mapping.get('killer.vandelay.com'))
+        word, labs = words.mapping.get('cereal'), words.mapping.get('doe-labs')
+        user, nikon = (users.mapping.get('cereal_killer'),
+                       users.mapping.get('lord.nikon'))
+        for line, cleaned in (
+                ('vandelay.com.lord.nikon', f"{domain}.{nikon}"),
+                ('vandelay.com.cereal_killer', f"{domain}.{user}"),
+                # and the forms around them, as before
+                ('vandelay.com.cereal', f"{domain}.{word}"),
+                ('cereal_killer', user),
+                ('cereal_killer.vandelay.com', f"{word}_{killer}"),
+                ('login janet.doe-labs ok', f"login janet.{labs} ok")):
+            claims = LineClaims(line, LineTokens(line))
+            with self.subTest(line=line):
+                for parser in parsers:
+                    parser.claim_line(claims)
+                self.assertEqual(claims.text(), cleaned)
+
+    def test_only_what_lies_inside_a_longer_word_left_whole_is_left(self):
+        line = 'abcd xy abcd'
+        holder = mock.Mock()
+        holder.get_matched_items.return_value = [
+            ('bcd', re.compile('bcd')), ('xy', re.compile('xy'))]
+        _map = SoSKeywordMap()
+        _map.leave_whole({holder: {'bcd', 'xy'}})
+        spans = [(0, 2, 'v'), (1, 3, 'v'), (1, 4, 'v'), (2, 4, 'v'),
+                 (5, 6, 'v'), (6, 7, 'v'), (7, 8, 'v'), (10, 11, 'v'),
+                 (10, 12, 'v')]
+        # a span as long as a word, or one that reaches past it, is still
+        # the map's to replace; one inside it, from where it starts, to
+        # where it ends, or between, is not
+        self.assertEqual(list(_map.outside_whole_words(line, spans)),
+                         [(0, 2, 'v'), (1, 4, 'v'), (7, 8, 'v')])
+        self.assertEqual(list(_map.outside_whole_words(line, iter(()))),
+                         [])
+        holder.get_matched_items.assert_called_once()
+
     def test_a_short_name_is_left_only_where_the_longer_word_is_found(
             self):
         unit = 'Started kafka-broker.service, Kafka Broker, kafka.broker'
@@ -947,7 +1141,7 @@ class WholeWordTests(unittest.TestCase):
             parser.generate_item_regexes()
         RunContext.prepare_lookups(self._context(parsers))
         for parser in parsers:
-            parser.mapping.freeze()
+            parser.mapping.run_pass.freeze()
         return parsers
 
     @staticmethod

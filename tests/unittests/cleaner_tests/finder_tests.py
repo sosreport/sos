@@ -87,8 +87,8 @@ class CleanedLineTests(_ArchiveFixture, unittest.TestCase):
             SCAN, ('username_map',), ('ip_map',))
         for parser in engine.parsers:
             parser.generate_item_regexes()
-            parser.mapping.freeze()
             parser.remember()
+        engine.run_pass.freeze()
         cleaned = []
         clean_line = FileEngine.obfuscate_line
 
@@ -106,7 +106,8 @@ class CleanedLineTests(_ArchiveFixture, unittest.TestCase):
                 for rel_name in self.FILES:
                     engine.obfuscate_arc_file(join(root, rel_name))
             finally:
-                misses = {parser.map_file_key: parser.mapping.thaw()
+                thawed = engine.run_pass.thaw()
+                misses = {parser.map_file_key: thawed.get(parser.mapping, {})
                           for parser in engine.parsers}
         self.assertEqual(engine.failed_files, [])
         contents = {}
@@ -114,7 +115,7 @@ class CleanedLineTests(_ArchiveFixture, unittest.TestCase):
             contents[rel_name] = _content(join(root, rel_name))
         return (contents, archive.update_sub_count.call_args_list, misses,
                 cleaned, users.mapping.get('crashoverride'),
-                addresses.mapping.missed_in,
+                engine.run_pass.missed_in,
                 sum(map(len, engine._photographic.values())))
 
     def test_a_line_read_again_is_given_what_cleaning_it_gives(self):
@@ -296,7 +297,13 @@ class FinderTests(unittest.TestCase):
             ('sos_commands/tc/tc_-s_filter_show_dev_eth0',
              '  match 0a141e2e/ffffffff at 16'),
             (LOG, r'if $fromhost-ip regex "^10\.20\.30\.40$" then stop'),
-            (LOG, 'GID[  3]: 0000:0000:0000:0000:0000:ffff:0a14:1e2d, RoCE')],
+            (LOG, 'GID[  3]: 0000:0000:0000:0000:0000:ffff:0a14:1e2d, RoCE'),
+            (LOG, 'route 86.59.0.0/16 via 86.59.1.1'),
+            (LOG, '   2: 281E140A:0016 00000000:0000 01 00000000:00000000'),
+            (LOG, 'reg1=0x0a141e28 actions=output:1'),
+            (LOG, '  match 0a141e28/ff00ffff at 16'),
+            (LOG, 'zone "59.86.in-addr.arpa" IN {'),
+            (LOG, 'allow-query { 86.59/16; }')],
         SoSIPv6Parser: [
             (LOG, 'tcp6 0 0 fd12:3456:789a::5:22 fd12:3456:789a::6:4022'),
             (LOG, 'nat64 peer 2a02:1234:5678:9abc::10.20.30.50 end'),
@@ -315,9 +322,13 @@ class FinderTests(unittest.TestCase):
             ('var/log/haproxy.log', 'local=fd12:3456:789a::5:8443 x'),
             (LOG, 'Accepted from 2a02:8108:1c0:6e00::17 port 22'),
             ('sos_commands/login/last',
-             'zerocool pts/1        2a02:8108:1c0:6e Tue Nov 19 10:00')],
+             'zerocool pts/1        2a02:8108:1c0:6e Tue Nov 19 10:00'),
+            (LOG, '   0: FD123456789A00000000000000000005:0016 '
+                  '00000000000000000000000000000000:0000 0A'),
+            (LOG, 'xxreg0=0xfd123456789a00000000000000000005 actions=1')],
         SoSMacParser: [
             (LOG, 'inet6 fe80::5054:ff:fe12:3456/64 scope link'),
+            (LOG, 'link/ether 00:16:3e:11:22:33 brd ff:ff:ff:ff:ff:ff'),
             (LOG, 'dev enx525400123457 up'),
             (LOG, 'client-id 1:52:54:0:12:34:58;'),
             (LOG, 'Port GUID: 0x0002c903000a1b2c'),
@@ -328,15 +339,23 @@ class FinderTests(unittest.TestCase):
             ('var/lib/dhcpd/dhcpd.leases', r'uid "\001RT\000\0224X";'),
             (LOG, 'XMT: | X-- IA_NA 00:12:34:56'),
             ('sos_commands/networking/ip_-s_macsec_show',
-             '    TXSC: 5254001234560001 on SA 0')],
+             '    TXSC: 5254001234560001 on SA 0'),
+            (LOG, 'mac 525400123456 up'),
+            (LOG, '   0: FE80000000000000505400FFFE123456:0016 '
+                  '00000000000000000000000000000000:0000 0A'),
+            (LOG, 'actions=load:0x163e112233->NXM_OF_ETH_DST[]'),
+            (LOG, 'fdb add:52:54:00:12:34:56 dev veth0')],
     }
 
     def test_each_finder_of_a_parser_is_scanned_where_it_is_replaced(self):
         for cls, cls_lines in self.LINES.items():
             parser = cls(config={})
             with self.subTest(parser=parser.name):
-                # each finder finds an item in one of the lines
-                for finder in parser.finders():
+                # each finder that gives values finds an item in one of
+                # the lines, and each that gives none replaces one
+                giving = [finder for finder in parser.finders()
+                          if finder.gives_values]
+                for finder in giving:
                     self.assertTrue(any(finder.find(line)
                                         for _, line in cls_lines), finder)
                 for rel_name, line in cls_lines:
@@ -344,6 +363,11 @@ class FinderTests(unittest.TestCase):
                         for item, _ in parser.scan_line(line):
                             parser.mapping.get(item)
                 with _pass_two(self, parser):
+                    for finder in parser.finders():
+                        if finder not in giving:
+                            self.assertTrue(any(
+                                finder.resolve(line, lambda *_: False)
+                                for _, line in cls_lines), finder)
                     for rel_name, line in cls_lines:
                         with parser.in_file(rel_name):
                             self.assertNotEqual(parser.parse_line(line)[0],
@@ -357,10 +381,32 @@ class FinderTests(unittest.TestCase):
                        SoSKeywordParser):
             for finder in parser(config={}).finders():
                 run[type(finder)].add(parser.map_file_key)
+                self.assertIn(finder.stage, parser.finder_stages | {None})
         for cls, maps in run.items():
             self.assertEqual(maps, {cls.map_file_key}, cls)
+            # each finds its items, or, giving no values, resolves them
+            self.assertTrue(cls.find is not Finder.find or
+                            not cls.gives_values and
+                            cls.resolve is not Finder.resolve, cls)
         ranks = [(cls.map_file_key, cls.priority) for cls in finder_classes()]
         self.assertEqual(len(ranks), len(set(ranks)))
+
+    def test_a_finder_of_a_stage_its_parser_does_not_run_stops_it(self):
+        # of stage 'pattern', one with no pattern() to call
+        for stage, cls, pattern in (
+                ('held_word', SoSHostnameParser, None),
+                ('pattern', SoSHostnameParser, None),
+                ('pattern', SoSHostnameParser, re.compile('x')),
+                ('known_forms', SoSIPParser, None)):
+            razor = type('Razor', (self.Stand,), {
+                'map_file_key': cls.map_file_key, 'gives_values': False,
+                'stage': stage, 'pattern': pattern})
+            with self.subTest(stage=stage, parser=cls.__name__,
+                              pattern=pattern), \
+                    mock.patch('sos.cleaner.finders.finder_classes',
+                               return_value=finder_classes() + (razor,)):
+                with self.assertRaisesRegex(TypeError, 'Razor of SoS'):
+                    cls(config={})
 
     def test_a_twin_looks_up_elsewhere_what_the_files_give_values(self):
         parser = self.DashedIPv4Parser(config={})
@@ -398,8 +444,10 @@ class FinderTests(unittest.TestCase):
                 ('sos_commands/tags/x.crt.text',
                  {'ip_map': {'10.20.30.5': ('etc/pki/x.crt', 1, 3)}})):
             result = ScanResult()
-            FileEngine._scan_lines(['v4=10-20-30-5'], [parser],
-                                   'etc/pki/x.crt', result, cleaned_as)
+            engine = FileEngine(mock.Mock(), False, 'obfuscate')
+            engine.parsers = [parser]
+            engine._scan_lines(['v4=10-20-30-5'], [parser],
+                               'etc/pki/x.crt', result, cleaned_as)
             self.assertEqual(result.items, items)
         # and runs those of a name again after the file
         self.assertEqual(parser._running.giving, ())
@@ -1083,7 +1131,7 @@ class KnownFormTests(unittest.TestCase):
         # the bare digits alone could be anything
         self.assertEqual(parser.scan_line('HWaddr 525400abcdef'), [])
         _frozen(self, parser)
-        parser.mapping.miss_context = 'udev'
+        parser.mapping.run_pass.miss_context = 'udev'
         parser.parse_line('E: ID_NET_NAME_MAC=enx525400abcdef')
         self.assertEqual(parser.mapping.misses, {'52:54:00:ab:cd:ef': 'udev'})
 
@@ -1871,3 +1919,43 @@ class CodecLayerTests(unittest.TestCase):
             self.assertFalse(
                 target.startswith(acid_burn),
                 f"codecs/{name} must not import {target}")
+
+    def test_finder_in_names_and_prepare_hooks(self):
+        prepared = []
+
+        class TableOnlyFinder(Finder):
+            map_file_key = 'ip_map'
+            priority = 99
+            gives_values = False
+            in_names = False
+
+            def prepare(self):
+                prepared.append('ok')
+
+            def find(self, line):
+                return [(0, len(line), '10.20.30.40')] if line == 'tag' else []
+
+        class CustomResolveFinder(Finder):
+            map_file_key = 'ip_map'
+            priority = 101
+            gives_values = False
+
+            def resolve(self, line, claimed):
+                if line == 'pair' and not claimed(0, 4):
+                    value = self.mapping.known('10.20.30.40')
+                    if value is not None:
+                        return [(0, 4, value)]
+                return []
+
+        extra = (TableOnlyFinder, CustomResolveFinder)
+        with mock.patch('sos.cleaner.finders.finder_classes',
+                        return_value=finder_classes() + extra):
+            parser = SoSIPParser(config={})
+            fake = parser.mapping.get('10.20.30.40')
+            parser.prepare_lookups()
+            self.assertEqual(prepared, ['ok'])
+            with _pass_two(self, parser):
+                self.assertEqual(parser.parse_line('tag')[0], fake)
+                # in_names=False keeps the finder out of filename cleaning
+                self.assertEqual(parser.parse_string_for_keys('tag'), 'tag')
+                self.assertEqual(parser.parse_line('pair')[0], fake)

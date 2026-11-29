@@ -33,6 +33,9 @@ class MacsecSCIs(Finder):
     priority = 90
     gives_values = False
 
+    def prepare(self):
+        self.mapping.bare_values()
+
     def find(self, line):
         if 'XSC:' not in line and 'sci ' not in line and 'SCI ' not in line:
             return []
