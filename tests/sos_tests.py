@@ -767,6 +767,16 @@ class BaseSoSReportTest(BaseSoSTest):
             raise Exception(f"Manifest for {plugin} not present")
         return self.manifest['components']['report']['plugins'][plugin]
 
+    def get_private_map(self):
+        """The private map of the run, which its output names.
+
+        :rtype: ``dict``
+        """
+        map_file = re.findall('/.*sosreport-.*-private_map',
+                              self.cmd_output.stdout)[-1]
+        with open(map_file, encoding='utf-8') as f:
+            return json.load(f)
+
     def setup_isolated_map_file(self):
         """Point the run at an empty mapping file in the test's tmpdir, so
         that every test starts from a fresh map and neither reads nor

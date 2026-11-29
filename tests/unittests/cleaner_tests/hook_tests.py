@@ -8,6 +8,7 @@
 
 import os
 import shutil
+import stat
 import tarfile
 import tempfile
 import unittest
@@ -18,6 +19,7 @@ from sos.cleaner import SoSCleaner
 from sos.component import SoSComponent
 from sos.cleaner.exceptions import (CleanerFatalError, EXIT_FAILED,
                                     EXIT_INCOMPLETE)
+from sos.cleaner.archives import SoSObfuscationArchive
 from sos.collector import SoSCollector
 from sos.report import SoSReport
 from sos.cleaner.parsers.ip_parser import SoSIPParser
@@ -174,6 +176,94 @@ class CleanerHookFatalTests(unittest.TestCase):
             self.assertIn('no report could be obfuscated',
                           str(err.exception))
             self.assertIn('RuntimeError: garbage file', str(err.exception))
+
+    @staticmethod
+    def _unlisted_walk(name):
+        """``os.walk()`` as where the directory ``name`` cannot be listed,
+        as for one another user owns, whoever runs the test."""
+        walk = os.walk
+
+        def unlisted(top, topdown=True, onerror=None, followlinks=False):
+            if os.path.basename(top) == name:
+                if onerror is not None:
+                    onerror(PermissionError(13, 'Permission denied', top))
+                return
+            for dirpath, dirs, files in walk(top, topdown, onerror,
+                                             followlinks):
+                found = [d for d in dirs if d == name]
+                if found and topdown:
+                    dirs.remove(name)
+                    if onerror is not None:
+                        onerror(PermissionError(
+                            13, 'Permission denied', join(dirpath, name)))
+                yield dirpath, dirs, files
+        return unlisted
+
+    def _directory_target(self, workdir, secret):
+        target = join(workdir, 'sosreport-zerocool')
+        os.makedirs(join(target, 'sos_logs'))
+        os.makedirs(join(target, 'etc', 'davinci'))
+        with open(join(target, 'etc', 'hosts'), 'w', encoding='utf-8') as f:
+            f.write('10.20.30.40 gibson\n')
+        if secret:
+            with open(join(target, 'etc', 'davinci', 'secret'), 'w',
+                      encoding='utf-8') as f:
+                f.write('10.20.30.40 gibson\n')
+        cleaner, _ = _in_place_cleaner(self, workdir, start=False, jobs=1,
+                                       quiet=True)
+        cleaner.set_target_path(target)
+        return cleaner, target
+
+    def test_a_directory_that_cannot_be_listed_is_never_shipped(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            cleaner, _ = self._directory_target(workdir, secret=True)
+            with mock.patch('os.walk', self._unlisted_walk('davinci')):
+                with self.assertRaises(CleanerFatalError) as err:
+                    cleaner.execute()
+            self.assertIn("'etc/davinci' could not be listed",
+                          str(err.exception))
+
+    def test_an_empty_directory_that_cannot_be_listed_is_removed(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            cleaner, target = self._directory_target(workdir, secret=False)
+            with mock.patch('os.walk', self._unlisted_walk('davinci')), \
+                    self.assertLogs('sos', level='WARNING') as logs:
+                cleaner.execute()
+            cleaner.finalize()
+            self.assertFalse(os.path.exists(join(target, 'etc', 'davinci')))
+            self.assertIn('etc/davinci/', cleaner.failed_files)
+            self.assertTrue(any("Removed 'etc/davinci'" in line
+                                for line in logs.output))
+            with open(join(target, 'etc', 'hosts'), encoding='utf-8') as f:
+                self.assertNotIn('10.20.30.40', f.read())
+
+    def test_a_path_that_cannot_be_made_readable_is_warned_of(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            target = join(workdir, 'sosreport-zerocool')
+            os.makedirs(join(target, 'etc'))
+            for name in ('hosts', 'motd'):
+                with open(join(target, 'etc', name), 'w',
+                          encoding='utf-8') as f:
+                    f.write('10.20.30.40 gibson\n')
+                os.chmod(join(target, 'etc', name), 0o200)
+            archive = SoSObfuscationArchive(target, workdir, [], [])
+            chmod = os.chmod
+
+            def denied(path, mode, *args, **kwargs):
+                if path.endswith('hosts'):
+                    raise PermissionError(1, 'Operation not permitted')
+                return chmod(path, mode, *args, **kwargs)
+            with mock.patch('sos.cleaner.archives.os.getuid',
+                            return_value=1000), \
+                    mock.patch('sos.cleaner.archives.os.chmod', denied), \
+                    self.assertLogs('sos', level='WARNING') as logs:
+                archive.set_extracted(None)
+            # each path on its own: one that fails stops no other
+            self.assertTrue(any("access to 'etc/hosts'" in line
+                                for line in logs.output))
+            self.assertEqual(
+                stat.S_IMODE(os.stat(join(target, 'etc', 'motd')).st_mode),
+                0o600)
 
     def test_exit_statuses_tell_incomplete_from_failed(self):
         self.assertEqual((EXIT_INCOMPLETE, EXIT_FAILED), (3, 4))

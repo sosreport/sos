@@ -378,7 +378,8 @@ class Prepping():
         nodes.update(cleaner.unreadable_nodes)
         own = Harvest(outer.archive_name)
         outer.set_parsers(self.parsers)
-        for dirname, _, files in os.walk(root):
+        # a directory it cannot list is dropped before pass one
+        for dirname, _, files in outer.walk(root):
             for fname in sorted(files):
                 path = os.path.join(dirname, fname)
                 if path in nodes:

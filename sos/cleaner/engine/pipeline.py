@@ -204,10 +204,13 @@ class ArchiveRun():
         open them: absolute, or relative to the working directory, as the
         target was given.
         """
-        return sorted(
+        files = sorted(
             ((f, os.path.getsize(f)) for f in self.archive.get_files()),
             key=lambda x: x[1], reverse=True
         )
+        # before either pass, so that nothing is shipped from them
+        self.archive.drop_unlisted()
+        return files
 
     def end_pass_one(self, parts):
         """What follows the workers of pass one: add up what they found and
@@ -275,6 +278,12 @@ class ArchiveRun():
             return False
         self.archive.report_msg("Beginning obfuscation...")
         rounds.pass_two_started = True
+        if not self.archive.is_tarfile:
+            # cleaned where it is, not in an extraction of ours
+            self.cleaner.changed_in_place = True
+            # before any value is written, as a run that stops part
+            # way leaves them in it
+            self.archive.note_cleaned()
         self.archive.file_actions = result.files
         self.cleaner.prepare_lookups()
         return True

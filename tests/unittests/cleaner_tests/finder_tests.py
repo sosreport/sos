@@ -10,10 +10,13 @@ import ipaddress
 import struct
 import time
 import unittest
+from os.path import join
 
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser, with_eui64
 from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser, compact_form
+from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
+                                                         _run_cleaner)
 
 
 class KnownFormTests(unittest.TestCase):
@@ -351,3 +354,78 @@ class KnownFormTests(unittest.TestCase):
         self.assertLess(time.process_time() - start, 2)
         self.assertEqual(cleaned,
                          'sos_commands/networking/ping_-c1_100.0.199.250')
+
+
+def _hex(text):
+    return text.encode('utf-8').hex().upper()
+
+
+class AuditHexTests(_ArchiveFixture, unittest.TestCase):
+    """auditd writes a field's value as hex when it holds a space, a quote
+    or a byte it would not print: such text is scanned and cleaned as any
+    other, and written back as hex."""
+
+    HEAD = 'msg=audit(1700000000.123:456): pid=812 uid=0 auid=1000 ses=3'
+    RECORDS = (
+        f"type=USER_CMD {HEAD} msg='cwd=\"/root\" "
+        f"cmd={_hex('ssh admin@10.44.13.200')} exe=\"/usr/bin/sudo\" "
+        "hostname=10.44.13.200 terminal=pts/0 res=success'",
+        f"type=PROCTITLE {HEAD} proctitle=" +
+        _hex('mount\x00-t\x00nfs\x00nfs01.example.com:/x\x00/mnt'),
+        f"type=PROCTITLE {HEAD} proctitle={_hex('sshd: zerocool [priv]')}",
+        f"type=EXECVE {HEAD} argc=3 a0=\"ping\" a1=\"-c1\" "
+        f"a2={_hex('-I 10.44.13.201')}",
+        # keystrokes that are no UTF-8, and a system call's arguments, are
+        # no text
+        f"type=TTY {HEAD} data=1B5B41FF0D",
+        f"type=SYSCALL {HEAD} a0=41 a1=7FFD12340000 a2=3 exe=\"/bin/ls\"",
+        f"type=PROCTITLE {HEAD} proctitle=6C73",
+        # a typed line, with the keys it would not print
+        f"type=USER_TTY {HEAD} data={_hex('ssh root@10.44.13.202' + chr(13))}",
+        f"type=TTY {HEAD} "
+        f"data={_hex(chr(27) + '[Aping 10.44.13.203' + chr(127))}",
+    )
+
+    def _clean(self, name='var/log/audit/audit.log'):
+        workdir, root = self._fixture({
+            name: ''.join(f"{line}\n" for line in self.RECORDS),
+            'sos_commands/login/lastlog_-u_1000-60000':
+                'Username Port From Latest\nzerocool pts/0 - Mon\n',
+            'sos_logs/sos.log': 'quiet\n'})
+        cleaner, _ = _run_cleaner(self, join(workdir, 'run'), root,
+                                  False)
+        parsers = {p.map_file_key: p.mapping for p in cleaner.parsers}
+        with open(join(root, name), encoding='utf-8') as f:
+            return f.read().splitlines(), parsers
+
+    @staticmethod
+    def _text(line):
+        return bytes.fromhex(line.rsplit('=', 1)[1].split()[0]).decode()
+
+    def test_text_in_hex_is_cleaned_as_written(self):
+        lines, maps = self._clean()
+        address = maps['ip_map'].get('10.44.13.200')
+        user = maps['username_map'].get('zerocool')
+        host = maps['hostname_map'].get('nfs01.example.com')
+        cmd = lines[0].split('cmd=')[1].split()[0]
+        self.assertEqual(bytes.fromhex(cmd).decode(),
+                         f"ssh admin@{address}")
+        self.assertIn(f"hostname={address} ", lines[0])
+        self.assertEqual(self._text(lines[1]).split('\x00'),
+                         ['mount', '-t', 'nfs', f"{host}:/x", '/mnt'])
+        self.assertEqual(self._text(lines[2]), f"sshd: {user} [priv]")
+        self.assertEqual(
+            self._text(lines[3]),
+            f"-I {maps['ip_map'].get('10.44.13.201')}")
+        self.assertEqual(lines[4:7], list(self.RECORDS[4:7]))
+        self.assertEqual(cmd, cmd.upper())
+        self.assertEqual(
+            self._text(lines[7]),
+            f"ssh root@{maps['ip_map'].get('10.44.13.202')}\r")
+        self.assertEqual(
+            self._text(lines[8]),
+            f"\x1b[Aping {maps['ip_map'].get('10.44.13.203')}\x7f")
+
+    def test_only_audit_logs_are_read_for_hex(self):
+        lines, _ = self._clean('var/log/audit-copy.txt')
+        self.assertIn(_hex('sshd: zerocool [priv]'), lines[2])

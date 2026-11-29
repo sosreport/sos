@@ -146,6 +146,43 @@ class NestedArchiveTests(unittest.TestCase):
         self.assertNotIn('plague', log)
         self.assertNotIn('10.0.0.4', log)
 
+    def test_links_among_the_collects_own_files_are_kept_as_links(self):
+        from sos.archive import TarFileArchive
+        from sos.policies import Policy
+        workdir = self._workdir()
+        outer = self._collect_dir(workdir)
+        # dangling, to a node's tarball, which is moved before the links
+        # are copied, and to a directory
+        os.symlink('../nothing/here', join(outer, 'sos_logs/dangling'))
+        os.symlink('../sosreport-plague.tar.xz', join(outer, 'sos_logs/node'))
+        os.symlink('sos_logs', join(outer, 'logs'))
+        target = f"{outer}.tar.xz"
+        self._tar(outer, target)
+        cleaner = self._clean(workdir, target)
+
+        def setup_archive(name=''):
+            cleaner.archive = TarFileArchive(name, cleaner.tmpdir, Policy(),
+                                             1, {'encrypt': False}, '/')
+
+        # as sos clean runs, which writes the collect's tarball anew
+        cleaner.in_place = False
+        cleaner.opts.compression_type = 'auto'
+        with mock.patch.object(cleaner, 'setup_archive', setup_archive), \
+                mock.patch.object(cleaner, 'write_cleaner_log'):
+            cleaner.execute()
+        self.assertFalse(cleaner.incomplete)
+        rebuilt = [name for name in os.listdir(join(workdir, 'run'))
+                   if name.startswith('sos-collector') and
+                   name.endswith('.tar.xz')]
+        self.assertEqual(len(rebuilt), 1, rebuilt)
+        with tarfile.open(join(workdir, 'run', rebuilt[0])) as tar:
+            links = {member.name.split('/', 1)[1]: member.linkname
+                     for member in tar.getmembers() if member.issym()}
+        self.assertEqual(links['sos_logs/dangling'], '../nothing/here')
+        self.assertRegex(links['sos_logs/node'],
+                         r'^\.\./sosreport-host\d+\.tar\.xz$')
+        self.assertEqual(links['logs'], 'sos_logs')
+
     def test_collect_keeps_its_failed_nodes(self):
         compress = SoSReportArchive.compress
 
@@ -507,6 +544,25 @@ class NodePipelineTests(unittest.TestCase):
                     for member in tar.getmembers() if member.isfile())
         self.assertEqual(sorted(held.values()), sorted(
             sorted(names) for names in planted.values()))
+        self._no_children_left()
+
+    def test_a_damaged_node_is_left_out(self):
+        cleaner = self._cleaner(self._workdir())
+        node = join(cleaner.opts.target, 'sosreport-cereal.tar.xz')
+        with lzma.open(node) as f:
+            data = bytearray(f.read())
+        with tarfile.open(fileobj=io.BytesIO(bytes(data))) as tar:
+            at = tar.getmembers()[-1].offset
+        # tarfile reads the members before it as all there is
+        data[at:at + 60] = b'\xff' * 60
+        with lzma.open(node, 'wb') as f:
+            f.write(data)
+        with self.assertLogs('sos_ui', level='INFO') as logs:
+            _, tarballs = cleaner.execute()
+        cleaner.finalize()
+        self.assertEqual(cleaner.left_out, ['sosreport-cereal.tar.xz'])
+        self.assertEqual(len(tarballs), len(self.NODES) - 1)
+        self.assertIn('the tarball is damaged', '\n'.join(logs.output))
         self._no_children_left()
 
     def test_two_nodes_extracted_and_jobs_workers_at_most(self):

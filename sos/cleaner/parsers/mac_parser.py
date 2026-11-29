@@ -138,6 +138,16 @@ SEVEN_OCTETS = 20
 HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
 # a run of what a key is written with, in a name
 NAME_RUN = re.compile(r'(?<![0-9a-zA-Z:])[0-9a-fA-F:]+(?![0-9a-zA-Z:])')
+# a 64-bit address as four groups of four digits, as ibv_devinfo writes a
+# GUID; it is stored as its eight octets, as IPoIB writes the GUID
+QUAD = re.compile(r'([0-9a-fA-F]{4})([:-])([0-9a-fA-F]{4})\2([0-9a-fA-F]{4})'
+                  r'\2([0-9a-fA-F]{4})')
+# a GUID as 16 digits, after '0x' as ibstat writes one, or alone
+GUID_DIGITS = re.compile(
+    r'(?<![0-9a-zA-Z])(?:0x)?([0-9a-fA-F]{16})(?![0-9a-zA-Z])')
+# one the line names a GUID, as ibstat's 'Port GUID: 0x0002c90300a1b2c5'
+NAMED_GUID = re.compile(
+    r'GUID: *(?:0x)?([0-9a-fA-F]{16})(?![0-9a-zA-Z])', re.IGNORECASE)
 # a link-local IPv6 address, which may end in an interface ID formed from a
 # MAC address by modified EUI-64
 LINK_LOCAL = re.compile(
@@ -188,10 +198,17 @@ def bare_macs(line):
 
 
 def _colons(digits):
-    """12 hex ``digits`` as the map stores an address: in lower case,
-    in pairs joined by colons."""
+    """12 or 16 hex ``digits`` as the map stores an address: in lower
+    case, in pairs joined by colons."""
     digits = digits.lower()
-    return ':'.join(digits[at:at + 2] for at in range(0, 12, 2))
+    return ':'.join(digits[at:at + 2] for at in range(0, len(digits), 2))
+
+
+def _quads(value, sep):
+    """The eight octets of ``value`` as four groups of four digits, joined
+    by ``sep``."""
+    digits = value.replace(':', '')
+    return sep.join(digits[at:at + 4] for at in range(0, 16, 4))
 
 
 def _as_written(value, written):
@@ -199,15 +216,18 @@ def _as_written(value, written):
     return value.upper() if written.isupper() else value
 
 
-def with_eui64(address, mac):
+def with_eui64(address, mac, flip=True):
     """``address`` with its interface ID formed from ``mac`` instead,
-    written compressed if ``address`` was.
+    written compressed if ``address`` was: from a 48-bit address by
+    modified EUI-64, and from a 64-bit one as it is, with its universal/
+    local bit flipped if ``flip``.
     """
     addr = ipaddress.IPv6Address(address)
     octets = bytes.fromhex(mac.replace(':', ''))
     # as eui64_mac() reads it: ^ 0x02 flips the universal/local bit of the
     # first octet, and ff:fe goes between the halves
-    iid = bytes([octets[0] ^ 0x02]) + octets[1:3] + b'\xff\xfe' + octets[3:]
+    iid = bytes([octets[0] ^ (0x02 if flip else 0)]) + octets[1:3]
+    iid += octets[3:] if len(octets) == 8 else b'\xff\xfe' + octets[3:]
     formed = ipaddress.IPv6Address(addr.packed[:8] + iid)
     return formed.compressed if '::' in address else formed.exploded
 
@@ -357,19 +377,43 @@ class SoSMacParser(SoSCleanerParser):
             found.append((text, start))
         return found
 
-    @staticmethod
-    def _link_local_items(line):
-        """The ``(start, end, mac, compact)`` of every link-local IPv6
-        address in ``line`` whose interface ID was formed from a 48-bit MAC
-        address, ``compact`` for one /proc/net writes as 32 digits. Such an
-        address names the MAC as surely as the MAC itself does, and the
-        IPv6 parser keeps link-local addresses as they are.
+    def _link_local_key(self, address):
+        """The address the interface ID of the link-local IPv6 ``address``
+        was formed from, and whether its universal/local bit was flipped: a
+        48-bit MAC address, by modified EUI-64, or a GUID the map knows,
+        flipped in an IPoIB address and as it is in a GID. None for any
+        other address.
+        """
+        mac = eui64_mac(address)
+        if mac is not None:
+            return mac, True
+        libby = self.mapping.guid_values()
+        try:
+            addr = ipaddress.IPv6Address(address)
+        except ValueError:
+            return None
+        if not libby or not addr.is_link_local:
+            return None
+        iid = addr.packed[8:]
+        for flip in (True, False):
+            digits = (bytes([iid[0] ^ (0x02 if flip else 0)]) + iid[1:]).hex()
+            if digits in libby:
+                return _colons(digits), flip
+        return None
+
+    def _link_local_items(self, line):
+        """The ``(start, end, mac, compact, flip)`` of every link-local
+        IPv6 address in ``line`` whose interface ID was formed from a MAC
+        address or a GUID, see ``_link_local_key()``, ``compact`` for one
+        /proc/net writes as 32 digits. Such an address names the MAC as
+        surely as the MAC itself does, and the IPv6 parser keeps link-local
+        addresses as they are.
         """
         found = []
         for start, end, item in compact_addresses(line):
-            mac = eui64_mac(item.split('/')[0])
-            if mac is not None:
-                found.append((start, end, mac, True))
+            key = self._link_local_key(item.split('/')[0])
+            if key is not None:
+                found.append((start, end, key[0], True, key[1]))
         if 'fe80:' not in line.lower():
             return found
         # netstat writes the port after the address, with a colon
@@ -379,9 +423,9 @@ class SoSMacParser(SoSCleanerParser):
             ((match.start(1), match.end(1), match.group(1))
              for match in LINK_LOCAL.finditer(line))
         for start, end, address in spans:
-            mac = eui64_mac(address)
-            if mac is not None:
-                found.append((start, end, mac, False))
+            key = self._link_local_key(address)
+            if key is not None:
+                found.append((start, end, key[0], False, key[1]))
         return found
 
     @staticmethod
@@ -406,8 +450,30 @@ class SoSMacParser(SoSCleanerParser):
                           for octet in match.group(1).split(':')))
                 for match in CLIENT_ID_MAC.finditer(line)]
 
+    def _key(self, text):
+        """The key the map stores ``text``, a match of the pattern, as, and
+        the separator its value is written back with if it is not stored as
+        written: a 64-bit address in four groups of four digits is stored
+        as its octets, unless the map holds it as written, as a mapping
+        file of an earlier version may.
+        """
+        quad = QUAD.fullmatch(text)
+        if quad is None or self.mapping.known(text) is not None:
+            return text, None
+        return _colons(''.join(quad.group(1, 3, 4, 5))), quad.group(2)
+
+    @staticmethod
+    def _named_guids(line):
+        """The ``(start, end, guid)`` of each GUID ``line`` names as one,
+        written as 16 digits, the GUID as the map stores it."""
+        if 'GUID' not in line.upper():
+            return []
+        return [(match.start(1), match.end(1), _colons(match.group(1)))
+                for match in NAMED_GUID.finditer(line)]
+
     def prepare_lookups(self):
         self.mapping.bare_values()
+        self.mapping.guid_values()
 
     def _parse_known_forms(self, line):
         found = []
@@ -421,6 +487,14 @@ class SoSMacParser(SoSCleanerParser):
                 if end - start == 14:
                     fake = f"{fake[:4]}.{fake[4:8]}.{fake[8:]}"
                 found.append((start, end, _as_written(fake, digits)))
+        guids = self.mapping.guid_values()
+        for match in GUID_DIGITS.finditer(line) if guids else ():
+            digits = match.group(1)
+            fake = guids.get(digits.lower())
+            if fake is None or self.mapping.taken_as_fake(_colons(digits)):
+                continue
+            found.append((match.start(1), match.end(1),
+                          _as_written(fake, digits)))
         for start, end, forms in socket_addresses(line):
             for address, swapped in forms:
                 mac = eui64_mac(address.compressed)
@@ -487,12 +561,12 @@ class SoSMacParser(SoSCleanerParser):
 
     def scan_line(self, line):
         found = []
-        for start, _, mac, _ in self._link_local_items(line):
+        for start, _, mac, _, _ in self._link_local_items(line):
             item = self._ask(self.mapping.candidate, mac, None)
             if item is not None:
                 found.append((item, start))
         for start, _, mac in self._named_items(line) + \
-                self._client_id_items(line):
+                self._client_id_items(line) + self._named_guids(line):
             item = self._ask(self.mapping.candidate, mac, None)
             if item is not None:
                 found.append((item, start))
@@ -502,7 +576,7 @@ class SoSMacParser(SoSCleanerParser):
         for text, start in self._mac_items(line, first):
             if self._taken_as_fake(text):
                 continue
-            item = self.mapping.candidate(text)
+            item = self.mapping.candidate(self._key(text)[0])
             if item is not None:
                 found.append((item, start))
         return sorted(found, key=lambda item: item[1])
@@ -514,7 +588,7 @@ class SoSMacParser(SoSCleanerParser):
         """
         found = []
         count = 0
-        for start, end, mac, compact in self._link_local_items(line):
+        for start, end, mac, compact, flip in self._link_local_items(line):
             if self._is_written(start, end):
                 continue
             count += 1
@@ -524,9 +598,10 @@ class SoSMacParser(SoSCleanerParser):
             if compact:
                 address = ipaddress.IPv6Address(int(line[start:end], 16))
                 found.append((start, end, compact_form(
-                    with_eui64(address.compressed, fake))))
+                    with_eui64(address.compressed, fake, flip))))
             else:
-                found.append((start, end, with_eui64(line[start:end], fake)))
+                found.append((start, end,
+                              with_eui64(line[start:end], fake, flip)))
         return self._put_values(line, found)[0], count
 
     def _parse_named(self, line):
@@ -577,11 +652,14 @@ class SoSMacParser(SoSCleanerParser):
             count += 1
             if self._taken_as_fake(text):
                 continue
-            new_match = self.mapping.get(text)
+            key, sep = self._key(text)
+            new_match = self.mapping.get(key)
             # an item the map has no value for comes back as the map
             # stores it, in lower case
-            if new_match in (text, self.mapping.normalize(text)):
+            if new_match in (key, self.mapping.normalize(key)):
                 continue
+            if sep:
+                new_match = _quads(new_match, sep)
             # replaced where it stands, and nowhere else in the line
             found.append((start, end, new_match))
         return self._put_values(line, found)[0], count
