@@ -29,15 +29,17 @@ from pwd import getpwuid
 from sos import __version__
 from sos.archive import P_FILE, P_LINK
 from sos.component import SoSComponent
-from sos.cleaner.mapfile import MapFile, check_kind
+from sos.cleaner.mapfile import MapFile, check_kind, log_text
 from sos.cleaner.archives.members import MemberLedger
 from sos.cleaner.engine.rounds import AllocationRounds
 from sos.cleaner.exceptions import (CleanerFatalError, CleanerMoveError,
                                     CleanerTerminated, EXIT_FAILED,
-                                    EXIT_INCOMPLETE, EXIT_TERMINATED)
+                                    EXIT_INCOMPLETE, EXIT_TERMINATED,
+                                    error_text, system_failure)
 from sos.cleaner.engine.collect import CollectScan
 from sos.cleaner.engine.context import RunContext, RunOptions, cleaner_message
-from sos.cleaner.engine.pipeline import NODE_LIMIT, ArchivePipeline, free_path
+from sos.cleaner.engine.pipeline import (NODE_LIMIT, ArchivePipeline,
+                                         free_path, unrenamed_text)
 from sos.cleaner.engine.prep import Prepping, dataset_sizes, parser_kind
 from sos.cleaner.engine.workers import Children
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
@@ -459,7 +461,8 @@ class SoSCleaner(SoSComponent):
             RunOptions(jobs=self.opts.jobs,
                        quiet=getattr(self.opts, 'quiet', False),
                        dry_run=self.dry_run, tmpdir=self.tmpdir,
-                       prep_options=self.opts),
+                       prep_options=self.opts,
+                       console_shipped=self.in_place),
             self.parsers, self.rounds, self.children, self.cleaner_md,
             self.soslog, self.ui_log)
         self.prep = Prepping(self.context,
@@ -548,7 +551,8 @@ class SoSCleaner(SoSComponent):
         if not os.path.exists(self.opts.map_file):
             if explicit:
                 self.log_info(
-                    f"Default map file {self.opts.map_file} does not exist, "
+                    f"Default map file {os.path.basename(self.opts.map_file)} "
+                    f"does not exist, "
                     "will not\nload any obfuscation mapping.")
 
         map_file = MapFile(self.opts.map_file, log=self._map_file_log,
@@ -558,12 +562,15 @@ class SoSCleaner(SoSComponent):
         return map_file
 
     def _map_file_log(self, level, msg):
+        # the sos log names the file and its own by their base names, and so
+        # does the console where its log ships, see log_text()
+        logged = log_text(msg, os.path.realpath(self.opts.map_file))
         # a warning reaches the console through the ui log; the sos log
         # already echoes its own warnings there, so file it as info
         if level == 'warning':
-            self.ui_log.warning(msg)
+            self.ui_log.warning(logged if self.in_place else msg)
             level = 'info'
-        getattr(self.soslog, level)(self._fmt_log_msg(msg))
+        getattr(self.soslog, level)(self._fmt_log_msg(logged))
 
     def report_discarded_sections(self):
         """Back the mapping file up once and say which sections the maps
@@ -951,12 +958,14 @@ third party.
             try:
                 left = archive.engine.remove_temps()
                 if left:
-                    self.log_debug(f"Removed {left} cleaned copies left in "
-                                   f"{archive.archive_name}")
+                    self.log_debug(
+                        f"Removed {left} cleaned "
+                        f"{'copy' if left == 1 else 'copies'} left in "
+                        f"{archive.archive_name}")
                 self.restore_tree(archive)
             except Exception as err:
                 self.log_debug(f"Could not restore {archive.archive_name}: "
-                               f"{err}")
+                               f"{error_text(err)}")
 
     def say_partly_cleaned(self):
         """Say that a directory target the run stopped on is changed where
@@ -1341,33 +1350,45 @@ third party.
                     f"only {'it writes' if one else 'they write'} in full "
                     f"may remain in the other reports and in the collect's "
                     f"own files.")
+            total = len(self.report_paths) + len(self.unreadable_nodes)
+            one = len(self.left_out) == 1
             said.append(
-                f"{len(self.left_out)} of "
-                f"{len(self.report_paths) + len(self.unreadable_nodes)} "
-                f"reports "
-                f"could not be obfuscated and were left out of what was "
-                f"written: {', '.join(self.left_out)}.{unscanned}")
+                f"{len(self.left_out)} of {total} "
+                f"{'report' if total == 1 else 'reports'} could not be "
+                f"obfuscated and {'was' if one else 'were'} left out of what "
+                f"was written: {', '.join(self.left_out)}.{unscanned}")
         if results.missed:
+            one = results.missed == 1
+            it, its = ('it', 'it was') if one else ('them', 'they were')
+            a_little_more = ''
+            if self.rounds.file_updated:
+                a_little_more = (
+                    f" A second run with the same mapping file may replace "
+                    f"{it}, as that run knows from the start what this one "
+                    f"gave values to.")
             said.append(
-                f"{results.missed} items were found only by the second pass "
-                f"and left as written in what was obfuscated. They are "
-                f"counted per map in the warnings above, the files they "
-                f"were left in are named in {self.log_name}, and the items "
-                f"are listed there at debug level (-v).")
+                f"{results.missed} {'item was' if one else 'items were'} "
+                f"found only by the second pass and left as written in what "
+                f"was obfuscated. {'It is' if one else 'They are'} counted "
+                f"per map in the warnings above, the files {its} left in "
+                f"are named in {self.log_name}, and "
+                f"{'the item is' if one else 'the items are'} listed there "
+                f"at debug level (-v).{a_little_more}")
         if results.unrenamed:
-            said.append(
-                f"{results.unrenamed} directories or symlinks could not be "
-                f"renamed and keep names that were to be obfuscated. They "
-                f"are listed "
-                f"in the log at debug level (-v).")
+            said.append(f"{unrenamed_text(results.unrenamed)}. "
+                        f"{'It is' if results.unrenamed == 1 else 'They are'} "
+                        f"listed in the log at debug level (-v).")
         if self.unallocated:
             pump = sorted(self.unallocated)
             named = ', '.join(pump[:10]) + (', ...' if len(pump) > 10
                                             else '')
+            one = len(pump) == 1
             said.append(
-                f"{len(pump)} items could not be given an obfuscated value "
-                f"and were left as written wherever they stand: {named}. "
-                f"Why is in the log at debug level (-v).")
+                f"{len(pump)} {'item' if one else 'items'} could not be "
+                f"given an obfuscated value and {'was' if one else 'were'} "
+                f"left as written wherever "
+                f"{'it stands' if one else 'they stand'}: {named}. Why is "
+                f"in the log at debug level (-v).")
         return '\n'.join(said)
 
     def rebuild_nested_archive(self):
@@ -1427,7 +1448,7 @@ third party.
                 os.remove(self.archive.name())
             raise CleanerFatalError(
                 f"could not write {os.path.basename(self.archive.name())}: "
-                f"{err}") from err
+                f"{error_text(err)}") from err
 
     def _add_to_archive(self, path, dest):
         """Copy ``path`` into the archive being built, as ``dest``, and a
@@ -1511,28 +1532,34 @@ third party.
         what the run writes after its passes is written: a write that fails
         then ends the run before it says so.
         """
+        done = len(results.completed_reports)
+        reports = f"{done} {'report' if done == 1 else 'reports'}"
         if self.incomplete:
-            self.ui_log.info(f"\nObfuscated {len(results.completed_reports)} "
-                             f"report(s); the obfuscation is INCOMPLETE")
+            self.ui_log.info(f"\nObfuscated {reports}; the obfuscation is "
+                             f"INCOMPLETE")
             if results.missed_files:
                 self.ui_log.info(self.missed_files_msg())
             self.ui_log.info('')
         else:
-            self.ui_log.info("\nSuccessfully obfuscated "
-                             f"{len(results.completed_reports)} report(s)\n")
+            self.ui_log.info(f"\nSuccessfully obfuscated {reports}\n")
 
     def map_not_updated_msg(self):
         """What a run whose rounds gave up says at its end, see
         ``AllocationRounds._give_up()``: its values are not in the mapping
         file, and runs made with the file may give them to other items. A
         run that refused what another run wrote is cured by a run after
-        that one.
+        that one. An error of the system, as a full disk, is named as it
+        is, as the file could otherwise be written.
         """
         rounds = self.rounds
+        failure = rounds.gave_up
         if rounds.refused:
             why = "it holds entries of another run this run cannot take in"
+        elif isinstance(failure, OSError) and system_failure(failure):
+            why = (f"updating it failed: "
+                   f"{failure.strerror or os.strerror(failure.errno)}")
         else:
-            why = f"it could not be locked or written: {rounds.gave_up}"
+            why = f"it could not be locked or written: {failure}"
         msg = (f"WARNING: The mapping file {self.map_file.path} was not "
                f"updated with this run's values, as {why}. Later runs with "
                f"it may give the same values to other items, so this "
@@ -1557,7 +1584,8 @@ third party.
             raise
         except Exception as err:
             self.log_error(f"Could not rewrite private map file "
-                           f"{self.private_map[0]}: {err}")
+                           f"{os.path.basename(self.private_map[0])}: "
+                           f"{error_text(err)}")
 
     def write_map_to_file(self, _map, path):
         """Write the mapping to a file on disk that is in the same location as
@@ -1577,7 +1605,8 @@ third party.
         except CleanerFatalError:
             raise
         except Exception as err:
-            self.log_error(f"Could not write private map file: {err}")
+            self.log_error(f"Could not write private map file: "
+                           f"{error_text(err)}")
             if not self.in_place:
                 self.ui_log.warning(
                     f"WARNING: No mapping of obfuscated elements was "
@@ -1601,7 +1630,9 @@ third party.
             # under its own, the collect's, would rename it
             cleaned = os.path.join(self.tmpdir, 'cleaner.log')
             with open(cleaned, 'w', encoding='utf-8') as logfile:
-                logfile.write(text)
+                # as the rebuilt archive is named in it
+                logfile.write(text.replace(os.path.join(self.tmpdir, ''),
+                                           ''))
             self.obfuscate_file(cleaned)
             with open(cleaned, 'rb') as logfile:
                 text = logfile.read()
@@ -1628,7 +1659,8 @@ third party.
                     digest.update(hashdata)
                 return digest.hexdigest() + '\n'
         except Exception as err:
-            self.log_debug(f"Could not generate new checksum: {err}")
+            self.log_debug(f"Could not generate new checksum: "
+                           f"{error_text(err)}")
         return None
 
     def obfuscate_report_paths(self):
@@ -1646,8 +1678,10 @@ third party.
         try:
             piped = self.overlap and len(self.report_paths) > 1
             within = 'two\narchives' if piped else 'one\narchive'
+            found = len(self.report_paths)
             msg = (
-                f"Found {len(self.report_paths)} total reports to obfuscate, "
+                f"Found {found} total "
+                f"{'report' if found == 1 else 'reports'} to obfuscate, "
                 f"processing up to {self.opts.jobs} concurrently within "
                 f"{within}.\n"
             )
@@ -1750,8 +1784,8 @@ third party.
             # by the name it was given under, which the user can find
             name = os.path.basename(path)
             self.left_out.append(name)
-            msg = (f"{name} could not be obfuscated and is left out of "
-                   f"what is written")
+            msg = logged = (f"{name} could not be obfuscated and is left "
+                            f"out of what is written")
             if os.path.exists(path):
                 if self.nested_archive.is_extracted:
                     os.remove(path)
@@ -1767,10 +1801,16 @@ third party.
                     ledger = self.nested_archive.ledger
                     if ledger is not None:
                         ledger.restore_one(moved, rel)
-                    msg += (f"; it was moved, as collected, to "
-                            f"{os.path.join(kept_dir, name)}")
-            self.ui_log.warning(f"WARNING: {msg}")
-            self.log_info(msg)
+                    moved_to = os.path.join(kept_dir, name)
+                    msg += f"; it was moved, as collected, to {moved_to}"
+                    # the sos log ships, as does the console under collect:
+                    # they name it in the tmp dir
+                    logged += (f"; it was moved, as collected, to "
+                               f"{os.path.relpath(moved_to, self.sys_tmp)} "
+                               f"in the temporary directory")
+            self.ui_log.warning(
+                f"WARNING: {logged if self.in_place else msg}")
+            self.log_info(logged)
 
     def _replace_obfuscated_archives(self):
         """When we have a nested archive, we need to rebuild the original
@@ -1883,10 +1923,13 @@ third party.
         )
         unscanned = self.results.unscanned
         if unscanned:
+            total = len(self.report_paths)
             self.ui_error(
-                f"\n{len(unscanned)} of {len(self.report_paths)} "
-                f"archives could not be scanned, so the proposed mapping "
-                f"leaves out what they hold: {', '.join(unscanned)}"
+                f"\n{len(unscanned)} of {total} "
+                f"{'archive' if total == 1 else 'archives'} could not be "
+                f"scanned, so the proposed mapping leaves out what "
+                f"{'it holds' if len(unscanned) == 1 else 'they hold'}: "
+                f"{', '.join(unscanned)}"
             )
         if not self.in_place:
             self.cleanup()
@@ -1945,9 +1988,13 @@ third party.
         path = path or archive.extracted_path
         failed = archive.ledger.restore(path)
         if failed:
+            # sos report and collect ship the console's log
+            where = archive.archive_name if self.in_place else path
+            one = failed == 1
             self.ui_log.warning(
-                f"WARNING: {failed} paths in {path} could not be given back "
-                f"the mode, owner or times they came with")
+                f"WARNING: {failed} {'path' if one else 'paths'} in {where} "
+                f"could not be given back the mode, owner or times "
+                f"{'it' if one else 'they'} came with")
 
     def write_stats_to_manifest(self):
         """Write some cleaner-level, non-report-specific stats to the manifest

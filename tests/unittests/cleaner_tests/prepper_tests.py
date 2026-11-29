@@ -1117,6 +1117,40 @@ class PrepperTests(unittest.TestCase):
         self.assertEqual(sorted(parsers['username_map'].mapping.dataset),
                          ['acidburn', 'zerocool'])
 
+    def test_a_prepper_error_is_logged_by_its_type_and_place(self):
+        # its message may quote the line it failed on, and the log may
+        # ship in the archive
+        workdir = _workdir(self)
+        cleaner, parsers = _in_place_cleaner(self, workdir, quiet=True)
+        prepper = [prepper for prepper in get_preppers(cleaner.opts)
+                   if prepper.name == 'username'][0]
+        record = 'type=USER_START uid=0 auid=1002 AUID="zerocool"'
+        ips = parsers['ip_map']
+        with self.assertLogs('sos', level='DEBUG') as logs:
+            with mock.patch.object(prepper, 'get_audit_items',
+                                   side_effect=ValueError(record)), \
+                    cleaner.rounds.late():
+                cleaner.prep.audit_content(
+                    record, [(prepper, parsers['username_map'])],
+                    'var/log/audit/audit.log')
+            with mock.patch.object(type(ips), 'scan_line',
+                                   side_effect=KeyError('10.0.0.9')), \
+                    cleaner.rounds.late():
+                cleaner.prep._allocate_file(ips, 'etc/hosts',
+                                            '10.0.0.9 cookie\n')
+        failed = [line for line in logs.output if 'Failed to prep' in line]
+        self.assertEqual(len(failed), 2)
+        self.assertRegex(failed[0], r'Failed to prep content from '
+                                    r'var/log/audit/audit\.log: ValueError '
+                                    r'at sos/cleaner/engine/prep\.py:\d+, '
+                                    r'an error in sos$')
+        self.assertRegex(failed[1], r'Failed to prep ip map from etc/hosts: '
+                                    r'KeyError at sos/cleaner/engine/'
+                                    r'prep\.py:\d+, an error in sos$')
+        for line in logs.output:
+            self.assertNotIn('zerocool', line)
+            self.assertNotIn('10.0.0.9', line)
+
     def test_names_asked_for_are_taken_and_qualified_names_split(self):
         files = {
             'sos_commands/login/lastlog_-u_1000-60000':

@@ -883,8 +883,8 @@ class AllocationFailureTests(unittest.TestCase):
             self.assertEqual(mac_map.get('aa:bb:cc:dd:ee:01'),
                              'aa:bb:cc:dd:ee:01')
         self.assertTrue(cleaner.incomplete)
-        self.assertIn('1 items could not be given an obfuscated value and '
-                      'were left as written wherever they stand: '
+        self.assertIn('1 item could not be given an obfuscated value and '
+                      'was left as written wherever it stands: '
                       'aa:bb:cc:dd:ee:01.', cleaner.incomplete_msg())
         # taken into the map another run's entries rebuild
         mac_map.fold_in({'version': 1, 'entries': {

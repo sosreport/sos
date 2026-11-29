@@ -306,12 +306,13 @@ class CleanerHookFatalTests(unittest.TestCase):
         self.assertTrue(incomplete(cleaner))
         cleaner.results.missed, cleaner.results.unrenamed = 0, 1
         self.assertTrue(incomplete(cleaner))
-        self.assertIn('1 directories or symlinks could not be renamed',
+        self.assertIn('1 directory or symlink could not be renamed and '
+                      'keeps a name that was to be obfuscated. It is listed',
                       SoSCleaner.incomplete_msg(cleaner))
         cleaner.results.unrenamed = 0
         cleaner.unallocated = {'10.0.0.4': 'full'}
         self.assertTrue(incomplete(cleaner))
-        self.assertIn('1 items could not be given an obfuscated value',
+        self.assertIn('1 item could not be given an obfuscated value',
                       SoSCleaner.incomplete_msg(cleaner))
 
     def test_clean_exits_failed_when_no_report_is_obfuscated(self):
@@ -423,8 +424,9 @@ class CleanerHookFatalTests(unittest.TestCase):
 
     def test_clean_exits_non_zero_after_writing_an_archive_with_misses(self):
         # pass one of the second run does not find the address
-        for virus, status in ((False, None), (True, EXIT_INCOMPLETE)):
-            with self.subTest(virus=virus), \
+        for virus, no_update in ((False, False), (True, False), (True, True)):
+            status = EXIT_INCOMPLETE if virus else None
+            with self.subTest(virus=virus, no_update=no_update), \
                     tempfile.TemporaryDirectory() as workdir:
                 root = join(workdir, 'sosreport-zerocool')
                 os.makedirs(join(root, 'sos_logs'))
@@ -432,7 +434,8 @@ class CleanerHookFatalTests(unittest.TestCase):
                 tarball = join(workdir, 'sosreport-zerocool.tar')
                 _pack(root, tarball, 'w')
                 cleaner, _ = _in_place_cleaner(self, workdir, start=False,
-                                               jobs=1, quiet=True)
+                                               jobs=1, quiet=True,
+                                               no_update=no_update)
                 _as_sos_clean(cleaner, tarball)
                 scan = SoSIPParser.scan_line
                 with mock.patch.object(SoSIPParser, 'scan_line',
@@ -451,15 +454,19 @@ class CleanerHookFatalTests(unittest.TestCase):
                 self.assertEqual(len([name for name in os.listdir(workdir)
                                       if '-obfuscated.tar' in name]), 2)
                 output = '\n'.join(logs.output)
-                for said in ("WARNING: sosreport-zerocool: 1 items found "
-                             "only by the second pass",
-                             "1 items were found only by the second pass",
-                             "Obfuscated 1 report(s); the obfuscation is "
+                for said in ("WARNING: sosreport-zerocool: 1 item found "
+                             "only by the second pass was left",
+                             "1 item was found only by the second pass",
+                             "Obfuscated 1 report; the obfuscation is "
                              "INCOMPLETE",
                              "There is 1 file with incomplete obfuscations.",
                              "Review what the log names before you send"):
                     self.assertEqual(said in output, virus, output)
-                for said in ("Successfully obfuscated 1 report(s)",
+                # which only a run that updates the mapping file may cure
+                self.assertEqual("A second run with the same mapping file "
+                                 "may replace it" in output,
+                                 virus and not no_update, output)
+                for said in ("Successfully obfuscated 1 report\n",
                              "Please send the obfuscated archive"):
                     self.assertEqual(said in output, not virus, output)
 

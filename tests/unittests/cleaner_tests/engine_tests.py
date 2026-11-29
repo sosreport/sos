@@ -466,7 +466,7 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         self.assertFalse(cleaner.incomplete)
         self.assertEqual(cleaner.incomplete_msg(), '')
         self.assertTrue(any(
-            '1 files could not be obfuscated and were removed: '
+            '1 file could not be obfuscated and was removed: '
             'var/log/garbage' in line for line in said), said)
         section = cleaner.cleaner_md.add_section.return_value
         self.assertIn(mock.call('files_not_obfuscated', 1),
@@ -484,7 +484,7 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
             'var/log/journal.tar.zst': b'\x28\xb5\x2f\xfd' + line,
         }
         for files, said in (
-                ({}, '[removed 1 unprocessable files]'),
+                ({}, '[removed 1 unprocessable file]'),
                 (rotated, '[removed 5 unprocessable files] [4 compressed: '
                           'var/log/app.log-20210727.xz, '
                           'var/log/journal.tar.zst, '
@@ -610,17 +610,21 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
             with open(cert, 'w', encoding='utf-8') as f:
                 f.write(self.CERT)
             archive = DataDirArchive(workdir, workdir, False, 'obfuscate')
+            # as extracting it sets
+            archive.extracted_path = workdir
             ran = []
 
             def openssl(command):
                 ran.append(shlex.split(command))
-                return {'status': 1, 'output': 'unable to load\n'}
+                return {'status': 1, 'output': f"unable to load {cert}\n"}
 
             with mock.patch('sos.cleaner.engine.sos_get_command_output',
                             openssl):
                 with self.assertRaises(OSError) as err:
                     archive.engine.certificate_to_text(cert)
-            self.assertIn('unable to load', str(err.exception))
+            # the file by its path in the archive
+            self.assertEqual(str(err.exception), "openssl could not convert "
+                             "it to text: unable to load web server.crt")
             # each path is one argument, and the certificate is not
             # removed with nothing in its place
             self.assertIn(cert, ran[0])
@@ -701,9 +705,13 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         self.assertRegex(said, r'^KeyError at sos/cleaner/parsers/'
                                r'\w+\.py:\d+, an error in sos$')
         self.assertNotIn('10.0.0.9', said)
-        # an error of the file itself is given whole
-        err = OSError(errno.EACCES, 'Permission denied', 'var/log/garbage')
-        self.assertEqual(file_failure(err), str(err))
+        # an error of the file itself is given by its errno and reason,
+        # without the full path its text names
+        err = OSError(errno.EACCES, 'Permission denied',
+                      '/var/tmp/sos.x/var/log/garbage')
+        self.assertEqual(file_failure(err), '[Errno 13] Permission denied')
+        self.assertEqual(file_failure('the first pass failed on it'),
+                         'the first pass failed on it')
 
     def test_a_file_pass_one_fails_on_is_removed_and_reported(self):
         # pass two would clean it with no values for what pass one did
@@ -721,8 +729,9 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
             cleaner, maps = self._clean_root(workdir, root, jobs=2)
         self.assertFalse(os.path.exists(join(root, 'var/log/garbage')))
         self.assertEqual(cleaner.results.failed_files, ['var/log/garbage'])
-        self.assertTrue(any('1 files could not be obfuscated' in line
-                            for line in logs.output), logs.output)
+        self.assertTrue(any('1 file could not be obfuscated and was '
+                            'removed' in line for line in logs.output),
+                        logs.output)
         self.assertNotIn('10.0.0.9', maps['ip_map'].dataset)
         self.assertNotIn('10.0.0.1',
                          _content(join(root, 'var/log/messages')))

@@ -23,7 +23,8 @@ from multiprocessing import connection
 from sos.cleaner.archives import extract_archive
 from sos.cleaner.engine.context import ArchiveCounts
 from sos.cleaner.engine import FilePart
-from sos.cleaner.exceptions import CleanerFatalError, system_failure
+from sos.cleaner.exceptions import (CleanerFatalError, error_text,
+                                    system_failure)
 from sos.cleaner.engine.scan import (REMOVE, ScanResult, manifest_plugins,
                                      skipped_by_all)
 from sos.cleaner.engine.workers import Step, WorkerFailed, WorkerPool
@@ -111,6 +112,16 @@ def scan_names(archive, parsers, result):
         engine.scan_name(base, _sym, result, column=len(_sym) - len(base))
         engine.scan_name(os.readlink(symlink), _sym, result,
                          column=len(_sym) + 1)
+
+
+def unrenamed_text(count):
+    """What is said of ``count`` directories and symlinks that kept names
+    that were to be obfuscated, by the archive and for the run"""
+    if count == 1:
+        return ("1 directory or symlink could not be renamed and keeps a "
+                "name that was to be obfuscated")
+    return (f"{count} directories or symlinks could not be renamed and "
+            f"keep names that were to be obfuscated")
 
 
 def free_path(dirpath, name):
@@ -294,7 +305,10 @@ class ArchiveRun():
         """
         if not self.outer:
             verb = 'Scanning' if self.dry else 'Obfuscating'
-            self.context.ui_log.info(f"{verb} {self.archive.archive_path}")
+            shown = self.archive.archive_path
+            if self.context.options.console_shipped:
+                shown = self.archive.archive_name
+            self.context.ui_log.info(f"{verb} {shown}")
         if not self.dry:
             self.md = self.context.manifest.add_section(
                 self.archive.archive_name)
@@ -526,7 +540,8 @@ class ArchiveRun():
                 raise
             except Exception as err:
                 unrenamed.append(_sym)
-                context.log_debug(f"could not rename symlink '{_sym}': {err}",
+                context.log_debug(f"could not rename symlink '{_sym}': "
+                                  f"{error_text(err)}",
                                   caller=archive.archive_name)
         return unrenamed
 
@@ -593,7 +608,8 @@ class ArchiveRun():
             except Exception as err:
                 unrenamed.append(rel_dir)
                 context.log_debug(f"could not obfuscate the name of "
-                                  f"directory '{rel_dir}': {err}",
+                                  f"directory '{rel_dir}': "
+                                  f"{error_text(err)}",
                                   caller=archive.archive_name)
                 continue
             if _ob_dirname != _name:
@@ -605,7 +621,7 @@ class ArchiveRun():
                 except OSError as err:
                     unrenamed.append(rel_dir)
                     context.log_debug(f"could not rename directory "
-                                      f"'{rel_dir}': {err}",
+                                      f"'{rel_dir}': {error_text(err)}",
                                       caller=archive.archive_name)
         return unrenamed
 
@@ -626,8 +642,9 @@ class ArchiveRun():
         total = sum(counts.values())
         if not total:
             return 0
-        msg = (f"{total} items found only by the second pass "
-               f"were left as written: {counts}")
+        msg = (f"{total} {'item' if total == 1 else 'items'} found only by "
+               f"the second pass {'was' if total == 1 else 'were'} left as "
+               f"written: {counts}")
         # the sos log's own warnings are echoed to the console
         context.ui_log.warning(f"WARNING: {archive.ui_name}: {msg}")
         context.log_info(msg, caller=archive.archive_name)
@@ -668,8 +685,7 @@ class ArchiveRun():
         archive = self.archive
         self.md.add_field('paths_not_renamed', len(unrenamed))
         if unrenamed:
-            msg = (f"{len(unrenamed)} directories or symlinks could not be "
-                   f"renamed and keep names that were to be obfuscated")
+            msg = unrenamed_text(len(unrenamed))
             context.ui_log.warning(f"WARNING: {archive.ui_name}: {msg}")
             context.log_info(msg, caller=archive.archive_name)
         return len(unrenamed)
@@ -685,11 +701,13 @@ class ArchiveRun():
         name = self.archive.archive_name
         if system_failure(err):
             raise CleanerFatalError(
-                f"{name}: failed to re-compress: {err}") from err
-        self.context.log_debug(f"Archive {name} failed to compress: {err}")
-        self.archive.report_msg(f"Failed to re-compress archive: {err}")
+                f"{name}: failed to re-compress: {error_text(err)}") from err
+        self.context.log_debug(f"Archive {name} failed to compress: "
+                               f"{error_text(err)}")
+        self.archive.report_msg(f"Failed to re-compress archive: "
+                                f"{error_text(err)}")
         self.context.results.report_errors.append(
-            f"{name}: failed to re-compress: {err}")
+            f"{name}: failed to re-compress: {error_text(err)}")
 
     def complete(self):
         """Close the manifest section of an archive that was cleaned, and
@@ -702,7 +720,9 @@ class ArchiveRun():
         self.md.add_field('total_substitutions', counts.substitutions)
         rmsg = ''
         if counts.removed_files:
-            rmsg = f" [removed {counts.removed_files} unprocessable files]"
+            removed = counts.removed_files
+            rmsg = (f" [removed {removed} unprocessable "
+                    f"{'file' if removed == 1 else 'files'}]")
             if self.compressed:
                 named = ', '.join(self.compressed[:3])
                 if len(self.compressed) > 3:
@@ -725,12 +745,12 @@ class ArchiveRun():
         name = self.archive.archive_name
         if self.outer and not self.dry:
             self.archive.report_msg(self.failed_msg)
-            raise CleanerFatalError(f"{name}: {why}")
+            raise CleanerFatalError(f"{name}: {error_text(why)}")
         results = self.context.results
         if not said:
             self.context.ui_log.info(
-                f"Exception while processing {name}: {why}")
-            results.report_errors.append(f"{name}: {why}")
+                f"Exception while processing {name}: {error_text(why)}")
+            results.report_errors.append(f"{name}: {error_text(why)}")
         if self.dry:
             results.unscanned.append(name)
         self.archive.engine.file_actions = None
@@ -749,7 +769,8 @@ class ArchiveRun():
             archive.remove_extracted_path()
         except OSError as err:
             self.context.log_debug(
-                f"Failed to remove extraction directory: {err}",
+                f"Failed to remove extraction directory: "
+                f"{error_text(err)}",
                 caller=archive.archive_name)
         archive.remove_extraction_dir()
 
@@ -946,7 +967,7 @@ class ArchivePipeline():
             run.archive.report_msg(run.failed_msg)
             raise
         except Exception as err:
-            run.give_up(f"{err.__class__.__name__}: {err}")
+            run.give_up(f"{err.__class__.__name__}: {error_text(err)}")
 
     def _start_extract(self, run):
         run.begin()

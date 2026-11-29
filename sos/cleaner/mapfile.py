@@ -35,6 +35,17 @@ LOCK_RETRY = 0.2
 LOCK_NOTICE = 10
 
 
+def log_text(text, path):
+    """``text`` as the sos log may hold it, with the directory of ``path``,
+    a mapping file, cut from every path in it: the file, its lock, its
+    backups and its cache are named by their base names, as the log ships
+    in a report or collect. The console of a run of sos clean keeps them.
+    """
+    head = os.path.join(os.path.dirname(path), '')
+    # of a file in '/', every path keeps its whole name
+    return text if head == os.sep else text.replace(head, '')
+
+
 def _open_no_link(path, mode='rb', encoding=None):
     """The file at ``path``, opened for reading as ``open()`` opens one,
     with no link followed at ``path``: a link put there once the path was
@@ -126,6 +137,10 @@ class MapFile:
 
     def log(self, level, msg):
         self._log(level, msg)
+
+    def for_log(self, text):
+        """``text`` as the sos log may hold it, see ``log_text()``"""
+        return log_text(text, self.path)
 
     @property
     def notice_level(self):

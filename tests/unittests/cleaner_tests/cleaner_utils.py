@@ -139,6 +139,7 @@ def _as_sos_clean(cleaner, target):
     cleaner.opts.verbosity = 0
     cleaner.opts.target = target
     cleaner.sysroot = '/'
+    cleaner.context.options.console_shipped = False
     return cleaner
 
 

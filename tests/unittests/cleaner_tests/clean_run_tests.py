@@ -43,7 +43,10 @@ from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.mappings.username_map import SoSUsernameMap
+from sos.cleaner.engine.context import RunContext, RunResults
 from sos.cleaner.engine.pipeline import ArchivePipeline, ArchiveRun
+from sos.cleaner.engine.prep import Prepping
+from sos.cleaner.engine.workers import WorkerPool
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _as_sos_clean,
                                                          _big_log,
@@ -256,7 +259,8 @@ class DryRunTests(_ArchiveFixture, unittest.TestCase):
             with self.assertRaises(SystemExit) as err:
                 self._run(join(workdir, 'run'), root, dry=True)
         self.assertEqual(err.exception.code, 1)
-        self.assertIn('1 of 1 archives could not be scanned', logs.output[0])
+        self.assertIn('1 of 1 archive could not be scanned, so the proposed '
+                      'mapping leaves out what it holds', logs.output[0])
         self.assertIn('sosreport-fixture', logs.output[0])
         # what the preppers found was still proposed
         proposed = [name for name in os.listdir(join(workdir, 'run'))
@@ -595,7 +599,7 @@ class CleanerLifetimeTests(unittest.TestCase):
                                    side_effect=terminated):
                 with self.assertRaises(CleanerFatalError) as err:
                     cleaner.clean_archives([archive], 1)
-            self.assertIn('1 of 1 workers failed', str(err.exception))
+            self.assertIn('1 of 1 worker failed', str(err.exception))
             self.assertIn(str(-signal.SIGTERM), str(err.exception))
             self.assertEqual(cleaner.results.completed_reports, [])
 
@@ -1103,6 +1107,107 @@ class CleanerLifetimeTests(unittest.TestCase):
             self.assertNotIn('A mapping of obfuscated elements', said)
             self.assertIn('The obfuscated archive is available at', said)
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _sos_log_in(path):
+        """The sos log written to ``path`` at debug level, as a run writes
+        it: by the workers forked meanwhile too"""
+        soslog = logging.getLogger('sos')
+        handler = logging.FileHandler(path, encoding='utf-8')
+        was = (soslog.level, soslog.propagate)
+        soslog.addHandler(handler)
+        soslog.setLevel(logging.DEBUG)
+        soslog.propagate = False
+        try:
+            yield
+        finally:
+            soslog.removeHandler(handler)
+            handler.close()
+            soslog.level, soslog.propagate = was
+
+    def test_no_log_line_names_where_the_run_works(self):
+        # the log ships, and in report and collect so does the console's:
+        # files are named by their paths in the report, and the mapping
+        # file, its backup and the scratch directory by their base names
+        files = {
+            'etc/hosts': '10.20.30.40 gibson.example.com\n',
+            'var/log/big.log': '10.20.30.40 gibson.example.com\n' * 4096,
+            'etc/pki/tls/certs/site.pem': _ArchiveFixture.CERT,
+            'var/log/denied.log': '10.20.30.40\n',
+            'var/log/remote/gibson.example.com/messages': 'x\n',
+        }
+        real_open = open
+
+        def denying(file, *args, **kwargs):
+            if str(file).endswith('denied.log'):
+                raise PermissionError(errno.EACCES,
+                                      os.strerror(errno.EACCES), file)
+            return real_open(file, *args, **kwargs)
+
+        def openssl(cmd, **_):
+            # openssl names the file it cannot read by its path
+            return {'status': 1, 'output': f"Could not read certificates "
+                                           f"from {cmd.rsplit(' ', 1)[-1]}"}
+
+        logdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, logdir)
+        for in_place in (False, True):
+            sos_log = join(logdir, f"sos-{in_place}.log")
+            with self.subTest(in_place=in_place), \
+                    tempfile.TemporaryDirectory() as workdir:
+                cleaner, parsers = self._cleaner(workdir, start=False,
+                                                 jobs=2, quiet=True)
+                parsers['hostname_map'].mapping.add('gibson.example.com')
+                target = join(workdir, 'sosreport-zerocool')
+                _write_tree(target, files)
+                os.symlink('gibson.example.com/messages',
+                           join(target, 'var/log/remote/gibson.example.com'
+                                        '.log'))
+                if in_place:
+                    cleaner.set_target_path(target)
+                else:
+                    self._as_sos_clean(cleaner, target)
+                linking = OSError(errno.EPERM, os.strerror(errno.EPERM),
+                                  join(target, 'here'), join(target, 'there'))
+                with mock.patch('builtins.open', denying), \
+                        mock.patch('os.symlink', side_effect=linking), \
+                        mock.patch('sos.cleaner.engine.sos_get_command_output',
+                                   openssl), \
+                        mock.patch('sos.cleaner.engine.SPLIT_SIZE', 16384), \
+                        mock.patch('sos.cleaner.engine.collect.SPLIT_SIZE',
+                                   16384), \
+                        mock.patch.object(cleaner, '_exit',
+                                          side_effect=SystemExit), \
+                        self._sos_log_in(sos_log), \
+                        self.assertLogs('sos_ui', level='INFO') as console:
+                    with contextlib.suppress(SystemExit):
+                        cleaner.execute()
+                    # a mapping file of format 1 is backed up
+                    write_whole(cleaner.opts.map_file, '{}')
+                    cleaner.load_map_file()
+                said = _content(sos_log)
+                shipped = said.splitlines()
+                if in_place:
+                    shipped += console.output
+                for line in shipped:
+                    self.assertNotIn(workdir, line)
+                for line in ("'var/log/denied.log' could not be scanned and "
+                             "is to be removed: [Errno 13] Permission denied",
+                             "could not convert it to text: Could not read "
+                             "certificates from etc/pki/tls/certs/site.pem",
+                             "obfuscating part 2 of 2 of var/log/big.log",
+                             "could not rename symlink 'var/log/remote/"
+                             "gibson.example.com.log': [Errno 1] Operation "
+                             "not permitted",
+                             "Mapping file mapping predates mapping format "
+                             "2 and cannot be loaded. It was backed up to "
+                             "mapping."):
+                    self.assertIn(line, said)
+                if not in_place:
+                    # the console of sos clean names the mapping file
+                    self.assertIn(cleaner.opts.map_file,
+                                  '\n'.join(console.output))
+
     def test_a_target_stopped_before_its_parts_are_joined_keeps_none(self):
         with tempfile.TemporaryDirectory() as workdir:
             cleaner, _ = self._cleaner(workdir, start=False, jobs=2,
@@ -1331,3 +1436,145 @@ class MoveOutTests(unittest.TestCase):
     def test_a_tree_is_as_big_as_its_files(self):
         tree = self._tree()
         self.assertEqual(tree_size(tree), len('UID=1000\n'))
+
+
+class CountTests(unittest.TestCase):
+    """A message that counts gives a count of one in the singular"""
+
+    def test_the_summary_of_a_run(self):
+        for count, left_out, kept in (
+                (1, "1 of 1 report could not be obfuscated and was left out",
+                 "1 directory or symlink could not be renamed and keeps a "
+                 "name that was to be obfuscated. It is listed"),
+                (2, "2 of 3 reports could not be obfuscated and were left "
+                    "out",
+                 "2 directories or symlinks could not be renamed and keep "
+                 "names that were to be obfuscated. They are listed")):
+            with self.subTest(count=count):
+                cleaner = mock.Mock(
+                    left_out=[f"sosreport-{n}.tar.xz" for n in range(count)],
+                    report_paths=['node'] * (2 * count - 1),
+                    unreadable_nodes=[], unscanned=[], unallocated={},
+                    results=RunResults())
+                cleaner.results.unrenamed = count
+                said = SoSCleaner.incomplete_msg(cleaner)
+                self.assertIn(left_out, said)
+                self.assertIn(kept, said)
+
+    def test_the_reports_a_run_obfuscated(self):
+        for count, reports in ((1, '1 report'), (2, '2 reports')):
+            for incomplete, said in (
+                    (False, f"\nSuccessfully obfuscated {reports}\n"),
+                    (True, f"\nObfuscated {reports}; the obfuscation is "
+                           f"INCOMPLETE")):
+                with self.subTest(count=count, incomplete=incomplete):
+                    cleaner = mock.Mock(incomplete=incomplete)
+                    results = RunResults()
+                    results.completed_reports = ['sosreport-joey'] * count
+                    SoSCleaner.say_obfuscated(cleaner, results)
+                    self.assertEqual(
+                        cleaner.ui_log.info.call_args_list[0].args[0], said)
+
+    def test_the_reports_a_run_found(self):
+        class Said(Exception):
+            """Stops the run once the count is said"""
+
+        for count, reports in ((1, '1 total report'), (2, '2 total reports')):
+            with self.subTest(count=count):
+                cleaner = mock.Mock(overlap=False,
+                                    report_paths=['sosreport-joey'] * count)
+                cleaner.opts.jobs = 2
+                cleaner.ui_log.info.side_effect = Said
+                with self.assertRaises(Said):
+                    SoSCleaner.obfuscate_report_paths(cleaner)
+                self.assertIn(f"Found {reports} to obfuscate,",
+                              cleaner.ui_log.info.call_args.args[0])
+
+    def test_what_a_directory_target_is_given_back(self):
+        for count, paths, copies in ((1, '1 path in', '1 cleaned copy'),
+                                     (2, '2 paths in', '2 cleaned copies')):
+            with self.subTest(count=count):
+                archive = mock.Mock(read_only=False, is_tarfile=False,
+                                    archive_name='sosreport-zerocool')
+                archive.ledger.restore.return_value = count
+                archive.engine.remove_temps.return_value = count
+                cleaner = mock.Mock(in_place=True, main_archive=archive,
+                                    nested_archive=None, report_paths=[])
+                SoSCleaner.restore_targets(cleaner)
+                cleaner.log_debug.assert_called_once_with(
+                    f"Removed {copies} left in sosreport-zerocool")
+                SoSCleaner.restore_tree(cleaner, archive)
+                one = count == 1
+                cleaner.ui_log.warning.assert_called_once_with(
+                    f"WARNING: {paths} sosreport-zerocool could not be given "
+                    f"back the mode, owner or times "
+                    f"{'it' if one else 'they'} came with")
+
+    def test_the_stale_copies_a_target_held(self):
+        for count, copies in ((1, '1 cleaned copy'), (2, '2 cleaned copies')):
+            with self.subTest(count=count), \
+                    tempfile.TemporaryDirectory() as workdir:
+                target = join(workdir, 'sosreport-zerocool')
+                _write_tree(target, {
+                    f"var/log/.sos-clean-{n}-k3_x9zqa": 'x\n'
+                    for n in range(count)})
+                archive = DataDirArchive(target, workdir, False, 'obfuscate')
+                archive.extracted_path = target
+                with self.assertLogs('sos', level='INFO') as logs:
+                    archive.remove_stale_copies()
+                self.assertIn(f"Removed {copies} that an earlier run was "
+                              f"stopped before it removed", logs.output[0])
+
+    def test_what_an_archive_lost(self):
+        for count, files, kept in (
+                (1, '1 file could not be obfuscated and was removed',
+                 '1 directory or symlink could not be renamed and keeps a '
+                 'name'),
+                (2, '2 files could not be obfuscated and were removed',
+                 '2 directories or symlinks could not be renamed and keep '
+                 'names')):
+            with self.subTest(count=count):
+                context = mock.Mock()
+                archive = mock.Mock(ui_name='sosreport-joey')
+                archive.engine.failed_files = []
+                RunContext.report_failed_files(
+                    context, archive, failed=[f"f{n}" for n in range(count)])
+                self.assertIn(f"WARNING: sosreport-joey: {files}: ",
+                              context.ui_log.warning.call_args.args[0])
+                run = mock.Mock()
+                run.archive.ui_name = 'sosreport-joey'
+                ArchiveRun.report_unrenamed(run, ['d'] * count)
+                self.assertIn(f"WARNING: sosreport-joey: {kept}",
+                              run.context.ui_log.warning.call_args.args[0])
+
+    def test_the_short_names_left_as_written(self):
+        for names, said in (
+                ({'db1'}, '1 host or user name of three characters or '
+                          'fewer is left as written wherever it stands '
+                          'alone'),
+                ({'db1', 'db2'}, '2 host or user names of three characters '
+                                 'or fewer are left as written wherever '
+                                 'they stand alone')):
+            with self.subTest(names=names):
+                prep = mock.Mock(parsers=[], short_names=set(names))
+                prep.context.options.quiet = True
+                Prepping.warn_of_short_names(prep, {})
+                self.assertIn(said,
+                              prep.context.ui_log.warning.call_args.args[0])
+
+    def test_the_workers_of_a_broken_pool(self):
+        for count, workers, codes in ((1, '1 worker', 'exit code [3]'),
+                                      (2, '2 workers', 'exit codes [3, 3]')):
+            with self.subTest(count=count):
+                pool = mock.Mock(failed=[3] * count, errors=[],
+                                 processes=[None] * count)
+                pool.archive.archive_name = 'sosreport-zerocool'
+                self.assertEqual(
+                    WorkerPool.why_broken(pool),
+                    f"{count} of {workers} failed on sosreport-zerocool "
+                    f"({codes})")
+                pool.failed, pool.unheard = [], count
+                self.assertEqual(
+                    WorkerPool.why_broken(pool),
+                    f"{count} of {workers} stopped before finishing "
+                    f"sosreport-zerocool")

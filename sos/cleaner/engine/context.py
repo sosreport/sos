@@ -18,7 +18,7 @@ its ``RunResults`` once they are done.
 
 from collections import namedtuple
 
-from sos.cleaner.exceptions import CleanerFatalError
+from sos.cleaner.exceptions import CleanerFatalError, error_text
 from sos.cleaner.engine.scan import module_words_in, plugins_in
 
 
@@ -60,15 +60,22 @@ class RunOptions():
     :param prep_options:    The options the preppers are given, see
                             ``get_preppers()``
     :type prep_options:     ``SoSOptions``
+
+    :param console_shipped: Whether the console's log ships, as sos report
+                            and sos collect ship it as sos_logs/ui.log: its
+                            lines then name an archive by its name, as the
+                            sos log does, not by its path
+    :type console_shipped:  ``bool``
     """
 
     def __init__(self, jobs=1, quiet=False, dry_run=False, tmpdir=None,
-                 prep_options=None):
+                 prep_options=None, console_shipped=False):
         self.jobs = max(jobs, 1)
         self.quiet = quiet
         self.dry_run = dry_run
         self.tmpdir = tmpdir
         self.prep_options = prep_options
+        self.console_shipped = console_shipped
 
 
 class RunResults():
@@ -220,7 +227,8 @@ class RunContext():
             raise
         except Exception as err:
             raise CleanerFatalError(
-                f"a name could not be obfuscated: {err!r}") from err
+                f"a name could not be obfuscated: "
+                f"{error_text(err)}") from err
 
     def obfuscate_name(self, name):
         """The obfuscated form of ``name``, a file's, a directory's or a
@@ -309,8 +317,10 @@ class RunContext():
         if arc_md is not None:
             arc_md.add_field('files_not_obfuscated', len(failed))
         if failed:
-            msg = (f"{len(failed)} files could not be obfuscated and were "
-                   f"removed: {', '.join(failed)}")
+            one = len(failed) == 1
+            msg = (f"{len(failed)} {'file' if one else 'files'} could not "
+                   f"be obfuscated and {'was' if one else 'were'} removed: "
+                   f"{', '.join(failed)}")
             self.ui_log.warning(f"WARNING: {archive.ui_name}: {msg}")
             self.log_info(msg, caller=archive.archive_name)
         return failed

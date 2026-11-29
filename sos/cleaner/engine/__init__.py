@@ -36,8 +36,8 @@ from sos.cleaner.engine.scan import (CERTIFICATE, CLEANED, FAILED, KEEP,
                                      PACKED, REMOVE, SCAN, SKIP, SYMLINK,
                                      UNPARSED, FileAction, ScanResult,
                                      plugins_of)
-from sos.cleaner.exceptions import (CleanerFatalError, file_failure,
-                                    system_failure)
+from sos.cleaner.exceptions import (CleanerFatalError, error_text,
+                                    file_failure, system_failure)
 from sos.utilities import (file_is_binary, sos_get_command_output,
                            file_is_certificate)
 
@@ -398,9 +398,9 @@ class FileEngine():
         :raises CleanerFatalError: if the file can be neither cleaned nor
                                    removed
         """
-        self.archive.log_debug(
-            f"    pid={os.getpid()}: obfuscating {filename}")
         rel_name = os.path.relpath(filename, start=self.archive.extracted_path)
+        self.archive.log_debug(
+            f"    pid={os.getpid()}: obfuscating {rel_name}")
         try:
             self.set_miss_context(rel_name)
             action = (self.file_actions or {}).get(rel_name) or \
@@ -574,7 +574,8 @@ class FileEngine():
         """
         if system_failure(err):
             raise CleanerFatalError(
-                f"'{rel_name}' could not be obfuscated: {err!r}") from err
+                f"'{rel_name}' could not be obfuscated: "
+                f"{error_text(err)}") from err
         self.archive.log_info(f"Removing '{rel_name}' from archive, as it "
                               f"could not be obfuscated: "
                               f"{file_failure(err)}")
@@ -585,8 +586,9 @@ class FileEngine():
                     os.remove(path)
         except OSError as rm_err:
             raise CleanerFatalError(
-                f"'{rel_name}' could not be obfuscated ({err}) and could "
-                f"not be removed ({rm_err})"
+                f"'{rel_name}' could not be obfuscated "
+                f"({file_failure(err)}) and could not be removed "
+                f"({error_text(rm_err)})"
             ) from rm_err
         self.failed_files.append(rel_name)
 
@@ -631,7 +633,8 @@ class FileEngine():
         except Exception as err:
             if system_failure(err):
                 raise CleanerFatalError(
-                    f"'{rel_name}' could not be scanned: {err!r}") from err
+                    f"'{rel_name}' could not be scanned: "
+                    f"{error_text(err)}") from err
             # pass two would clean it with maps that lack its items
             self.archive.log_info(f"'{rel_name}' could not be scanned and "
                                   f"is to be removed: "
@@ -779,7 +782,7 @@ class FileEngine():
                     if system_failure(err):
                         raise CleanerFatalError(
                             f"'{self._rel(path)}' could not be read: "
-                            f"{err!r}") from err
+                            f"{error_text(err)}") from err
                     # the file is taken whole, by a worker that says why
                     # it cannot be
             if parts:
@@ -811,7 +814,8 @@ class FileEngine():
         except Exception as err:
             if system_failure(err):
                 raise CleanerFatalError(
-                    f"'{rel_name}' could not be scanned: {err!r}") from err
+                    f"'{rel_name}' could not be scanned: "
+                    f"{error_text(err)}") from err
             self.archive.log_info(f"'{rel_name}' could not be scanned and "
                                   f"is to be removed: "
                                   f"{file_failure(err)}")
@@ -829,7 +833,7 @@ class FileEngine():
         rel_name = self._rel(part.path)
         self.archive.log_debug(
             f"    pid={os.getpid()}: obfuscating part {part.index + 1} of "
-            f"{part.count} of {part.path}")
+            f"{part.count} of {rel_name}")
         self.set_miss_context(rel_name)
         cleaned = None
         try:
@@ -850,8 +854,8 @@ class FileEngine():
                 raise
             if system_failure(err):
                 raise CleanerFatalError(
-                    f"'{rel_name}' could not be obfuscated: {err!r}"
-                ) from err
+                    f"'{rel_name}' could not be obfuscated: "
+                    f"{error_text(err)}") from err
             return PartWritten(part, None, 0, False,
                                file_failure(err))
         except BaseException:
@@ -949,15 +953,19 @@ class FileEngine():
         a certificate file and the option 'treat_certificates' is 'obfuscate'.
         """
         out_fn = f"{fname}.text"
-        self.archive.log_info(f"Converting certificate file '{fname}' to text")
+        self.archive.log_info(f"Converting certificate file "
+                              f"'{self._rel(fname)}' to text")
         result = sos_get_command_output(
             f"openssl storeutl -r -noout -out {shlex.quote(out_fn)} "
             f"-text -certs {shlex.quote(str(fname))}"
         )
         if result['status'] != 0 or not os.path.exists(out_fn):
             # the caller removes a file that was not obfuscated
+            # openssl names the files by their full paths
+            the_garbage = result['output'].strip().replace(
+                os.path.join(self.archive.extracted_path, ''), '')
             raise OSError(f"openssl could not convert it to text: "
-                          f"{result['output'].strip()}")
+                          f"{the_garbage}")
         os.remove(fname)
         return out_fn
 
