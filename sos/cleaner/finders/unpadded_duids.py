@@ -26,10 +26,12 @@ class UnpaddedDUIDs(Finder):
     leading zeros, see UNPADDED_RUN, where its octets padded have a layout
     that holds one, see held_spans(): the MAC parser reads such a run only
     padded. It gives them values in DHCP lease files, and replaces them
-    where else they are known.
+    where else they are known. A client identifier's IAID made of the
+    address is written from its value, as the parser writes one padded.
 
     Each is found as ``(start, end, mac, True)``, so that the value is
-    written with no leading zeros, as the run is, wherever it stands.
+    written with no leading zeros, as the run is, wherever it stands, and
+    such an IAID as ``(start, end, mac, 'iaid')``.
     """
 
     map_file_key = 'mac_map'
@@ -50,15 +52,25 @@ class UnpaddedDUIDs(Finder):
             starts = [match.start(1)]
             for octet in written[:-1]:
                 starts.append(starts[-1] + len(octet) + 1)
-            for span in held_spans(octets):
+            spans = held_spans(octets)
+            for span in spans:
                 first, last = span[0], span[-1]
                 found.append((starts[first],
                               starts[last] + len(written[last]),
                               ':'.join(octets[first:last + 1]), True))
+            # a client identifier, 'ff', the IAID, then the DUID, whose
+            # IAID dhclient made of the address's last four octets
+            if spans and len(octets) in (15, 19) and \
+                    octets[1:5] == octets[-4:]:
+                found.append((starts[1], starts[4] + len(written[4]),
+                              ':'.join(octets[-6:]), 'iaid'))
         return found
 
     def write(self, value, written, how=None):
-        """The value with no leading zeros, as the run is written."""
+        """The value with no leading zeros, as the run is written, or
+        for an IAID, the value's last four octets so."""
+        if how == 'iaid':
+            value = ':'.join(value.split(':')[2:])
         return as_written(unpadded(value), written)
 
 # vim: set et ts=4 sw=4 :

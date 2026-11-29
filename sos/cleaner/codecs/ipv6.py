@@ -115,6 +115,19 @@ def compact_addresses(line):
     return []
 
 
+def full_form(address, written):
+    """``address``, an ``IPv6Address``, as ``written`` is: compressed
+    where it has '::', else in full, each group padded to four digits
+    where every group written is and else without leading zeros.
+    """
+    if '::' in written:
+        return address.compressed
+    groups = address.exploded.split(':')
+    if all(len(group) == 4 for group in written.split(':')):
+        return ':'.join(groups)
+    return ':'.join(f"{int(group, 16):x}" for group in groups)
+
+
 def compact_form(value):
     """An address the map gave, with or without its prefix length, as
     /proc/net writes it."""

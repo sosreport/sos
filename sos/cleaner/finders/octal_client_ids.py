@@ -71,17 +71,20 @@ def quoted(data):
 
 
 class OctalClientIDs(Finder):
-    """A MAC address the map holds, in a client identifier or DUID that
-    ISC dhcpd and dhclient write as a quoted string, see QUOTED_ID, where
-    its bytes have a layout that holds one, see _LAYOUTS, and in an
-    identity association _IA_LAYOUTS. The value is written in the same
-    quoting. An IAID made of the address's last four bytes, as dhclient
-    makes one, is written from the value's.
+    """A MAC address in a client identifier or DUID that ISC dhcpd and
+    dhclient write as a quoted string, see QUOTED_ID, where its bytes have
+    a layout that holds one, see _LAYOUTS, and in an identity association
+    _IA_LAYOUTS. It gives them values in DHCP lease files, where a server's
+    lease of an IPv6 address writes its client's MAC nowhere else, and
+    replaces them where else they are known. The value is written in the
+    same quoting. An IAID made of the address's last four bytes, as
+    dhclient makes one, is written from the value's.
     """
 
     map_file_key = 'mac_map'
     priority = 70
-    gives_values = False
+    files = re.compile(r'(?:.*/)?[^/]+\.leases?$')
+    looked_up_elsewhere = True
 
     def find(self, line):
         # each keyword of QUOTED_ID holds 'uid', 'client-id' or 'ia-'

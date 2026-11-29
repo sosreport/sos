@@ -184,7 +184,7 @@ class RunContext():
             cereal.update(parser.mapping.leave_plugin_words(plugins))
         # a user name or keyword is replaced wherever it stands, see
         # prepare_lookups()
-        cereal.difference_update(self._whole_words())
+        cereal.difference_update(*self._whole_words().values())
         if not cereal:
             return
         msg = (f"Host names that are common words, words sos itself "
@@ -196,7 +196,7 @@ class RunContext():
         self.ui_log.warning(f"WARNING: {msg}")
         self.log_info(msg)
         if not self.options.quiet:
-            print(f"The names, which no log holds: "
+            print(f"Names kept as words, listed here and in no log: "
                   f"{', '.join(sorted(cereal))}")
 
     def obfuscate_string(self, string_data):
@@ -229,24 +229,21 @@ class RunContext():
         the workers of pass two are started, see
         ``SoSCleanerParser.prepare_lookups()``.
         """
-        words = self._whole_words()
+        whole = self._whole_words()
         keywords = {item.lower() for parser in self.parsers
                     if parser.map_file_key == 'keyword_map'
                     for item in parser.mapping.dataset}
         for parser in self.parsers:
-            parser.mapping.heed_whole_words(words, keywords)
-            parser.prepare_lookups()
+            parser.heed_whole_words(whole, keywords)
 
     def _whole_words(self):
-        """The items, in lower case, of the maps that replace them whole,
-        see ``SoSMap.heed_whole_words()``, each with the pattern its map
-        finds it with, see ``SoSMap.get_regex_escape()``.
+        """The maps whose items are replaced whole, each with those items,
+        see ``SoSMap.whole_items()``.
 
         :rtype:     ``dict``
         """
-        return {item.lower(): parser.mapping.get_regex_escape(item)
-                for parser in self.parsers if parser.whole_words
-                for item in parser.mapping.dataset}
+        return {parser.mapping: parser.mapping.whole_items()
+                for parser in self.parsers if parser.whole_words}
 
     def owner_name(self, name):
         """An owner or group name of an archive member as the maps write it

@@ -116,6 +116,9 @@ class Prepping():
             kinds if kinds is not None else map(parser_kind, self.parsers))
         # names the preppers know that are too short to be obfuscated
         self.short_names = set()
+        # the domains of one label the preppers gave, see
+        # warn_of_single_labels()
+        self.labels_given = set()
 
     def preppers(self):
         """Every prepper, see ``get_preppers()``"""
@@ -146,24 +149,43 @@ class Prepping():
             for prepper in self.preppers()
             for archive in archives
         ]
+        for msg in dict.fromkeys(msg for prepper, _, _ in prepped
+                                 for msg in prepper.warnings):
+            context.ui_log.warning(f"WARNING: {msg}")
+            context.log_info(msg)
         if collect is not None:
             prepped.extend(self._node_names(collect))
         self.keep_items(prepper for prepper, _, _ in prepped)
-        sizes = dataset_sizes(self.parsers)
-        self._feed(prepped)
+        sizes, labels = self._feed(prepped)
         self._load_audit_logs(archives)
         self.warn_of_short_names(sizes)
+        self.warn_of_single_labels(labels)
         self.say_named_before()
 
     def _feed(self, prepped):
         """Pump what the preppers read, ``(prepper, archive, material)``,
-        into the maps, in one round."""
+        into the maps, in one round.
+
+        :returns:   ``{map key: dataset size}`` and the domains of one
+                    label the maps held as the round opened, with what
+                    other runs committed folded in, see
+                    ``warn_of_short_names()`` and ``warn_of_single_labels()``
+        :rtype:     ``tuple``, ``(dict, frozenset)``
+        """
         rounds = self.context.rounds
         with rounds.locked():
+            sizes = dataset_sizes(self.parsers)
+            labels = self._single_labels()
             self._reserve(prepped)
             for prepper, archive, found in prepped:
                 with rounds.values_as_found(archive):
                     self.prepare_archive(archive, prepper, found)
+        return sizes, labels
+
+    def _single_labels(self):
+        return frozenset().union(*(
+            parser.mapping.single_labels() for parser in self.parsers
+            if parser.map_file_key == 'hostname_map'))
 
     def name_left_out(self, collect, paths):
         """Feed the maps the names ``collect`` gives the nodes whose
@@ -247,9 +269,12 @@ class Prepping():
                                      prepper=prepper.name)
                 # a domain, as 'lan', is no host's or user's name
                 self.short_names.update(
-                    item for item in map_items
-                    if _parser.mapping.too_short(item) and
-                    kinds.get(item) != 'domain')
+                    short for item in map_items
+                    if kinds.get(item) != 'domain'
+                    for short in _parser.mapping.short_keys(item))
+                self.labels_given.update(
+                    item.lower() for item in map_items
+                    if kinds.get(item) == 'domain' and '.' not in item)
 
             for ritem in regex_items:
                 _parser.mapping.add_regex_item(ritem)
@@ -459,6 +484,47 @@ class Prepping():
                       f"mapping file holds, obfuscated wherever they stand: "
                       f"{', '.join(pool_on_the_roof)}")
 
+    def warn_of_single_labels(self, before):
+        """Say which domains of one label the preppers gave are kept as
+        written, as a top-level domain is, on every run that meets them, see
+        ``SoSHostnameMap.add_domain()``: a site may name its own domain so,
+        as 'zerocool.ellingson', and only --keywords has such a label
+        obfuscated. A label the map keeps as a word, see
+        ``SoSHostnameMap.word_label()``, and one a user name or keyword is,
+        are not named. The labels are given on the console
+        alone, as the short names are, see ``warn_of_short_names()``.
+
+        :param before:  The domains of one label the maps held before the
+                        preppers, with another run's folded in, which are
+                        this run's to name only where its preppers gave
+                        them too
+        :type before:   ``frozenset``
+        """
+        whole = set().union(*(parser.mapping.whole_items()
+                              for parser in self.parsers
+                              if parser.whole_words))
+        kept = set()
+        for parser in self.parsers:
+            if parser.map_file_key != 'hostname_map':
+                continue
+            mapping = parser.mapping
+            kept.update(label for label in mapping.single_labels()
+                        if (label not in before or
+                            label in self.labels_given) and
+                        not mapping.word_label(label) and
+                        label not in whole)
+        if not kept:
+            return
+        msg = (f"Domains of one label are kept as written, as a top-level "
+               f"domain is, and only the names under them are obfuscated: "
+               f"{len(kept)} of them. Name any with --keywords to have it "
+               f"obfuscated wherever it stands.")
+        self.context.ui_log.warning(f"WARNING: {msg}")
+        self.context.log_info(msg)
+        if not self.context.options.quiet:
+            print(f"Domains kept as written, listed here and in no log: "
+                  f"{', '.join(sorted(kept))}")
+
     def warn_of_short_names(self, sizes):
         """Say which names the preppers know to be real are left as
         written for being too short, see ``SoSMap.too_short()``: those the
@@ -467,7 +533,9 @@ class Prepping():
         stays in the archive. The names are given on the console alone: the
         logs ship in the archive, where they would stay as written too.
 
-        :param sizes:   ``{map key: dataset size}`` before the preppers
+        :param sizes:   ``{map key: dataset size}`` before the preppers,
+                        with another run's names folded in, which are not
+                        this run's to name
         :type sizes:    ``dict``
         """
         for parser in self.parsers:
@@ -488,6 +556,7 @@ class Prepping():
         self.context.ui_log.warning(f"WARNING: {msg}")
         self.context.log_info(msg)
         if not self.context.options.quiet:
-            print(f"The names, which no log holds: {named}")
+            print(f"Short names left as written, listed here and in no "
+                  f"log: {named}")
 
 # vim: set et ts=4 sw=4 :

@@ -88,6 +88,17 @@ match a domain given via this option will also be obfuscated.
 For example, if \fB\-\-domains redhat.com\fR is specified, then 'redhat.com' will
 be obfuscated, as will 'www.redhat.com' and subdomains such as 'foo.redhat.com'.
 
+A domain of one label, as 'lan' in a resolv.conf 'search lan', is kept as written, as a
+top-level domain is, and the names under it are obfuscated: 'nas01.lan' becomes 'host1.lan'.
+A site that names its hosts after itself, as 'nas01.ellingson', keeps its name so; a warning
+says how many such domains the report names, and the console names them. Given with this
+option, as \fB\-\-domains ellingson\fR, such a label is also taken as a keyword, see
+\fB\-\-keywords\fR, so that it is obfuscated wherever it stands. Not a label that is a word
+a report also writes, as 'office', which the console says is kept wherever it stands alone,
+nor a name for private use, as 'lan' or 'home'. A public or reserved
+top-level domain, as 'com' or 'localdomain', or a label of two characters or fewer, is
+refused.
+
 The short name of a host that is found under such a domain, 'foo' for 'foo.redhat.com',
 is also obfuscated wherever it stands alone. A short name that is a common word, such as
 the 'time' of 'time.redhat.com' or the 'mail' of 'mail.redhat.com', a word that sos itself
@@ -163,9 +174,11 @@ Provide a comma-delimited list of usernames to obfuscate in addition to those
 discovered by the username parser.
 
 A host or user name of three characters or fewer that sos finds on its own is
-left as written, since so short a name is usually also an ordinary word, and a
-warning says how many there are. The names themselves are printed on the
-console only, since the logs ship in the archive, where the names stay as
+left as written, since so short a name is usually also an ordinary word. A
+warning says how many of them the host's own names, /etc/hosts and the
+configuration files sos reads name, on every run that meets them; one named
+only elsewhere, as in a log, is not counted. The names themselves are printed
+on the console only, since the logs ship in the archive, where the names stay as
 written. A username of two or three characters given with this option is
 obfuscated, and any such name can be given with \fB\-\-keywords\fR. Such a
 name is then held in the mapping file, and every later run that uses the file
@@ -359,8 +372,8 @@ option extends tokenisation to also split on the following escape sequences:
 URI percent-encoded characters: \fB%XX\fR where XX are two hexadecimal digits
 (e.g., %20 for space, %1B for escape)
 .IP \(bu 3
-Decimal escape sequences: \fB#NNN\fR where NNN are three decimal digits (e.g.,
-#009 for TAB, #010 for newline, as used by rsyslog/journald)
+Octal escape sequences: \fB#NNN\fR where NNN are three digits (e.g., #011 for
+TAB, #012 for newline, as used by rsyslog)
 .IP \(bu 3
 ANSI terminal escape sequences: \fB\\x1B[N;Nm\fR or corrupted format \fBB;N;Nm\fR
 where N are numbers (e.g., B;1;32m for green text).
@@ -368,7 +381,10 @@ where N are numbers (e.g., B;1;32m for green text).
 
 This may be useful for obfuscating sensitive data that appears in encoded or
 escaped forms within log files and other system data.
-It applies to every parser, the keyword and username parsers included.
+It applies to host names, user names and keywords. IP and MAC addresses are
+found right after these escape sequences without this option too, and so are
+host names, user names and keywords after a whole ANSI sequence or an escape
+that starts with a backslash, as in JSON.
 
 Default: False
 

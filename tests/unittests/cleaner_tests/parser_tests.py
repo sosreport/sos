@@ -180,6 +180,22 @@ class CleanerParserTests(unittest.TestCase):
         _test = self.host_parser.parse_line(line)[0]
         self.assertNotEqual(line, _test)
 
+    def test_a_hex_short_name_in_an_ipv6_address_is_left(self):
+        # the IPv6 parser replaces the address whole
+        mapping = self.host_parser.mapping
+        mapping.add_domain('ellingson.net')
+        for item in ('dc01.ellingson.net', 'dc01'):
+            mapping.get(item)
+        mapping.freeze()
+        self.host_parser.prepare_lookups()
+        for line in ('2a02:c7f:77:20::dc01 up\n',
+                     'client 2a02:c7f:77:20::dc01#53 query\n',
+                     'via fe80::dc01:1%eth0\n'):
+            self.assertEqual(self.host_parser.parse_line(line)[0], line)
+        for line in ('dc01:8080 open\n', 'at dc01: up\n',
+                     '2a02::dc01.ellingson.net\n'):
+            self.assertNotIn('dc01', self.host_parser.parse_line(line)[0])
+
     def test_obfuscate_whole_fqdn_for_given_domainname(self):
         self.host_parser.mapping.add('sostestdomain.domain')
         line = 'let obfuscate soshost.sostestdomain.domain'
@@ -491,10 +507,14 @@ class MatchSubstitutionTests(unittest.TestCase):
                  (('range 192.168.1.10-192.168.1.20', 2),
                   ('--src-range 10.9.8.7-10.9.8.70', 2),
                   ('10.0.0.1-10.0.0.2-10.0.0.3', 3),
-                  ('10.1.1.1/24-10.1.1.9/24', 2))),
+                  ('10.1.1.1/24-10.1.1.9/24', 2),
+                  # as OVN writes one, and strongSwan's two ends
+                  ('exclude_ips="10.77.13.2..10.77.13.8"', 2),
+                  ('10.77.13.9[CN=a]...203.0.113.77[CN=b]', 2))),
                 (SoSIPv6Parser(config={}),
                  (('2001:db8::5-2001:db8::9', 2),
-                  ('pool fd12:3456::10/64-fd12:3456::20/64', 2)))):
+                  ('pool fd12:3456::10/64-fd12:3456::20/64', 2),
+                  ('exclude_ips="2001:db8:77::2..2001:db8:77::8"', 2)))):
             for line, addresses in lines:
                 with self.subTest(line=line):
                     found = [item for item, _ in parser.scan_line(line)]
@@ -605,7 +625,9 @@ class MatchSubstitutionTests(unittest.TestCase):
                  'hpsa 0000:03:00.0: fw rev 7.00.0.0',
                  'firmware-version: mfw 8.37.7.0 storm 8.37.2.0',
                  'firmware-version: 218.0.219.13/pkg 21.85.21.92',
-                 '\tFirmware Revision: 3.4.0.0')
+                 '\tFirmware Revision: 3.4.0.0',
+                 # ibv_devinfo's, as bnxt_re and qedr write it
+                 '\tfw_ver:\t\t\t\t218.0.219.13')
         for line in lines:
             with self.subTest(line=line):
                 self.assertEqual(parser.scan_line(line), [])
@@ -624,7 +646,15 @@ class MatchSubstitutionTests(unittest.TestCase):
                            # version names none
                            ('fw 10.0.2.15 up', '10.0.2.15'),
                            ('server 203.0.113.9 up', '203.0.113.9'),
-                           ('prev 203.0.113.7 hop', '203.0.113.7')):
+                           ('prev 203.0.113.7 hop', '203.0.113.7'),
+                           # nor a host's name that ends in 'fw', nor a
+                           # match with a port, as no version has
+                           ('server edge-fw 198.51.100.7:443 check',
+                            '198.51.100.7'),
+                           ('core-fw 198.51.100.8 dropped', '198.51.100.8'),
+                           ('upstream_fw: 198.51.100.10', '198.51.100.10'),
+                           ('server fw 203.0.113.9:443 check',
+                            '203.0.113.9')):
             with self.subTest(line=line):
                 self.assertEqual(parser.scan_line(line),
                                  [(item, line.index(item))])
@@ -700,6 +730,82 @@ class WordItemBoundaryTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(parser.parse_line(line), (line, 0))
 
+    def test_a_hyphen_is_found_doubled_and_escaped(self):
+        for strict in (False, True):
+            hosts, users, words = (
+                cls(config={}, strict_tokenisation=strict) for cls in (
+                    SoSHostnameParser, SoSUsernameParser, SoSKeywordParser))
+            hosts.mapping.add_domain('ellingson.com')
+            host, gibson = (
+                hosts.mapping.get(f"{name}.ellingson.com").split('.')[0]
+                for name in ('plague-db01', 'gibson'))
+            user, word, two = (users.mapping.get('crash-override'),
+                               words.mapping.get('da-vinci-virus'),
+                               words.mapping.get('garbage file'))
+            for parser in (hosts, users, words):
+                parser.generate_item_regexes()
+            for line, cleaned in (
+                    # as LVM names a volume group's volume, and as systemd
+                    # escapes that or a '-'
+                    ('/dev/mapper/rhel_plague--db01-root',
+                     f'/dev/mapper/rhel_{host}-root'),
+                    ('dev-mapper-rhel_PLAGUE\\x2d\\x2dDB01\\x2droot.device',
+                     f'dev-mapper-rhel_{host}\\x2droot.device'),
+                    ('dev-rhel_plague\\x2ddb01-root.device',
+                     f'dev-rhel_{host}-root.device'),
+                    ('/dev/rhel_plague-db01/root', f'/dev/rhel_{host}/root'),
+                    # right after an escape
+                    ('machine-qemu\\x2d1\\x2dgibson.scope',
+                     f'machine-qemu\\x2d1\\x2d{gibson}.scope'),
+                    ('x\\x2dgibson.ellingson.com',
+                     f"x\\x2d{hosts.mapping.get('gibson.ellingson.com')}"),
+                    ('user\\x2dcrash\\x2doverride.slice crash--override',
+                     f'user\\x2d{user}.slice {user}'),
+                    ('vg_da--vinci--virus-lv da\\x2dvinci\\x2dvirus',
+                     f'vg_{word}-lv {word}'),
+                    ('garbage--file garbage\\x2dfile', f'{two} {two}'),
+                    # no such escape, no such name
+                    ('plague---db01', 'plague---db01'),
+                    ('plague\\\\x2ddb01', 'plague\\\\x2ddb01'),
+                    ('xplague--db01 plague--db012',
+                     'xplague--db01 plague--db012'),
+                    ('--gibson-file', f'--{gibson}-file')):
+                for parser in (hosts, users, words):
+                    line = parser.parse_line(line)[0]
+                with self.subTest(strict=strict, line=cleaned):
+                    self.assertEqual(line, cleaned)
+            self.assertEqual(
+                hosts.parse_string_for_keys(
+                    'by-id/dm-name-rhel_plague--db01-root'),
+                f'by-id/dm-name-rhel_{host}-root')
+
+    def test_a_word_after_a_color_is_found(self):
+        for strict in (False, True):
+            hosts, users = (cls(config={}, strict_tokenisation=strict)
+                            for cls in (SoSHostnameParser, SoSUsernameParser))
+            hosts.mapping.add_domain('ellingson.com')
+            full = hosts.mapping.get('gibson.ellingson.com')
+            user = users.mapping.get('dade')
+            users.mapping.get('andy')
+            for parser in (hosts, users):
+                parser.generate_item_regexes()
+            for line, cleaned in (
+                    ('#033[32mdade#033[0m', f'#033[32m{user}#033[0m'),
+                    ('\x1b[01;32mgibson\x1b[0m',
+                     f"\x1b[01;32m{full.split('.')[0]}\x1b[0m"),
+                    ('\\u001b[1mDADE\\u001b[m', f'\\u001b[1m{user}\\u001b[m'),
+                    ('[38;5;12mgibson.ellingson.com', f'[38;5;12m{full}'),
+                    ('#033[mgibson.ellingson.com', f'#033[m{full}'),
+                    ('\x1b[mdade', f'\x1b[m{user}'),
+                    # no such sequence
+                    ('[mandy] a[0]mdade x1mdade', '[mandy] a[0]mdade x1mdade'),
+                    ('[mgibson.ellingson.com]',
+                     f"[{hosts.mapping.get('mgibson.ellingson.com')}]")):
+                for parser in (hosts, users):
+                    line = parser.parse_line(line)[0]
+                with self.subTest(strict=strict, cleaned=cleaned):
+                    self.assertEqual(line, cleaned)
+
     def test_items_with_letters_outside_ascii_are_replaced(self):
         for parser_cls in (SoSKeywordParser, SoSUsernameParser):
             parser = self._parser(parser_cls)
@@ -760,6 +866,7 @@ class TokenIndexTests(unittest.TestCase):
         '%41crash-override',
         'crash-overrides crash-override.',
         '(db-myhost)', 'db-myhost:22', 'mydb-myhost', 'db_myhost',
+        'vg_crash--override-lv', 'x\\x2dcrash\\x2doverride', 'a--db-myhost',
         'web_01 web_011 web_01_a', '-web_01',
         'mail-relay-2 mail-relay-20 mail-relay',
         'db crash override', 'no hosts here', '',
@@ -933,6 +1040,28 @@ class StrictTokenisationTests(unittest.TestCase):
     # ------------------------------------------------------------------
     # A. _token_split_re_strict : does strict tokenisation work well?
     # ------------------------------------------------------------------
+
+    def test_a_name_after_a_literal_percent_is_found(self):
+        """A sudoers group, as '%dade', is found though the strict split
+        takes '%da' for an escape: a name that starts with two hex
+        digits is still a token of the basic split."""
+        users = SoSUsernameParser(config={}, strict_tokenisation=True)
+        for name in ('dade', 'eddie'):
+            users.mapping.add(name)
+        users.generate_item_regexes()
+        hosts = SoSHostnameParser(config={}, strict_tokenisation=True)
+        hosts.mapping.add('acidburn.ellingson.com')
+        hosts.generate_item_regexes()
+        sudoers_jam = (
+            (users, '%dade ALL=(ALL) ALL', 'dade'),
+            (users, '%eddie ALL=(ALL) NOPASSWD: ALL', 'eddie'),
+            (users, '%2Fdade%2F', 'dade'),
+            (hosts, '%acidburn ALL=(ALL) ALL', 'acidburn'))
+        for parser, line, name in sudoers_jam:
+            with self.subTest(line=line):
+                self.assertEqual(
+                    parser.parse_line(line, LineTokens(line))[0],
+                    line.replace(name, parser.mapping.get(name)))
 
     def test_strict_split_uri_percent_encoded(self):
         """URI percent-encoded boundary (%20) isolates the adjacent token."""
@@ -1420,13 +1549,17 @@ class SkippedFileTests(unittest.TestCase):
 
     def test_a_version_is_not_looked_up_as_an_address(self):
         parser = SoSIPParser(config={})
-        # an RPM epoch, as a log has it, makes a version look like one
-        parser.parse_line('Installed: fw-1:39.31.5.1-119.fc34.noarch')
+        # an RPM epoch, as a package list has it, makes a version look like
+        # one out of the files skipped
+        parser.parse_line('fw.noarch  1:39.31.5.1-119.fc34  @anaconda')
         parser.parse_line('inet 10.20.30.40/24')
         _frozen(self, parser)
         fake = parser.mapping.get('10.20.30.40')
+        version = parser.mapping.get('39.31.5.1')
+        # elsewhere, the value it was given stands for it after a hyphen,
+        # as a known address's does
         self.assertEqual(parser.parse_line('fw-39.31.5.1-119.fc34')[0],
-                         'fw-39.31.5.1-119.fc34')
+                         f"fw-{version}-119.fc34")
         with parser.looking_up_only():
             for line, cleaned in (
                     ('fw.noarch  1:39.31.5.1-119.fc34  @anaconda',
@@ -1443,6 +1576,21 @@ class SkippedFileTests(unittest.TestCase):
             parser.parse_line('fw.noarch  1:39.31.5.1-119.fc34  @anaconda')[0],
             f"fw.noarch  1:{parser.mapping.get('39.31.5.1')}-119.fc34  "
             "@anaconda")
+
+    def test_a_version_after_a_packages_epoch_gets_no_value(self):
+        parser = SoSIPParser(config={})
+        for line in ('Installed: iwl1000-firmware-1:39.31.5.1-119.fc34',
+                     'qemu-kvm-17:8.2.0.1-11.el9_4.x86_64',
+                     'peer web-2:203.0.113.5 up'):
+            parser.parse_line(line)
+        _frozen(self, parser)
+        self.assertNotIn('39.31.5.1', parser.mapping.dataset)
+        self.assertNotIn('8.2.0.1', parser.mapping.dataset)
+        # with no release after it, a run after a name and a number is an
+        # address
+        self.assertIn('203.0.113.5', parser.mapping.dataset)
+        line = 'Installed: iwl100-firmware-39.31.5.1-119.fc34.noarch'
+        self.assertEqual(parser.parse_line(line)[0], line)
 
     def test_an_unknown_mac_keeps_its_case(self):
         parser = SoSMacParser(config={})

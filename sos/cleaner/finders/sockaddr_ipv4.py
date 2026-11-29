@@ -15,10 +15,11 @@ from sos.cleaner.codecs.ip import dotted
 
 # the socket address of an audit record, the bytes of a sockaddr in hex: an
 # AF_INET one, and an AF_INET6 one of an IPv4 client, ::ffff: and then the
-# address, in network byte order after the family and the port
+# address, in network byte order after the family and the port. The family
+# is in the host's byte order: 0200 on x86, 0002 on s390x
 _SADDR = re.compile(
-    r'\bsaddr=(?:0200[0-9A-F]{4}|0A00[0-9A-F]{12}00000000000000000000FFFF)'
-    r'([0-9A-F]{8})')
+    r'\bsaddr=(?:(?:0200|0002)[0-9A-F]{4}|'
+    r'(?:0A00|000A)[0-9A-F]{12}00000000000000000000FFFF)([0-9A-F]{8})')
 
 
 class SockaddrIPv4(ChronyHex):

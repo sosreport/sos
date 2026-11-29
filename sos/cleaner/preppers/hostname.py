@@ -12,7 +12,7 @@ import ipaddress
 import re
 
 from sos.cleaner.mappings.hostname_map import (COUNTRY_SECOND_LEVELS,
-                                               VENDOR_DOMAINS)
+                                               PUBLIC_TLDS, VENDOR_DOMAINS)
 from sos.cleaner.preppers import SoSPrepper
 
 
@@ -203,6 +203,9 @@ class HostnamePrepper(SoSPrepper):
 
         kdc_keys = {'kdc', 'admin_server', 'kpasswd_server'}
         realm_keys = {'default_realm'}
+        # a KDC's transport, as Heimdal writes 'kdc = tcp/kdc1.example.com',
+        # or the URL of a KDC proxy
+        transport = re.compile(r'^(?:[a-z]+://|(?:tcp|udp|http)/)', re.I)
 
         for path in krb5_files:
             try:
@@ -224,9 +227,12 @@ class HostnamePrepper(SoSPrepper):
                         continue
                     key, _, value = line.partition('=')
                     key = key.strip().lower()
+                    # no realm or host name holds a space: what follows one
+                    # is a comment
                     value = value.strip().strip('"').strip("'")
                     if not value:
                         continue
+                    value = value.split()[0]
                     if in_domain_realm:
                         # Values are realm names (customer Kerberos realms)
                         # Keys starting with '.' are domain suffixes – seed
@@ -243,7 +249,7 @@ class HostnamePrepper(SoSPrepper):
                         items.append(self._domain(value))
                     elif key in kdc_keys:
                         # Strip optional port suffix (host:port)
-                        host = value.split(':')[0].strip()
+                        host = re.split(r'[:/]', transport.sub('', value))[0]
                         if self.hostname_re.fullmatch(host):
                             items.append(host)
             except Exception as hackers:
@@ -328,9 +334,12 @@ class HostnamePrepper(SoSPrepper):
                 value = value.strip().strip('"').strip("'")
                 if key == 'realm' and value:
                     items.append(self._domain(value))
-                elif key == 'password server' and \
-                        self.hostname_re.fullmatch(value):
-                    items.append(value)
+                elif key == 'password server':
+                    # a list, as 'dc1.example.com, dc2.example.com:389 *'
+                    for host in re.split(r'[\s,]+', value):
+                        host = host.split(':')[0]
+                        if self.hostname_re.fullmatch(host):
+                            items.append(host)
         except Exception as exc:
             self.log_debug(
                 f"Failed to parse etc/samba/smb.conf: {exc}"
@@ -428,6 +437,11 @@ class HostnamePrepper(SoSPrepper):
         'sos_commands/host/hostname',
         'etc/hostname',
     )
+    # where it is when the host plugin did not run
+    kernel_name_files = (
+        'sos_commands/kernel/uname_-a',
+        'proc/sys/kernel/hostname',
+    )
     # one host name: labels of letters, digits, '-' and '_', with a letter
     # somewhere, which an address or a version number has not
     name_re = re.compile(
@@ -452,6 +466,11 @@ class HostnamePrepper(SoSPrepper):
             'localhost' not in name.lower() and \
             name.lower() not in self.stock_host_names
 
+    def _host_names(self, given):
+        """Those of ``given`` that could be a host's name, each once."""
+        return list(dict.fromkeys(name for name in (
+            name.rstrip('.') for name in given) if self._is_host_name(name)))
+
     def _own_names(self, archive):
         """The reporting host's own names, as its report gives them. The
         output of 'hostname -f' is used when it is a name: sos keeps what a
@@ -459,21 +478,44 @@ class HostnamePrepper(SoSPrepper):
         known" is no name. The other files then say what the host is
         called.
 
+        Where none of them gives a name, as in a report made without the
+        host plugin, the kernel's is taken, then the one in the name of the
+        report itself.
+
         :returns:   The names, the fully qualified one first if there is
                     one
         :rtype:     ``list``
         """
         files = self.own_name_files
+        fallback = self.kernel_name_files
         if archive.is_insights:
             files = ('data/insights_commands/hostname_-f',) + files[1:]
+            fallback = ('data/insights_commands/uname_-a',) + fallback[1:]
         elif not archive.is_sos:
-            files = ('hostname',)
-        names = []
-        for _file in files:
-            words = archive.get_file_content(_file).split()
-            name = words[0].rstrip('.') if len(words) == 1 else ''
-            if self._is_host_name(name) and name not in names:
-                names.append(name)
+            files, fallback = ('hostname',), ()
+        given = [words[0] for words in (
+            archive.get_file_content(_file).split() for _file in files)
+            if len(words) == 1]
+        names = self._host_names(given)
+        if not names:
+            for _file in fallback:
+                # 'Linux gibson 6.1.0 #1 SMP ...', or the name alone
+                words = archive.get_file_content(_file).split()
+                if words[:1] == ['Linux']:
+                    given.extend(words[1:2])
+                elif len(words) == 1:
+                    given.extend(words)
+            names = self._host_names(given)
+        in_name = getattr(archive, 'host_in_name', None)
+        if not names and in_name:
+            given.extend(name for name in [in_name()] if name)
+            names = self._host_names(given)
+            if not given and not archive.cleaned_before:
+                self.warnings.append(
+                    f"{archive.ui_name}: nothing in the report gives its "
+                    f"host's own name, which is obfuscated only where "
+                    f"something else tells it is a name. Name the host with "
+                    f"--keywords, and its domain with --domains.")
         # a name with dots says more than one without
         return sorted(names, key=lambda name: '.' not in name)
 
@@ -570,12 +612,19 @@ class HostnamePrepper(SoSPrepper):
             # unconditionally append host to items to avoid
             # missing short hostnames like 'my-computer'
             items.append(host)
-            if host.count('.') == 1:
+            tld = host.rsplit('.', 1)[-1].lower()
+            if host.count('.') == 1 and len(tld) > 2 and \
+                    tld not in PUBLIC_TLDS:
                 # the map takes a name of two labels, as 'pbx.lan', for a
-                # domain, which gives its first label no value
+                # domain, which gives its first label no value. Under a
+                # public top-level domain, as 'github.com' pinned to a
+                # proxy, it is an organization's, whose label stays
                 items.append(short)
 
         for domain in self.opts.domains:
+            if '.' not in domain:
+                # 'ellingson', as a site may name its hosts 'x.ellingson'
+                self.single_labels.add(domain.lower())
             items.append(self._domain(domain))
 
         for _source in (self._get_items_from_sssd_conf,

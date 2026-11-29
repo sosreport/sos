@@ -99,6 +99,8 @@ class SoSPrepper():
     def __init__(self, options):
         self.regex_items = defaultdict(set)
         self.domains = defaultdict(set)
+        # what the user is to be told of the archives read
+        self.warnings = []
         self.opts = options
         self.soslog = logging.getLogger('sos')
         self.ui_log = logging.getLogger('sos_ui')

@@ -19,10 +19,10 @@ import re
 from sos.cleaner.finders import finders_for
 from sos.cleaner.mappings import SoSMap
 
-# the finders a parser runs where it is: those pass one asks the map for
-# the candidates of what they find, those pass two writes the values of
-# what they find with, and those that only look up what the map holds
-Running = collections.namedtuple('Running', 'scanning replacing looking_up')
+# the finders a parser runs where it is: those that give values, which pass
+# one asks the map for the candidates of what they find and pass two writes
+# the values of, and those that only look up what the map holds
+Running = collections.namedtuple('Running', 'giving looking_up')
 
 
 def _moved_spans(written, applied):
@@ -131,9 +131,10 @@ class SoSCleanerParser():
        --disable-parsers in sos-clean(1). Its place in the list is the
        order the parsers clean a line in, each on what the one before
        wrote: where its items hold another parser's, it comes before that
-       parser, or that parser's map leaves such items alone, as the
-       hostname map's ``heed_whole_words()`` leaves the 'cereal' of the
-       user name 'cereal_killer' to the username parser, which runs later.
+       parser, or sets ``whole_words``, and that parser leaves such items
+       alone, see ``heed_whole_words()``, as the hostname parser leaves the
+       'cereal' of the user name 'cereal_killer' to the username parser,
+       which runs later.
     8. Keep no state that changes what a later line or file yields: a
        file may be cut into parts, see ``FileEngine.cut()``, and the
        workers take files in any order, so what pass one and pass two see
@@ -166,7 +167,7 @@ class SoSCleanerParser():
     cleans_owner_names = False
     # whether the map's items are replaced whole, as a user name or a
     # keyword is, by a parser that runs after another whose items they
-    # hold, see SoSMap.heed_whole_words()
+    # hold, see heed_whole_words()
     whole_words = False
 
     def __init__(self, config, skip_cleaning_files=[],
@@ -289,8 +290,6 @@ class SoSCleanerParser():
                 if finder.runs_in(rel_name)]
         return Running(
             tuple(finder for finder in here if finder.gives_values),
-            tuple(finder for finder in here
-                  if finder.gives_values and finder.replaces),
             tuple(finder for finder in here if not finder.gives_values))
 
     def cleaning_setup(self):
@@ -403,7 +402,7 @@ class SoSCleanerParser():
                         value, line[start:end], *how)))
             # most find nothing on most lines
             if found:
-                line, applied = self._put_values(line, found)
+                line, applied = self._put_outside(line, found)
                 count += applied
         return line, count
 
@@ -412,6 +411,46 @@ class SoSCleanerParser():
         in the parent, so that the workers of pass two start with them.
         Parsers whose map keeps such tables override this.
         """
+
+    def heed_whole_words(self, whole, keywords=frozenset()):
+        """Make the parser's tables, see ``prepare_lookups()``, and have
+        its map leave to the maps of ``whole`` what this parser would
+        replace inside an item of theirs, so that the parser that replaces
+        the item whole, which runs later, does not find it cut.
+
+        :param whole:   The maps whose items are replaced whole, see
+                        ``whole_words``, each with those items, in lower
+                        case
+        :type whole:    ``dict``
+
+        :param keywords: The items given as keywords, in lower case
+        :type keywords: ``set``
+        """
+        pump_up = set().union(*whole.values())
+        self.mapping.leave_whole({})
+        held = self.mapping.heed_whole_words(pump_up, keywords)
+        self.prepare_lookups()
+        if self.whole_words:
+            return
+        self.mapping.freeze()
+        try:
+            with self.looking_up_only():
+                # what lies inside a word of letters alone is no item
+                held.update(word for word in pump_up
+                            if not word.isalpha() and self._cuts(word))
+        finally:
+            self.mapping.thaw()
+        self.mapping.leave_whole({holder: held & items
+                                  for holder, items in whole.items()})
+
+    def _cuts(self, word):
+        """Whether the parser replaces anything in ``word``, an item of
+        another map, in a line or a name, where that map's parser is to
+        replace it whole. The base parser asks this of what it only looks
+        up: what a pattern takes there is an item of its own.
+        """
+        return self._look_up(word)[1] > 0 or \
+            self._parse_known_name(word)[1] > 0
 
     def _parse_known_forms(self, line):
         """Replace, by lookup alone, the items the map knows where they are
@@ -490,6 +529,12 @@ class SoSCleanerParser():
             self._written = _moved_spans(self._written, applied)
         return ''.join(pieces), len(applied)
 
+    def _put_outside(self, line, found):
+        """``_put_values()``, but for what lies inside a longer word the
+        map leaves whole, see ``heed_whole_words()``."""
+        return self._put_values(
+            line, self.mapping.outside_whole_words(line, found))
+
     def _put_known(self, line, item, reg):
         """``line`` with the value of ``item``, a key of the map, written
         where ``reg`` matches, and the number of places. An item the map
@@ -501,9 +546,9 @@ class SoSCleanerParser():
         value = self.mapping.get_known(item)
         if value.lower() == item:
             return line, 0
-        return self._put_values(line, self.mapping.outside_whole_words(
+        return self._put_outside(
             line, [(match.start(), match.end(), value)
-                   for match in reg.finditer(line)]))
+                   for match in reg.finditer(line)])
 
     def _parse_line_with_compiled_regexes(self, line, tokens=None):
         """Check the provided line against known items we have encountered
@@ -569,8 +614,7 @@ class SoSCleanerParser():
                         all(end <= taken[0] or start >= taken[1]
                             for taken in spans):
                     spans.append((start, end, value))
-        return self._put_values(
-            line, self.mapping.outside_whole_words(line, spans))
+        return self._put_outside(line, spans)
 
     def _parse_line(self, line):
         """Check the provided line against the parser regex patterns to try
@@ -610,7 +654,7 @@ class SoSCleanerParser():
         :rtype: ``tuple``, ``(str, int)``
         """
         count = 0
-        for finder in self._running.replacing:
+        for finder in self._running.giving:
             found = []
             seen = 0
             for start, end, item, *how in finder.find(line):
@@ -708,7 +752,7 @@ class SoSCleanerParser():
             new_item = self._ask(lookup, item, item)
             if new_item != item:
                 found.append((start, end, new_item))
-        return self._put_values(line, found)[0], count
+        return self._put_outside(line, found)[0], count
 
     def _matches_with_range_ends(self, line, range_end):
         """``_matches()`` for addresses: after each match, also the
@@ -721,12 +765,18 @@ class SoSCleanerParser():
                             address being group 1
         :type range_end:    ``re.Pattern``
         """
+        # a match inside a range given already is given once: the pattern
+        # may start again at each address of a long one
+        last = -1
         for match in self.regex_pattern.finditer(line):
+            if match.start(1) < last:
+                continue
             yield match
             end = range_end.match(line, match.end(1))
             while end:
                 yield end
-                end = range_end.match(line, end.end(1))
+                last = end.end(1)
+                end = range_end.match(line, last)
 
     def scan_line(self, line):
         """The items in ``line`` that ``_parse_line()`` would hand to the
@@ -741,7 +791,7 @@ class SoSCleanerParser():
         :rtype:     ``list``
         """
         found = self._scan_pattern(line)
-        scanning = self._running.scanning
+        scanning = self._running.giving
         for finder in scanning:
             for start, _, item, *_ in finder.find(line):
                 item = self._ask(self.mapping.candidate, item, None)

@@ -6,6 +6,7 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import json
 import os
 import tarfile
 import tempfile
@@ -14,7 +15,9 @@ import unittest
 from os.path import join
 from unittest import mock
 
+from sos.cleaner.engine import MANIFEST
 from sos.cleaner.engine.context import RunOptions
+from sos.cleaner.engine.harvest import PrepPaths, harvest_node
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
 from sos.cleaner.parsers.username_parser import SoSUsernameParser
 from sos.cleaner.finders.cut_login_names import CutLoginNames
@@ -125,6 +128,32 @@ class PrepperTests(unittest.TestCase):
                 self.assertEqual(items, names)
                 self.assertEqual(prepper.local_hostnames, names)
 
+    def test_own_name_without_the_host_plugin_is_the_kernels(self):
+        uname = 'sos_commands/kernel/uname_-a'
+        proc = 'proc/sys/kernel/hostname'
+        linux = 'Linux {} 6.1.0-1 #1 SMP x86_64 GNU/Linux\n'.format
+        plague = ['plague01', 'ellingson.example',
+                  'plague01.ellingson.example']
+        for files, names in (
+                ({uname: linux(plague[2])}, plague),
+                ({proc: f"{plague[2]}\n"}, plague),
+                ({uname: linux('localhost'), proc: f"{plague[2]}\n"}, plague),
+                ({uname: linux('plague01')}, ['plague01']),
+                ({uname: linux('localhost.localdomain')}, []),
+                ({uname: 'uname: command not found'}, []),
+                ({uname: '\n', proc: ''}, []),
+                # only where no file gives the name
+                ({'etc/hostname': 'gibson\n', uname: linux(plague[2])},
+                 ['gibson'])):
+            with self.subTest(files=files):
+                prepper, items = self._host_items(files)
+                self.assertEqual(items, names)
+                self.assertEqual(prepper.local_hostnames, names)
+        _, items = self._host_items(
+            {'data/insights_commands/uname_-a': linux('plague01')},
+            is_insights=True)
+        self.assertEqual(items, ['plague01'])
+
     def test_own_domain_is_loaded_whole_for_its_label(self):
         # with no search domain, as systemd-resolved writes 'search .'. A
         # domain under a country's second level is loaded whole, so that
@@ -183,6 +212,16 @@ class PrepperTests(unittest.TestCase):
             'plague01.ellingson.example', 'plague01', 'nikon', 'cereal',
             'joey.ellingson.example', 'joey', 'phreak', 'razor',
             'crashpad.lan', 'crashpad'])
+
+    def test_a_public_name_of_two_labels_gives_no_short_name(self):
+        _, items = self._host_items({
+            'etc/hosts': '140.82.112.3 github.com\n'
+                         '10.77.1.20 quay.io\n'
+                         '10.77.1.12 pbx.lan printer.local\n'})
+        for name in ('github.com', 'quay.io', 'pbx', 'printer'):
+            self.assertIn(name, items)
+        for label in ('github', 'quay'):
+            self.assertNotIn(label, items)
 
     def test_a_name_with_a_trailing_dot_is_given_without_it(self):
         _, items = self._host_items({
@@ -786,6 +825,38 @@ class PrepperTests(unittest.TestCase):
         self.assertNotIn('kdc.realm.example.com:88', items,
                          'kdc entry must not include the port number')
 
+    def test_kdcs_written_with_a_transport_or_a_comment_and_server_lists(self):
+        cyber_delia = {
+            'etc/krb5.conf': (
+                '[realms]\n'
+                'CORP.EXAMPLE.COM = {\n'
+                '  kdc = tcp/kdc2.corp.example.com\n'
+                '  kdc = https://kdcproxy.corp.example.com/KdcProxy\n'
+                '  admin_server = kadmin2.corp.example.com # the primary\n'
+                '}\n'
+                '[domain_realm]\n'
+                '.lab.example.com = LAB.EXAMPLE.COM # the lab\n'),
+            'etc/samba/smb.conf': (
+                '[global]\n'
+                'password server = *, dc5.corp.example.com '
+                'dc6.corp.example.com:389\n'),
+        }
+
+        class MockArchive:
+            is_sos = True
+            is_insights = False
+
+            def get_file_content(self, path):
+                return cyber_delia.get(path, '')
+
+        items = self.host_prepper.get_items_for_map('hostname', MockArchive())
+        for name in ('kdc2.corp.example.com', 'kdcproxy.corp.example.com',
+                     'kadmin2.corp.example.com', 'LAB.EXAMPLE.COM',
+                     'dc5.corp.example.com', 'dc6.corp.example.com'):
+            self.assertIn(name, items)
+        self.assertEqual([item for item in items
+                          if ' ' in item or '/' in item or '#' in item], [])
+
     def test_hostname_prepper_vendor_domains_not_seeded(self):
         """Realms, KDCs, search domains and sssd servers under a vendor or
         public project domain must not be seeded; the customer's own are."""
@@ -1142,6 +1213,66 @@ class PrepSourceReadingTests(unittest.TestCase):
             self.assertEqual(archive.get_file_content('etc/resolv.conf'), '')
             done.set()
 
+    def test_own_name_is_in_the_name_of_the_report_at_the_last(self):
+        uname = {'sos_commands/kernel/uname_-a':
+                 'Linux plague01 6.1.0 x86_64 GNU/Linux\n'}
+        stamp = '2026-11-25-joeyxyz'
+        for files, top, tar, cmdline, name in (
+                ({}, f"sosreport-plague01-{stamp}", None, '', 'plague01'),
+                ({}, 'sosreport-plague01-20261125101010', None, '',
+                 'plague01'),
+                ({}, 'sosreport-plague01.12345-20261125101010', None, '',
+                 'plague01'),
+                ({}, f"sosreport-plague-01-lab-12345-{stamp}", None,
+                 'report --batch --case-id 12345 --label=lab', 'plague-01'),
+                ({}, f"sosreport-plague-mylab-{stamp}", None,
+                 'report --name my lab --batch', 'plague'),
+                # either of the two names
+                ({}, 'x', f"sosreport-plague01-{stamp}", '', 'plague01'),
+                ({}, f"sosreport-plague01-{stamp}", 'sosreport-x', '',
+                 'plague01'),
+                # which the kernel's comes before
+                (uname, f"sosreport-crash-{stamp}", None, '', 'plague01'),
+                ({}, f"sosreport-localhost-{stamp}", None, '', ''),
+                ({}, f"sosreport-host0-{stamp}-obfuscated", None, '', None),
+                ({}, 'sosreport-plague', None, '', None)):
+            workdir = _workdir(self)
+            root = join(workdir, top)
+            _write_tree(root, {'etc/motd': 'razor\n', **files})
+            if cmdline:
+                _write_tree(root, {'sos_reports/manifest.json':
+                                   json.dumps({'cmdline': cmdline})})
+            tarball = join(workdir, f"{tar or top}.tar")
+            with tarfile.open(tarball, 'w') as packed:
+                packed.add(root, arcname=top)
+            archive, node = (SoSReportArchive(tarball, workdir, False, 'keep')
+                             for _ in range(2))
+            archive.extracted_path = root
+            archive.is_extracted = True
+            # what a collect's read-ahead hands over of a node
+            wanted = PrepPaths()
+            wanted.paths.add(MANIFEST)
+            HostnamePrepper(SoSOptions(domains=[])).get_items_for_map(
+                'hostname', wanted)
+            found = harvest_node(node, wanted)
+            node.prep_files, node.top_read = found.prep_files, found.top
+            node.members_read = frozenset(found.members)
+            for read in (archive, node):
+                with self.subTest(top=top, tar=tar, packed=read is node):
+                    prepper = HostnamePrepper(SoSOptions(domains=[]))
+                    self.assertEqual(
+                        prepper.get_items_for_map('hostname', read),
+                        [name] if name else [])
+                    self.assertEqual(
+                        ['nothing in the report gives its host\'s own name'
+                         in msg for msg in prepper.warnings],
+                        [True] if name is None else [])
+
+        # sos report --clean writes the manifest after cleaning
+        archive.archive_name = f"sosreport-plague01-lab-{stamp}"
+        archive.given_manifest = '{"cmdline": "report --clean --label lab"}'
+        self.assertEqual(archive.host_in_name(), 'plague01')
+
     DROP_INS = {
         'sos_commands/host/hostname_-f': 'gibson.ellingson.example\n',
         'etc/krb5.conf': '[libdefaults]\n default_realm = ELLINGSON.EXAMPLE\n',
@@ -1203,6 +1334,60 @@ class PrepSourceReadingTests(unittest.TestCase):
             'sos_commands/login/last_-F': f"(unknown {line}\n",
         }))
         self.assertEqual(sorted(items), ['zerocool'])
+
+    def test_a_comment_or_a_commands_error_is_no_name(self):
+        line = 'pts/0  10.0.0.5  Sun Nov 15 10:01:02 2026   still logged in'
+        prepper = UsernamePrepper(SoSOptions(usernames=[]))
+        items = prepper.get_items_for_map('username', _stub_report({
+            'sos_commands/login/last_-F_-w':
+                f"zerocool {line}\n\n"
+                'wtmpdb begins Sun Nov 15 09:00:00 2026\n',
+            'sos_commands/login/last':
+                'last: cannot open /var/log/wtmp: No such file\n',
+            'etc/cron.allow': '#crash\n# the operators\nacidburn\n',
+        }))
+        self.assertEqual(sorted(items), ['acidburn', 'zerocool'])
+
+    def test_a_cloud_images_default_user_admin_is_no_name(self):
+        line = 'pts/0    10.0.0.5         Mon Jan  1 10:00:00 +0000 2024'
+        prepper = UsernamePrepper(SoSOptions(usernames=[]))
+        items = prepper.get_items_for_map('username', _stub_report({
+            'sos_commands/login/lastlog_-u_1000-60000':
+                f"admin            {line}\nzerocool         {line}\n"}))
+        self.assertEqual(sorted(items), ['zerocool'])
+
+    def test_a_domains_users_and_the_members_of_groups_are_names(self):
+        prepper = UsernamePrepper(SoSOptions(usernames=[]))
+        directory = {
+            'sos_commands/samba/wbinfo_--domain_._--domain-users':
+                'ELLINGSON\\lord.nikon\nELLINGSON\\Administrator\n'
+                'ELLINGSON\\krbtgt\nELLINGSON\\info\nELLINGSON\\backup\n'
+                'ELLINGSON\\GIBSON$\nELLINGSON\\active\nELLINGSON\\will\n',
+            'sos_commands/getent/getent_group':
+                'wheel:x:10:ELLINGSON\\acidburn,zerocool\n'
+                'mail:x:12:postfix\nusers:x:100:\n',
+        }
+        # a login that is a word of logs, as 'active', only with its domain
+        domain = ['acidburn', 'ellingson\\acidburn', 'ellingson\\active',
+                  'ellingson\\backup', 'ellingson\\info',
+                  'ellingson\\lord.nikon', 'ellingson\\will', 'lord.nikon']
+        items = prepper.get_items_for_map('username', _stub_report({
+            **directory,
+            'sos_commands/getent/getent_passwd':
+                'postfix:x:89:89::/var/spool/postfix:/sbin/nologin\n',
+        }))
+        self.assertEqual(sorted(items), sorted(domain + ['zerocool']))
+        # a member with no domain may be a system's account where the
+        # accounts are not listed
+        items = prepper.get_items_for_map('username',
+                                          _stub_report(directory))
+        self.assertEqual(sorted(items), domain)
+        # what wbinfo writes where winbind cannot answer
+        items = prepper.get_items_for_map('username', _stub_report({
+            'sos_commands/samba/wbinfo_--domain_._--domain-users':
+                'failed to call wbcListUsers: WBC_ERR_WINBIND_NOT_AVAILABLE\n'
+                'Error looking up domain users\n'}))
+        self.assertEqual(sorted(items), [])
 
     def test_a_name_older_last_cuts_short_is_the_cut_form_of_its_name(self):
         line = 'pts/0  10.0.0.5  Sun Nov 15 10:01:02 2026   still logged in'
@@ -1468,8 +1653,9 @@ class PrepSourceReadingTests(unittest.TestCase):
 
     def test_a_domain_with_an_empty_label_is_refused(self):
         with tempfile.TemporaryDirectory() as workdir:
+            # and one of one label that is a public one, or too short
             for number, domain in enumerate(('ellingson..example', '.',
-                                             'razor')):
+                                             'com', 'ab')):
                 with self.subTest(domain=domain):
                     with self.assertRaises(Exception) as err:
                         _in_place_cleaner(self, join(workdir, str(number)),

@@ -14,6 +14,8 @@ by ``sos.cleaner.parsers`` and ``sos.cleaner.finders``.
 
 import ipaddress
 
+from sos.cleaner.codecs.ipv6 import full_form
+
 # the layouts of a long run that hold an address, by the run's length in
 # octets: the octets it must have and where (ANY for one that may be
 # anything), then where the address is and how long. A DUID of type 1
@@ -103,7 +105,7 @@ def as_written(value, written):
 
 def with_eui64(address, mac, flip=True):
     """``address`` with its interface ID formed from ``mac`` instead,
-    written compressed if ``address`` was: from a 48-bit address by
+    written as ``address`` was, see full_form(): from a 48-bit address by
     modified EUI-64, and from a 64-bit one as it is, with its universal/
     local bit flipped if ``flip``.
     """
@@ -114,6 +116,6 @@ def with_eui64(address, mac, flip=True):
     iid = bytes([octets[0] ^ (0x02 if flip else 0)]) + octets[1:3]
     iid += octets[3:] if len(octets) == 8 else b'\xff\xfe' + octets[3:]
     formed = ipaddress.IPv6Address(addr.packed[:8] + iid)
-    return formed.compressed if '::' in address else formed.exploded
+    return full_form(formed, address)
 
 # vim: set et ts=4 sw=4 :

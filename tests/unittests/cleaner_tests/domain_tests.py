@@ -190,6 +190,21 @@ class DomainPathTests(unittest.TestCase):
         self.assertEqual(lines[7], 'ip_' + names.known(
             'gibson.cloud.ellingson.com'))
 
+    def test_a_countrys_second_levels_hold_organizations(self):
+        for domain, organization in (
+                ('lab.ellingson.com', 'ellingson.com'),
+                ('www.ellingson.co.uk', 'ellingson.co.uk'),
+                ('mail.royalfree.nhs.uk', 'royalfree.nhs.uk'),
+                ('ellingson.ltd.uk', 'ellingson.ltd.uk'),
+                ('www.dia.govt.nz', 'dia.govt.nz'),
+                ('www.interieur.gouv.fr', 'interieur.gouv.fr'),
+                ('portal.sat.gob.mx', 'sat.gob.mx'),
+                ('nhs.uk', None)):
+            with self.subTest(domain=domain):
+                self.assertEqual(
+                    SoSHostnameMap._organization_domain(domain),
+                    organization)
+
     def test_a_configured_domain_brings_its_organization_domain(self):
         lines, names = self.cleaned
         # the parents of cloud.ellingson.com and corp.initech.com, loaded
@@ -242,9 +257,11 @@ class DomainPathTests(unittest.TestCase):
         full = {f"{name}.ellingson.example.com" for name in names}
         # no name made of what follows the first two letters
         self.assertLessEqual(full, set(parser.mapping.dataset))
+        # and the label of the domain under 'example.com', see
+        # OrganizationLabelTests
         self.assertLessEqual(set(parser.mapping.dataset),
                              full | set(names) |
-                             {'ellingson.example.com', 'example'})
+                             {'ellingson.example.com', 'example', 'ellingson'})
 
     def test_a_name_after_a_literal_percent_starts_after_it(self):
         parser = SoSHostnameParser(config={})
@@ -327,6 +344,75 @@ class DomainPathTests(unittest.TestCase):
         # a DN of a domain no loaded one holds is no candidate
         self.assertIsNone(names.candidate('dc=example,dc=org'))
         self.assertEqual(names.get('dc=example,dc=org'), 'dc=example,dc=org')
+
+    def test_a_name_a_search_list_made_of_a_dot_com_is_replaced(self):
+        # as a resolver writes 'github.com' with each domain of its list
+        for domain in ('ellingson.org', 'lab.ellingson.com',
+                       'ellingson.co.uk'):
+            with self.subTest(domain=domain):
+                names = [f"github.com.{domain}",
+                         f"mirror.centos.com.{domain}", f"cdn.com.{domain}"]
+                _, parsers, cleaned = _clean_in_place(self, {
+                    'etc/resolv.conf': f"search {domain}\n",
+                    'var/log/messages': ''.join(
+                        f"query[A] {name}\n" for name in names)})
+                mapping = parsers['hostname_map'].mapping
+                lines = cleaned['var/log/messages'].splitlines()
+                self.assertEqual(
+                    lines, [f"query[A] {mapping.get(name)}" for name in names])
+                self.assertNotIn('ellingson', ' '.join(lines))
+                self.assertEqual(mapping.unallocated, {})
+
+    def test_a_name_a_search_list_doubled_is_replaced_whole(self):
+        for search, names in (
+                ('ellingson.com', [
+                    'mirror.ellingson.com.ellingson.com',
+                    'gibson.ellingson.com.ellingson.com',
+                    'shop-ellingson-com.ellingson.com',
+                    'ellingson.com.ellingson.com']),
+                ('ellingson.com lab.ellingson.com', [
+                    'mirror.lab.ellingson.com.ellingson.com',
+                    'lab.ellingson.com.ellingson.com',
+                    'dc1.lab.ellingson.com.lab.ellingson.com'])):
+            with self.subTest(search=search):
+                _, parsers, cleaned = _clean_in_place(self, {
+                    'etc/resolv.conf': f"search {search}\n",
+                    'var/log/messages': ''.join(
+                        f"query[A] {name}\n" for name in names) +
+                    'at com.ellingson.db.Pool(Pool.java:12)\n'})
+                mapping = parsers['hostname_map'].mapping
+                lines = cleaned['var/log/messages'].splitlines()
+                self.assertEqual(lines[:-1], [
+                    f"query[A] {mapping.get(name)}" for name in names])
+                # a Java package's reversed domain is replaced still
+                self.assertEqual(
+                    lines[-1],
+                    f"at com.{mapping.get('ellingson.com').split('.')[0]}"
+                    f".db.Pool(Pool.java:12)")
+                self.assertNotIn('ellingson', ' '.join(lines))
+                self.assertEqual(mapping.unallocated, {})
+
+    def test_no_value_holds_a_loaded_domain(self):
+        mapping = SoSHostnameMap()
+        for domain in ('ellingson.com', 'initech.co.uk'):
+            mapping.add_domain(domain)
+        for value in ('host1.ellingson.com', 'ellingson.com.obfuscateddomain2',
+                      'x.ellingson.com.obfuscateddomain2.com',
+                      'host1.initech.co.uk'):
+            with self.subTest(value=value):
+                self.assertEqual(mapping.refusal('acid.burn', value),
+                                 "it holds a real domain")
+        for value in ('host1.obfuscateddomain0.com', 'host1.com',
+                      'ellingson.host1.org', 'host1.ellingsoncom.com',
+                      'co.uk.host1'):
+            with self.subTest(value=value):
+                self.assertIsNone(mapping.refusal('acid.burn', value))
+        # what is no name of the site stays as written
+        for item in ('com.redhat.Anaconda', 'com.ellingson.app',
+                     'localhost.localdomain', 'gibson.localdomain',
+                     'com.lan'):
+            with self.subTest(item=item):
+                self.assertEqual(mapping.get(item), item)
 
     def test_a_name_stored_in_another_case_is_found(self):
         # a mapping file from before names were stored in lower case
@@ -438,6 +524,65 @@ class OrganizationLabelTests(unittest.TestCase):
         self.assertEqual(
             parser.parse_string_for_keys('etc/pki/vpn.quintarra.intra.crt'),
             'etc/pki/vpn.quintarra.intra.crt')
+
+    def test_a_child_domains_label_is_replaced_where_windows_names_it(self):
+        parser = SoSHostnameParser(config={})
+        for domain in ('newyork.ellingson.com', 'global.ellingson.com',
+                       'ellingson.com'):
+            parser.mapping.add_domain(domain)
+        parser.generate_item_regexes()
+        child = parser.mapping.get('newyork.ellingson.com').split('.')[0]
+        org = parser.mapping.get('ellingson.com').split('.')[0]
+        self.assertNotEqual(child, org)
+        self.assertEqual(parser.mapping.get('ellingson'), org)
+        # a label kept as a word is given no value
+        self.assertNotIn('global', parser.mapping.dataset)
+        mineral = parser.mapping.get('ellingson.com').upper()
+        cases = (
+            ('NEWYORK\\dade logged in', f"{child}\\dade logged in"),
+            ('NEWYORK+dade', f"{child}+dade"),
+            ('   workgroup = NEWYORK', f"   workgroup = {child}"),
+            ('idmap config NEWYORK : backend = rid',
+             f"idmap config {child} : backend = rid"),
+            ('rw,domain=NEWYORK,username=dade',
+             f"rw,domain={child},username=dade"),
+            ('NEWYORK : active connection', f"{child} : active connection"),
+            ('krbtgt/NEWYORK@ELLINGSON.COM', f"krbtgt/{child}@{mineral}"),
+            # a subject as OpenSSL before 3.2 prints it, and LDIF
+            ('Issuer: DC = com, DC = ellingson, DC = newyork, CN = NYCA',
+             f"Issuer: DC = com, DC = {org}, DC = {child}, CN = NYCA"),
+            ('DC = ellingson, DC = com', f"DC = {org}, DC = com"),
+            ('dc: newyork', f"dc: {child}"),
+            ('dc: ellingson', f"dc: {org}"),
+            # where the label is more often a word than a domain's
+            ('newyork.repo [newyork] newyork-base',
+             'newyork.repo [newyork] newyork-base'),
+            ('mx1.newyork.org, newyork.net', 'mx1.newyork.org, newyork.net'),
+            ('flights to newyork', 'flights to newyork'),
+            ('GLOBAL\\dade', 'GLOBAL\\dade'))
+        for line, cleaned in cases:
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line)[0], cleaned)
+        # with no domain of the organization's own, a value for its label
+        # that the domain is given once loaded
+        alone = SoSHostnameMap(config={})
+        alone.add_domain('newyork.ellingson.com')
+        self.assertRegex(alone.get('ellingson'), r'^obfuscateddomain\d+$')
+        self.assertNotEqual(alone.get('ellingson'), alone.get('newyork'))
+        # where a mapping file gives them, and in pass two
+        again = SoSHostnameParser(config={
+            'hostname_map': alone.export_section()})
+        again.generate_item_regexes()
+        child, org = (alone.get(label) for label in ('newyork', 'ellingson'))
+        new = again.mapping.add_domain('zerocool.net').split('.')[0]
+        self.assertNotIn(new, (child, org))
+        with _pass_two(self, again):
+            again.prepare_lookups()
+            self.assertEqual(
+                again.parse_line('NEWYORK\\dade ELLINGSON+dade')[0],
+                f"{child}\\dade {org}+dade")
+        self.assertEqual(alone.add_domain('ellingson.org'),
+                         f"{alone.get('ellingson')}.org")
 
     def test_a_host_named_as_the_label_is_replaced_wherever_it_stands(self):
         parser = SoSHostnameParser(config={})
@@ -766,6 +911,27 @@ class SingleLabelDomainTests(unittest.TestCase):
         # where the line holds its full name too, it is the host's
         self.assertEqual(parser.parse_line('path.home is path')[0],
                          f"{value} is {value.split('.')[0]}")
+
+    def test_held_names_beside_their_full_names_are_found_however_many(self):
+        # a few are looked for one by one, thousands by the line's names
+        for count in (3, 40):
+            parser = self._parser('lan')
+            for num in range(count):
+                parser.mapping.add(f"nas{num:03d}.lan")
+            parser.generate_item_regexes()
+            self.assertEqual(len(parser.mapping._word_held) >
+                             parser.mapping._held_one_by_one, count == 40)
+            value = parser.mapping.get('nas002.lan')
+            short = value.split('.')[0]
+            for line, cleaned in (
+                    ('10.0.0.5 nas002.lan nas002',
+                     f"10.0.0.5 {value} {short}"),
+                    ('nas002 at NAS002.LAN.', f"{short} at {value.upper()}."),
+                    ('nas002 alone; nas002.lan.bak',
+                     'nas002 alone; nas002.lan.bak'),
+                    ('nas002 and nas003', 'nas002 and nas003')):
+                with self.subTest(count=count, line=line):
+                    self.assertEqual(parser.parse_line(line)[0], cleaned)
 
     def test_a_short_name_a_hosts_like_source_gives_is_replaced(self):
         parser = self._parser('home')

@@ -40,6 +40,7 @@ from sos.cleaner.engine.context import RunContext, RunOptions, cleaner_message
 from sos.cleaner.engine.pipeline import NODE_LIMIT, ArchivePipeline, free_path
 from sos.cleaner.engine.prep import Prepping, dataset_sizes, parser_kind
 from sos.cleaner.engine.workers import Children
+from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser
 from sos.cleaner.preppers.keywords import read_keyword_file
@@ -734,10 +735,43 @@ third party.
             # nested archives are processed
             self.report_paths.remove(_arc)
             self.nested_archive = _arc
-            if self.in_place:
-                _arc.given_manifest = self.manifest.get_json()
+        if self.in_place and self.manifest is not None:
+            _arc.given_manifest = self.manifest.get_json()
         if self.nested_archive:
             self.nested_archive.ui_name = self.nested_archive.description
+
+    def _take_labels_as_keywords(self):
+        """Take a --domains value of one label, as a site that names its
+        hosts 'x.ellingson' gives, as a keyword too: as a domain it is
+        kept as a top-level domain is, see ``SoSHostnameMap.add_domain()``,
+        and only the names under it are obfuscated. Not a word the map
+        keeps as one, as 'lan' or 'office', which a report writes as a
+        word too: such a label, unless it names no site, is said to stay as
+        written. The console alone says so, as the logs ship in the
+        archive. With the keyword parser disabled, the label is a domain
+        alone, and the warning of domains kept as written names it.
+        """
+        keywords = {word.lower() for word in self.opts.keywords}
+        given = [_dom for _dom in self.opts.domains if '.' not in _dom and
+                 _dom.lower() not in keywords]
+        words = [_dom for _dom in given if SoSHostnameMap.word_label(_dom)]
+        quiet = getattr(self.opts, 'quiet', False)
+        party_going = [_dom for _dom in words
+                       if _dom.lower() not in SoSHostnameMap.generic_labels]
+        if party_going and not quiet:
+            print(f"Domains of one label kept as written, as words a report "
+                  f"also writes, and only the names under them obfuscated: "
+                  f"{', '.join(party_going)}")
+        if any(_parser.lower().strip() == 'keyword'
+               for _parser in self.opts.disable_parsers):
+            return
+        labels = [_dom for _dom in given if _dom not in words]
+        if not labels:
+            return
+        self.opts.keywords = self.opts.keywords + labels
+        if not quiet:
+            print(f"Domains of one label, also obfuscated as keywords "
+                  f"wherever they stand: {', '.join(labels)}")
 
     def review_parser_values(self):
         """Check any values passed to the parsers via the commandline:
@@ -757,11 +791,14 @@ third party.
                                      getattr(self.opts, opt) if value.strip()])
         self.opts.domains = [_dom.strip('.') for _dom in self.opts.domains]
         for _dom in self.opts.domains:
-            if '.' not in _dom or '' in _dom.split('.'):
+            if '' in _dom.split('.') or \
+                    '.' not in _dom and not SoSHostnameMap.takes_label(_dom):
                 raise Exception(
                     f"Invalid value '{_dom}' given: --domains values must be "
-                    "actual domains"
+                    "actual domains, or a site's own top-level domain of "
+                    "three characters or more"
                 )
+        self._take_labels_as_keywords()
         if self.opts.keyword_file:
             try:
                 read_keyword_file(self.opts.keyword_file)
@@ -1141,12 +1178,12 @@ third party.
             self.ui_log.info(
                 "Review what the log names before you send the obfuscated\n"
                 "archive to your support representative, and keep the\n"
-                "mapping file and the log private.")
+                "mapping file, the log and this output private.")
         else:
             self.ui_log.info(
                 "Please send the obfuscated archive to your support\n"
-                "representative and keep the mapping file and the log "
-                "private.")
+                "representative and keep the mapping file, the log and this\n"
+                "output private.")
 
         if self.incomplete:
             # said before cleanup() closes the logs

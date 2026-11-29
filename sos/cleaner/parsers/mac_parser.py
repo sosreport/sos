@@ -15,9 +15,12 @@ from sos.cleaner.codecs.mac import (as_written, colons,
                                     eui64_mac, held_spans,
                                     with_eui64)
 from sos.cleaner.parsers import SoSCleanerParser
+from sos.cleaner.mappings import ADDRESS_ESCAPE
 from sos.cleaner.mappings.mac_map import SoSMacMap
 
 
+# not right after a hex digit, unless it ends an escape, as rsyslog's '#012'
+NO_DIGIT = rf'(?:(?<![0-9a-fA-F])|{ADDRESS_ESCAPE})'
 # not inside a longer run of hex groups, such as a time stamp written
 # 2021-04-23-10-53-02-00: not right after a hex digit, nor after a whole
 # group of one to four hex digits and a separator. A group after a digit
@@ -25,14 +28,17 @@ from sos.cleaner.mappings.mac_map import SoSMacMap
 # '_' follows ends an IPv6 address, glued to what follows as in
 # '10.0.0.5-52:54:00:...': neither is part of such a run. The lookbehinds
 # are tried only where an octet and a separator follow
-RUN_START = r'(?=[0-9a-fA-F]{2}[:\-_])(?<![0-9a-fA-F])' + ''.join(
+RUN_START = rf'(?=[0-9a-fA-F]{{2}}[:\-_]){NO_DIGIT}' + ''.join(
     rf'(?<!(?<![0-9]\.)\b[0-9a-fA-F]{{{width}}}:)'
     rf'(?<!(?<![0-9]\.)(?<!:)\b[0-9a-fA-F]{{{width}}}[\-_])'
     for width in range(1, 5)
 )
+# not after two hex digits and a colon, the end of a longer run, unless
+# they end an IPv4 address's octet, as in '203.0.113.250:52:54:00:aa:bb:cc'
+NOT_AFTER_PAIR = r'(?<!(?<![0-9]\.)(?<![0-9]\.[0-9])[0-9a-fA-F]{2}:)'
 # aa:bb:cc:fe:ff:dd:ee:ff
 IPV6_REG_8HEX = (
-    r'((?<![0-9a-fA-F]{2}:)(?<!::)(?:[^:|-])?' + RUN_START +
+    rf'({NOT_AFTER_PAIR}(?<!::)(?:[^:|0-9a-fA-F-])?' + RUN_START +
     r'(?:[0-9a-fA-F]{2}(?::|-)){7}'
     r'[0-9a-fA-F]{2}(?:\'|\")?(?:\/|\,|\-|\.|\s|$))'
 )
@@ -54,8 +60,8 @@ IPV6_REG_4HEX = (
 # aa:bb:cc:dd:ee:ff avoiding ipv6 substring matches, and not the start of
 # a longer run of hex digits
 IPV4_REG = (
-    r'((?<![0-9a-fA-F]{2}:)(?<!::)'
-    r'(?:([^:\-])?' + RUN_START +
+    rf'({NOT_AFTER_PAIR}(?<!::)'
+    r'(?:([^:\-0-9a-fA-F])?' + RUN_START +
     r'(?:([0-9a-fA-F]{2}([:\-\_])){5,6}(?:[0-9a-fA-F]{2}))'
     r'(?![0-9a-fA-F])))'
 )
@@ -65,7 +71,7 @@ IPV4_REG = (
 # certificate's hex dump, and is never cut to the length of a MAC, whatever
 # separates its octets
 LONG_RUN = re.compile(
-    r'(?<![0-9a-fA-F])(?<![0-9a-fA-F]{2}[:\-_])(?<!::)'
+    NO_DIGIT + r'(?<![0-9a-fA-F]{2}[:\-_])(?<!::)'
     r'(?:[0-9a-fA-F]{2}[:\-_]){8,}[0-9a-fA-F]{2}(?![0-9a-fA-F])'
 )
 # a MAC address after the hardware type of Ethernet, as PXE and DHCP write
@@ -116,6 +122,11 @@ RANGE_END = re.compile(
     r'-((?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})(?![0-9a-fA-F]|:[0-9a-fA-F])'
 )
 HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
+# the lengths in digits of a client identifier or DUID written as bare hex
+# that may hold a 48-bit address, as NetworkManager writes one in a lease,
+# 'CLIENTID=010050569a3c1e': the hardware type of Ethernet then the
+# address, and each length of LONG_RUN_LAYOUTS that holds one
+BARE_ID_DIGITS = frozenset((14, 20, 28, 30, 38))
 # a run of what a key is written with, in a name
 NAME_RUN = re.compile(r'(?<![0-9a-zA-Z:])[0-9a-fA-F:]+(?![0-9a-zA-Z:])')
 # a 64-bit address as four groups of four digits, as ibv_devinfo writes a
@@ -160,7 +171,9 @@ def bare_macs(line):
     """The ``(start, end, digits)`` of each 48-bit address in ``line``
     written as 12 hex digits, with no separators or as Cisco writes it,
     with the 12 ``digits`` as they are written. Neither form may be part
-    of a longer run of hex digits, nor the dotted form of a dotted run.
+    of a longer run of hex digits, nor the dotted form of a dotted run,
+    but for what a client identifier or DUID written in bare hex holds,
+    see _bare_id_macs().
     """
     found = []
     for match in BARE_MAC.finditer(line):
@@ -175,6 +188,31 @@ def bare_macs(line):
                      line[end + 1:end + 2] in HEX_DIGITS):
                 continue
             found.append((start, end, match.group().replace('.', '')))
+        elif end - start in BARE_ID_DIGITS and line[start + 4] != '.':
+            found.extend(_bare_id_macs(match.group(), start))
+    return found
+
+
+def _bare_id_macs(digits, start):
+    """The ``(start, end, digits)`` of the address that ``digits``, a run
+    of hex digits at ``start`` of a line, holds as a client identifier or
+    DUID, see BARE_ID_DIGITS, with its 12 digits; and of a client
+    identifier's IAID made of the address's last four octets, with the
+    address's 12 digits too: 8 digits long, it is written from the last
+    four octets of the address's value. A run of no layout that holds an
+    address has none.
+    """
+    octets = [digits[at:at + 2].lower() for at in range(0, len(digits), 2)]
+    if len(octets) == 7:
+        spans = (range(1, 7),) if octets[0] == '01' else ()
+    else:
+        spans = [span for span in held_spans(octets) if len(span) == 6]
+    found = []
+    for span in spans:
+        mac = digits[2 * span.start:2 * span.stop]
+        found.append((start + 2 * span.start, start + 2 * span.stop, mac))
+        if octets[0] == 'ff' and octets[1:5] == octets[-4:]:
+            found.append((start + 2, start + 10, mac))
     return found
 
 
@@ -337,6 +375,13 @@ class SoSMacParser(SoSCleanerParser):
                 # the rest of the run is dealt with
                 at = max(at, run.end())
                 continue
+            if len(text) == SEVEN_OCTETS + 3 and \
+                    line[start - 1:start] == '.' and \
+                    line[start - 2:start - 1].isdigit() and \
+                    TYPED_MAC.fullmatch(text[3:]):
+                # an IPv4 address's last octet, then a client id
+                start += 3
+                text = text[3:]
             typed = TYPED_MAC.fullmatch(text)
             if typed:
                 start += typed.start(1)
@@ -379,6 +424,8 @@ class SoSMacParser(SoSCleanerParser):
     def prepare_lookups(self):
         self.mapping.bare_values()
         self.mapping.guid_values()
+        self.mapping.iaid_values()
+        self.mapping.shared_iaids()
 
     def _parse_known_forms(self, line):
         # every form _digit_runs() looks for holds a match of BARE_MAC, a
@@ -395,13 +442,14 @@ class SoSMacParser(SoSCleanerParser):
                     break
         found.extend(self._flow_macs(line))
         found.extend(self._after_hex_words(line))
-        return self._put_values(line, found)
+        return self._put_outside(line, found)
 
     def _digit_runs(self, line):
         """The ``(start, end, value)`` of each address the map knows that
         ``line`` writes as a run of digits: 12 hex digits or Cisco's dotted
-        form, see bare_macs(), 16 of a GUID, and an Open vSwitch datapath
-        ID, see _datapath_ids()."""
+        form, see bare_macs(), with a client identifier's IAID made of it,
+        16 of a GUID, and an Open vSwitch datapath ID, see
+        _datapath_ids()."""
         found = []
         written = bare_macs(line)
         if written:
@@ -412,6 +460,8 @@ class SoSMacParser(SoSCleanerParser):
                     continue
                 if end - start == 14:
                     fake = f"{fake[:4]}.{fake[4:8]}.{fake[8:]}"
+                elif end - start == 8:
+                    fake = fake[4:]
                 found.append((start, end, as_written(fake, digits)))
         guids = self.mapping.guid_values()
         for match in GUID_DIGITS.finditer(line) if guids else ():
@@ -496,7 +546,7 @@ class SoSMacParser(SoSCleanerParser):
             fake = self.mapping.known(match.group())
             if fake is not None:
                 found.append((match.start(), match.end(), fake))
-        name, more = self._put_values(name, found)
+        name, more = self._put_outside(name, found)
         return name, count + more
 
     def _may_match(self, line):

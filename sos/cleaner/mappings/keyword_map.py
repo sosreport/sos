@@ -42,12 +42,27 @@ class SoSKeywordMap(SoSMap):
         super().__init__(*args, **kwargs)
 
     def load_config(self, entries, section=None):
-        """Continue the counter past the highest loaded value."""
+        """Continue the counter past the highest loaded value, and find the
+        full names of people the section gives as a person's are found, see
+        ``add_item()``."""
+        people = {name.lower() for name in (section or {}).get('people', [])
+                  if isinstance(name, str)} - self._people
+        self._people |= people
+        for lowered in people:
+            self._regex_dict.pop(lowered, None)
         super().load_config(entries, section)
         for value in entries.values():
             match = self._value_re.match(value)
             if match:
                 self.word_count = max(self.word_count, int(match.group(1)) + 1)
+
+    def export_section(self):
+        """The section, with the full names of people, see ``add_item()``:
+        two runs' sections are merged by joining these."""
+        section = super().export_section()
+        if self._people:
+            section['people'] = sorted(self._people)
+        return section
 
     def get_matched_items(self, line, tokens=None):
         """As ``SoSMap.get_matched_items()``, and the keywords that start
@@ -137,10 +152,10 @@ class SoSKeywordMap(SoSMap):
     def get_regex_result(self, item):
         """As ``SoSMap.get_regex_result()``, and right after a '-D' that
         starts a word, see _define."""
-        whole = super().get_regex_result(item)
-        after_define = rf'(?<=(?<![\w-])(?-i:-D))' \
-            rf'{self.get_regex_escape(item)}(?![a-z0-9])'
-        return re.compile(rf"{after_define}|{whole.pattern}", re.I)
+        pattern = self.get_regex_escape(item)
+        whole = self._apply_word_boundaries(pattern)
+        after_define = rf'(?<=(?<![\w-])(?-i:-D)){pattern}(?![a-z0-9])'
+        return re.compile(rf"{after_define}|{whole}", re.I)
 
     def sanitize_item(self, item):
         while True:
