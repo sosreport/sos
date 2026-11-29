@@ -10,6 +10,7 @@ import errno
 import json
 import os
 import stat
+import struct
 import tempfile
 import threading
 import time
@@ -86,7 +87,9 @@ class MapFileTests(unittest.TestCase):
         mf = self._read(path)
         # the permission bits alone
         self.assertEqual(os.stat(mf.backup_path).st_mode & 0o777, 0o600)
-        # a link left where the next backup will go is not written through
+        # a link left where the next backup will go is not written through,
+        # by a run that finds no backup of the file as it is
+        os.remove(mf.backup_path)
         target = self._write('gibson', name='elsewhere')
         again = MapFile(path, log=self._log)
         stamp = mock.Mock()
@@ -165,15 +168,26 @@ class MapFileTests(unittest.TestCase):
 
     def test_mapfile_format_numbers(self):
         section = {'version': 1, 'entries': {'gibson': 'obfuscatedword0'}}
-        # anything that is not this release's number or a later one is a
-        # file from before the format; a JSON true is no number
-        for number in (0, 1, -7, True, None, '2', 2.0):
-            self.workdir = _workdir(self)
-            mf = self._read(self._write(json.dumps(
-                {'format': number, 'keyword_map': section})))
-            self.assertEqual(mf.sections, {})
-            self.assertTrue(mf.backup_path.endswith('.format1.bak'))
-            self.assertIsNone(mf.newer_format)
+        # a lower number, or none, is a file from before the format, and
+        # one that is not an integer is from no release; a JSON true is no
+        # number. Either is backed up and not loaded
+        for number, said in ((0, 'predates'), (1, 'predates'),
+                             (-7, 'predates'), (None, 'predates'),
+                             (True, 'not an integer'), ('2', 'not an integer'),
+                             (2.0, 'not an integer')):
+            with self.subTest(number=number):
+                self.workdir = _workdir(self)
+                self.notices = []
+                mf = self._read(self._write(json.dumps(
+                    {'format': number, 'keyword_map': section})))
+                self.assertEqual(mf.sections, {})
+                self.assertTrue(mf.backup_path.endswith('.format1.bak'))
+                self.assertIsNone(mf.newer_format)
+                self.assertEqual([lvl for lvl, _ in self.notices],
+                                 ['warning'])
+                self.assertIn(said, self.notices[0][1])
+                self.assertNotIn('integer' if said == 'predates'
+                                 else 'predates', self.notices[0][1])
 
     def test_mapfile_of_a_newer_format_is_never_written(self):
         content = json.dumps({'format': FORMAT + 1, 'keyword_map': {
@@ -284,6 +298,31 @@ class MapFileTests(unittest.TestCase):
         self.assertEqual(_content(path), legacy)
         self.assertEqual([lvl for lvl, _ in self.notices], ['warning'])
         self.assertIn(path, self.notices[0][1])
+
+    def test_mapfile_format1_it_cannot_rewrite_is_backed_up_once(self):
+        # by every run, each of which finds it as it was
+        legacy = json.dumps({'hostname_map': {'plague.ellingson.net': 'h0'}})
+        path = self._write(legacy)
+        os.chmod(path, 0o444)
+        stamp = mock.Mock()
+        backups = []
+        for second in ('davinci', 'gibson'):
+            stamp.now.return_value.strftime.return_value = second
+            with mock.patch('sos.cleaner.mapfile.datetime', stamp):
+                backups.append(self._read(path).backup_path)
+        self.assertEqual(backups, [f"{path}.davinci.format1.bak"] * 2)
+        self.assertEqual(
+            sorted(os.listdir(self.workdir)),
+            ['mapping', 'mapping.davinci.format1.bak'])
+        self.assertIn(backups[0], self.notices[-1][1])
+        # one of other content, or a link to the file, is not taken for one
+        os.chmod(path, 0o644)
+        self._write(json.dumps({'hostname_map': {}}))
+        os.symlink(path, f"{path}.cereal.format1.bak")
+        stamp.now.return_value.strftime.return_value = 'killer'
+        with mock.patch('sos.cleaner.mapfile.datetime', stamp):
+            self.assertEqual(self._read(path).backup_path,
+                             f"{path}.killer.format1.bak")
 
     def test_mapfile_drops_a_dry_run_summary(self):
         path = self._write(json.dumps({
@@ -515,6 +554,38 @@ class MapFileCommitTests(unittest.TestCase):
             self.assertEqual(self._entries(path), {
                 '10.0.2.1': '98.0.2.1', '10.0.2.2': '98.0.2.2'})
 
+    def test_commit_keeps_the_files_acl(self):
+        acl_name = 'system.posix_acl_access'
+        with tempfile.TemporaryDirectory() as workdir:
+            path = join(workdir, 'mapping')
+            _commit(MapFile(path), {'ip_map': self._section(
+                {'10.0.0.1': '98.0.0.1'})})
+            # read for the user nobody, and nothing for the owning group,
+            # as 'setfacl -m u:nobody:r' gives a file of mode 0600; the
+            # mode then shows the mask, r--, in its group bits
+            none, lauren = 0xffffffff, 65534
+            acl = struct.pack('<I', 2) + b''.join(
+                struct.pack('<HHI', tag, perm, ident) for tag, perm, ident in
+                ((0x01, 6, none), (0x02, 4, lauren), (0x04, 0, none),
+                 (0x10, 4, none), (0x20, 0, none)))
+            try:
+                os.setxattr(path, acl_name, acl)
+            except OSError:
+                self.skipTest('no POSIX ACLs where temporary files are')
+            given = os.getxattr(path, acl_name)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o640)
+            _commit(MapFile(path), {'ip_map': self._section(
+                {'10.0.0.2': '98.0.0.2'})})
+            self.assertEqual(os.getxattr(path, acl_name), given)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o640)
+            # where it cannot be set, the group gains nothing
+            with mock.patch('os.setxattr',
+                            side_effect=OSError(errno.ENOTSUP, 'no')):
+                _commit(MapFile(path), {'ip_map': self._section(
+                    {'10.0.0.3': '98.0.0.3'})})
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            self.assertEqual(len(self._entries(path)), 3)
+
     def test_commit_keeps_the_files_modes_group_and_links(self):
         with tempfile.TemporaryDirectory() as workdir:
             path = join(workdir, 'mapping')
@@ -692,6 +763,22 @@ class MapFileCommitTests(unittest.TestCase):
             self.assertIn(f'{path}.lock', str(crash.exception))
             self.assertIn(f'PID {os.getpid()}', str(crash.exception))
             self.assertFalse(os.path.exists(path))
+
+    def test_a_long_wait_for_the_lock_is_said_once(self):
+        feet_stompin = []
+        with tempfile.TemporaryDirectory() as workdir:
+            path = join(workdir, 'mapping')
+            with mock.patch('sos.cleaner.mapfile.LOCK_TIMEOUT', 0.6), \
+                    mock.patch('sos.cleaner.mapfile.LOCK_NOTICE', 0.2), \
+                    MapFile(path).lock():
+                with self.assertRaises(MappingLockError):
+                    _commit(MapFile(
+                        path, log=lambda *msg: feet_stompin.append(msg)),
+                        {'ip_map': self._section({})})
+        self.assertEqual(len(feet_stompin), 1)
+        self.assertEqual(feet_stompin[0][0], 'warning')
+        self.assertIn(f"{path}.lock, held by PID {os.getpid()}",
+                      feet_stompin[0][1])
 
     def test_merge_ipv6_hosts_under_the_same_network(self):
         theirs = self._section({

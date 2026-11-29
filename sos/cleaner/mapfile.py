@@ -10,6 +10,7 @@
 
 import contextlib
 import fcntl
+import filecmp
 import hashlib
 import json
 import os
@@ -25,9 +26,13 @@ from sos.cleaner.exceptions import MappingLockError
 FORMAT = 2
 
 # a held flock belongs to a live process, since the kernel drops it when
-# its holder dies, so a long wait means a hung run rather than a crash
-LOCK_TIMEOUT = 300
+# its holder dies; a run holds it while a round gives out values, for
+# minutes in a round of millions of new items, so only a far longer wait
+# means a hung run
+LOCK_TIMEOUT = 600
 LOCK_RETRY = 0.2
+# a wait this long is said, with the holder's PID
+LOCK_NOTICE = 10
 
 
 def _open_no_link(path, mode='rb', encoding=None):
@@ -61,9 +66,13 @@ class MapFile:
     predates the format; such a file is copied to a dated backup beside it
     and treated as fresh, since its sections cannot be interpreted per map.
     The ``cleaner_cache`` directory beside it is moved aside with it. A
-    file that is not JSON at all is backed up and treated as fresh the same
+    file whose ``format`` is not an integer, which no release writes, and
+    one that is not JSON at all are backed up and treated as fresh the same
     way. A file with a higher format number comes from a newer release: it
-    is not loaded and never written, see ``round()``.
+    is not loaded and never written, see ``round()``. A section of a
+    higher version than its map's comes from a newer release too: its map
+    starts fresh, and the section is carried forward as it is, as one no
+    map claims is, see ``newer_version()``.
 
     A path that is a symbolic link is followed, so the file it names is the
     one locked and replaced: with default_mapping linked to
@@ -175,8 +184,14 @@ class MapFile:
             return
         number = content.get('format') if isinstance(content, dict) else None
         # a JSON true is an int to Python
-        if not isinstance(number, int) or isinstance(number, bool) or \
-                number < FORMAT:
+        if number is not None and (not isinstance(number, int) or
+                                   isinstance(number, bool)):
+            self._reset('format1', 'warning',
+                        'has a "format" marker that is not an integer, '
+                        'which no release of sos writes, and cannot be '
+                        'loaded')
+            return
+        if number is None or number < FORMAT:
             # a warning for the default file too: the first run after an
             # upgrade starts fresh values, and that must not pass unseen
             self._reset('format1', 'warning',
@@ -231,7 +246,9 @@ class MapFile:
         whole ``cleaner_cache`` directory beside the file is moved to a
         matching name. A read-only file is not backed up. The backup
         holds real values, so only its owner can read it, and it is never
-        written through a link someone left at its name.
+        written through a link someone left at its name. A backup of the
+        same content and reason that this user made already, as an earlier
+        run made of a file it could not rewrite, is taken for this one.
 
         A backup that cannot be made, as in a directory this run may not
         write, leaves the file as it is for the rest of the run: it is
@@ -245,6 +262,10 @@ class MapFile:
         if self.read_only:
             return None
         if self.backup_path and not again:
+            return self.backup_path
+        made_before = self._backed_up(reason)
+        if made_before is not None:
+            self.backup_path = made_before
             return self.backup_path
         stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
         backup_path = f"{self.path}.{stamp}.{reason}.bak"
@@ -290,6 +311,34 @@ class MapFile:
                 # nothing reads it any more, so it may stay where it is
                 self.log('info', f"Could not move {cache_dir} aside: {err}")
         return self.backup_path
+
+    def _backed_up(self, reason):
+        """The first backup ``backup()`` would name for ``reason`` that
+        holds what the file holds now and is this user's own regular file,
+        or None where there is none.
+        """
+        directory = os.path.dirname(self.path) or '.'
+        prefix = f"{os.path.basename(self.path)}."
+        suffix = f".{reason}.bak"
+        try:
+            names = sorted(os.listdir(directory))
+            size = os.stat(self.path).st_size
+        except OSError:
+            return None
+        for name in names:
+            if not (name.startswith(prefix) and name.endswith(suffix)):
+                continue
+            path = os.path.join(directory, name)
+            try:
+                made = os.lstat(path)
+                if stat.S_ISREG(made.st_mode) and \
+                        made.st_uid == os.geteuid() and \
+                        made.st_size == size and \
+                        filecmp.cmp(self.path, path, shallow=False):
+                    return path
+            except OSError:
+                continue
+        return None
 
     def section(self, key):
         """The section stored under ``key``, or None if the file has none."""
@@ -373,6 +422,7 @@ class MapFile:
                     # a group shares stays shared
                     os.fchmod(tmp.fileno(), stat.S_IMODE(old.st_mode))
                     _give(tmp.fileno(), old)
+                    _copy_acl(path, tmp.fileno())
             os.replace(tmp.name, path)
         except BaseException:
             try:
@@ -409,6 +459,9 @@ class MapFile:
                             not write; a round then fails on it instead
         :type optional:     ``bool``
 
+        A wait of ``LOCK_NOTICE`` seconds is said once, as a warning, so
+        that the run is not silent while another one's round goes on.
+
         :raises MappingLockError: when the lock stays held for
                                   ``LOCK_TIMEOUT`` seconds
         :raises OSError: when the lock file is a link, not a regular file
@@ -436,7 +489,8 @@ class MapFile:
                               f"file")
             if held.st_uid == os.getuid():
                 self._share_lock(fd, held)
-            deadline = time.monotonic() + LOCK_TIMEOUT
+            began = time.monotonic()
+            said = False
             while True:
                 try:
                     # an exclusive lock, without blocking (LOCK_NB): while
@@ -445,9 +499,17 @@ class MapFile:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        holder = os.pread(fd, 32, 0).decode(
-                            errors='replace').strip() or 'unknown'
+                    waited = time.monotonic() - began
+                    holder = os.pread(fd, 32, 0).decode(
+                        errors='replace').strip() or 'unknown'
+                    if waited >= LOCK_NOTICE and not said:
+                        said = True
+                        self.log('warning',
+                                 f"Waiting for {self.lock_path}, held by PID "
+                                 f"{holder}, which is reading or updating "
+                                 f"{self.path}; this run gives up after "
+                                 f"{LOCK_TIMEOUT} seconds of waiting")
+                    if waited >= LOCK_TIMEOUT:
                         raise MappingLockError(
                             f"timed out after {LOCK_TIMEOUT} seconds "
                             f"waiting for {self.lock_path}, held by PID "
@@ -549,6 +611,9 @@ class MapFile:
             merged = {}
             for key, section in export().items():
                 theirs = disk.section(key)
+                if newer_version(theirs, section['version']):
+                    # a newer release's, which write() carries as it is
+                    continue
                 if key in self.replaced and theirs == self.replaced[key]:
                     theirs = None
                 merged[key] = merge_section(
@@ -621,6 +686,27 @@ def _give(fd, model, owner=True):
             _give(fd, model, owner=False)
 
 
+# the extended attribute that holds a file's POSIX ACL of access
+_ACL = 'system.posix_acl_access'
+
+
+def _copy_acl(path, fd):
+    """Give the file open as ``fd`` the ACL of the file ``path``, where it
+    has one: the group bits of its mode, copied, are the ACL's mask, which
+    on a file with none would be its group's own. Where the ACL cannot be
+    set, those bits are cleared instead, so its group gains nothing.
+    """
+    try:
+        acl = os.getxattr(path, _ACL, follow_symlinks=False)
+    except OSError:
+        # none, or a file system without them
+        return
+    try:
+        os.setxattr(fd, _ACL, acl)
+    except OSError:
+        os.fchmod(fd, stat.S_IMODE(os.fstat(fd).st_mode) & ~stat.S_IRWXG)
+
+
 def without_identities(entries):
     """``entries`` of a section without those that give an item itself:
     a flat entry whose value is its key, a network entry, as the IPv6 map
@@ -661,6 +747,16 @@ def _missing(items, present):
     except TypeError:
         missing = [item for item in items if item not in present]
     return missing
+
+
+def newer_version(section, version):
+    """Whether ``section`` is of a later version than ``version``, its
+    map's, as a newer release of sos writes it. Its ``version`` is all
+    that is read of it, so it may be of any other shape.
+    """
+    held = section.get('version') if isinstance(section, dict) else None
+    return isinstance(held, int) and not isinstance(held, bool) and \
+        held > version
 
 
 def merge_section(theirs, ours, merge_entry=None):

@@ -470,12 +470,21 @@ class MapSectionTests(unittest.TestCase):
         self.assertEqual(mac_map.export_section(), self.mac_section)
 
     def test_map_section_version_mismatch_discards(self):
-        section = dict(self.mac_section, version=99)
+        section = dict(self.mac_section, version=0)
         mac_map = SoSMacMap(config=section)
         self.assertTrue(mac_map.section_discarded)
-        self.assertIn('99', mac_map.section_error)
+        self.assertIn('section version 0', mac_map.section_error)
         self.assertEqual(mac_map.dataset, {})
         self.assertFalse(mac_map.value_known('53:4f:53:00:00:aa'))
+
+    def test_map_section_of_a_newer_version_is_left_alone(self):
+        # a newer release's, in whatever shape, is not this map's to replace
+        for section in (dict(self.mac_section, version=2),
+                        {'version': 2, 'rows': []}):
+            mac_map = SoSMacMap(config=section)
+            self.assertTrue(mac_map.section_newer)
+            self.assertFalse(mac_map.section_discarded)
+            self.assertEqual(mac_map.dataset, {})
 
     def test_map_section_malformed_discards(self):
         for bad in ({'version': 1}, ['de:ad:be:ef:ca:fe'], 'x',
@@ -510,6 +519,9 @@ class MapSectionTests(unittest.TestCase):
                                          'entries': entries})
                 self.assertTrue(loaded.section_discarded)
                 self.assertIn('unreadable entry', loaded.section_error)
+                # which the logs may ship: no entry is named
+                for item in entries:
+                    self.assertNotIn(item, loaded.section_error)
                 # nothing read before the bad entry is kept, and the map
                 # allocates as a new one does
                 fresh = map_cls()
@@ -553,7 +565,7 @@ class MapSectionTests(unittest.TestCase):
         config = {
             'format': FORMAT,
             'mac_map': self.mac_section,
-            'hostname_map': {'version': 99,
+            'hostname_map': {'version': 0,
                              'entries': {'razor.gibson.net': 'host0'}},
         }
         mac_parser = SoSMacParser(config=config)
@@ -795,7 +807,11 @@ class MapBadItemTests(unittest.TestCase):
                 with self.assertLogs('sos', level='WARNING') as logs:
                     loaded = _map(config=section)
                 self.assertFalse(loaded.section_discarded)
-                self.assertTrue(any(item in line for line in logs.output))
+                self.assertTrue(any(
+                    re.search(r'gives (1 \S+ item as its|2 \S+ items as their)'
+                              r' own obfuscation', line)
+                    for line in logs.output))
+                self.assertFalse(any(item in line for line in logs.output))
                 self.assertNotEqual(loaded.get(item), item)
                 # nor is one taken in from another run
                 fresh = _map()
@@ -1351,12 +1367,18 @@ class ValueEqualItemTests(unittest.TestCase):
                              'OBFUSCATEDDOMAIN2.IO', 'host4.lan',
                              'www.obfuscateddomain0.com',
                              'unknown.obfuscateddomain0.com',
-                             'host1.host2.obfuscateddomain0.net'),
-            SoSUsernameMap: ('obfuscateduser4',),
-            SoSKeywordMap: ('obfuscatedword0', 'ObfuscatedWord12'),
+                             'host1.host2.obfuscateddomain0.net',
+                             'obfuscateddomain3', 'obfuscateduser4'),
+            # and those of the other maps of words: a login that is a
+            # person's name joined is written with the keyword map's value
+            SoSUsernameMap: ('obfuscateduser4', 'obfuscatedword0',
+                             'OBFUSCATEDDOMAIN3'),
+            SoSKeywordMap: ('obfuscatedword0', 'ObfuscatedWord12',
+                            'obfuscateduser4', 'obfuscateddomain3'),
         }
         real = ('gibson.example.com', 'hostess', 'host3x', 'host-3',
-                'obfuscateduser', 'obfuscatedworder1', 'dade')
+                'obfuscateduser', 'obfuscatedworder1', 'dade',
+                'obfuscateddomain', 'obfuscatedhost1', 'xobfuscateduser1')
         for kind, texts in shaped.items():
             with self.subTest(kind=kind.__name__):
                 mapping = kind()
@@ -1547,6 +1569,7 @@ class MapAllocationTests(unittest.TestCase):
                         '10.20.30.40': fake, '10.20.31.0/24': '100.0.1.0/24',
                         '10.20.30.41': bad}})
                 self.assertIn('unreadable entry', str(err.exception))
+                self.assertNotIn('davinci', str(err.exception))
                 # nothing of it is taken in
                 self.assertEqual(_map.dataset, {'10.20.30.40': fake})
         self.assertNotEqual(_map.get('10.20.30.41'), 'davinci')

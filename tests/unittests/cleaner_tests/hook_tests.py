@@ -463,6 +463,68 @@ class CleanerHookFatalTests(unittest.TestCase):
                              "Please send the obfuscated archive"):
                     self.assertEqual(said in output, not virus, output)
 
+    @unittest.skipIf(os.getuid() == 0, 'root can write anywhere')
+    def test_a_mapping_file_not_updated_is_said_after_the_success(self):
+        def type_cookie(src, dest):
+            raise OSError(28, 'No space left on device')
+
+        # said last, and said too where the archive cannot be moved out
+        for moved in (True, False):
+            with self.subTest(moved=moved), \
+                    tempfile.TemporaryDirectory() as workdir:
+                root = join(workdir, 'sosreport-zerocool')
+                os.makedirs(join(root, 'sos_logs'))
+                _write_tree(root, {'ifcfg-eth0': 'IPADDR=10.20.30.40\n'})
+                tarball = join(workdir, 'sosreport-zerocool.tar')
+                _pack(root, tarball, 'w')
+                cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                               jobs=1, quiet=True)
+                os.chmod(join(workdir, 'cleaner'), 0o500)
+                _as_sos_clean(cleaner, tarball)
+                try:
+                    with contextlib.ExitStack() as stack:
+                        stack.enter_context(
+                            mock.patch.object(SoSCleaner, 'cleanup'))
+                        stack.enter_context(mock.patch.object(
+                            SoSCleaner, 'write_cleaner_log'))
+                        logs = stack.enter_context(
+                            self.assertLogs('sos_ui', level='INFO'))
+                        if not moved:
+                            stack.enter_context(mock.patch(
+                                'sos.cleaner.move_out', type_cookie))
+                            stack.enter_context(
+                                self.assertRaises(SystemExit))
+                        cleaner.execute()
+                finally:
+                    os.chmod(join(workdir, 'cleaner'), 0o700)
+                said = [line for line in logs.output
+                        if 'was not updated with this run' in line or
+                        'Please send the obfuscated archive' in line]
+                self.assertEqual(len(said), 2 if moved else 1, logs.output)
+                self.assertIn('was not updated with this run', said[-1])
+
+    def test_a_run_whose_last_writes_fail_says_no_success(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            root = join(workdir, 'sosreport-zerocool')
+            os.makedirs(join(root, 'sos_logs'))
+            _write_tree(root, {'ifcfg-eth0': 'IPADDR=10.20.30.40\n'})
+            tarball = join(workdir, 'sosreport-zerocool.tar')
+            _pack(root, tarball, 'w')
+            cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                           jobs=1, quiet=True)
+            _as_sos_clean(cleaner, tarball)
+            full = CleanerFatalError('the log of the run could not be written')
+            with mock.patch.object(SoSCleaner, 'cleanup'), \
+                    mock.patch.object(SoSCleaner, 'write_cleaner_log',
+                                      side_effect=full), \
+                    self.assertLogs('sos_ui', level='INFO') as logs, \
+                    self.assertRaises(SystemExit) as err:
+                cleaner.execute()
+            self.assertEqual(err.exception.code, EXIT_FAILED)
+            output = '\n'.join(logs.output)
+            self.assertIn('the log of the run could not be written', output)
+            self.assertNotIn('obfuscated 1 report', output)
+
     def test_an_incomplete_run_names_its_files_in_a_log_kept_private(self):
         # the log beside the archive is named as the archive is, and names
         # each file left with an item at info

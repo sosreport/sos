@@ -27,6 +27,7 @@ class SoSKeywordMap(SoSMap):
     use_token_lookup = True
 
     _value_re = re.compile(r'^obfuscatedword(\d+)$')
+    takes_word_values = True
     # a Java system property, as a command line or a unit file sets one:
     # '-Dnightjar.db.host=db1' holds the word 'nightjar'
     _define = re.compile(r'(?<![\w-])-D(?=[A-Za-z0-9])')

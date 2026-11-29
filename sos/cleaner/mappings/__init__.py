@@ -18,7 +18,7 @@ import os
 import re
 
 from sos.cleaner.exceptions import CleanerFatalError
-from sos.cleaner.mapfile import without_identities
+from sos.cleaner.mapfile import newer_version, without_identities
 
 
 soslog = logging.getLogger('sos')
@@ -57,6 +57,11 @@ _COLORED_WORD = re.compile(
 ADDRESS_ESCAPE = (r'(?<=[0-9a-fA-F])(?:(?<=(?<!\\)[#\\][0-7]{3})|'
                   r'(?<=%[0-9a-fA-F]{2})|(?<=(?<!\\)\\x[0-9a-fA-F]{2})|'
                   r'(?<=(?<!\\)\\u[0-9a-fA-F]{4}))')
+# a value of one of the maps of words, the user names', the keywords' and
+# a domain's label's, which a report cleaned before may hold where another
+# of them would find an item: a login that is a person's name joined, as
+# 'astrid.nymoen', is written with the keyword map's value
+WORD_VALUE = re.compile(r'^obfuscated(?:user|word|domain)[0-9]+$')
 # what a '-' of an item is written as: itself, doubled in a device mapper
 # name, as 'fedora_osl--db07-root' for a volume group named after the host
 # 'osl-db07', or as systemd escapes one or both
@@ -404,8 +409,18 @@ class SoSMap():
     # the shape of the map's values where no real item of its kind has
     # it, see value_shaped(); an address has none
     _value_re = None
+    # whether the map takes the value of any map of words, see WORD_VALUE,
+    # for one of its own
+    takes_word_values = False
 
-    # version of this map's section in the mapping file
+    # version of this map's section in the mapping file, raised with any
+    # change to what its entries mean, with upgrade() taking the older one.
+    # A release whose map reads an older version starts that map fresh and
+    # carries the newer section as it is, while it writes the others, see
+    # newer_section(). So in every release a section is a JSON object with
+    # an integer 'version'; a change that ties two sections together raises
+    # the version of each; and mapfile.FORMAT is raised only for a change
+    # to the file around the sections
     version = 1
 
     # the process that gives the run's values, see AllocationRounds; None
@@ -494,6 +509,7 @@ class SoSMap():
 
         # set when the mapping file section for this map could not be used
         self.section_discarded = False
+        self.section_newer = False
         self.section_error = None
         if config is not None:
             self.load_section(config)
@@ -501,17 +517,27 @@ class SoSMap():
         self.generate_compiled_regexes()
 
     def load_section(self, section):
-        """Load this map's section of the mapping file. A section whose
-        ``version`` differs from this map's is offered to ``upgrade()``; if
+        """Load this map's section of the mapping file. A section of an
+        older ``version`` than this map's is offered to ``upgrade()``; if
         that returns None the section is discarded, as is a malformed one
         or one with an entry ``load_config()`` cannot read, and
         ``section_discarded`` and ``section_error`` tell the cleaner to
-        back the file up and say so.
+        back the file up and say so. One of a newer version, see
+        ``newer_section()``, is neither loaded nor discarded:
+        ``section_newer`` tells the cleaner to say so.
 
         :param section:     ``{'version': N, 'entries': {...}}`` plus any
                             container-level keys the map defines
         :type section:      ``dict``
         """
+        if self.newer_section(section):
+            # not loaded, and not discarded: the file keeps it as it is,
+            # see SoSCleaner.report_discarded_sections()
+            self.section_newer = True
+            self.section_error = (f"section version {section['version']} "
+                                  f"is newer than map version "
+                                  f"{self.version}")
+            return
         if not isinstance(section, dict) or \
                 not isinstance(section.get('entries'), dict):
             self._discard_section('malformed section')
@@ -532,17 +558,32 @@ class SoSMap():
             # something, such as a network without its hosts
             type(self).__init__(self, self._static_regex,
                                 strict_tokenisation=self.strict_tokenisation)
+            # by the error's type alone: its text may quote the entry, a
+            # real item, and the logs may ship in the archive
             self._discard_section(
-                f"unreadable entry: {type(err).__name__}: {err}")
+                f"unreadable entry ({type(err).__name__})")
 
     def _own_entries(self, entries):
         """``entries`` without those that give an item itself, which are
-        dropped with a warning, so that each such item is given a value."""
+        dropped with a warning that counts them, as the log may ship in
+        the archive, so that each such item is given a value."""
         kept, dropped = without_identities(entries)
-        for item in dropped:
-            soslog.warning(f"[cleaner] the mapping file gives {self.cname} "
-                           f"'{item}' as its own obfuscation; not using it")
+        if len(dropped) == 1:
+            soslog.warning(f"[cleaner] the mapping file gives 1 {self.cname} "
+                           f"item as its own obfuscation; not using it")
+        elif dropped:
+            soslog.warning(f"[cleaner] the mapping file gives "
+                           f"{len(dropped)} {self.cname} items as their own "
+                           f"obfuscation; not using them")
         return kept
+
+    def newer_section(self, section):
+        """Whether ``section`` is of a later version than this map's, as
+        a newer release of sos writes it, in whatever shape. The map does
+        not load it, and the run does not write its own in its place, see
+        ``MapFile.round()``.
+        """
+        return newer_version(section, self.version)
 
     def _discard_section(self, reason):
         self.section_discarded = True
@@ -990,10 +1031,14 @@ class SoSMap():
     def value_shaped(self, item):
         """Whether ``item`` has a shape that only the map's values have,
         as 'obfuscateduser3', so that it is no real item of the map's
-        kind.
+        kind, or, for a map that takes them, one of a map of words, see
+        WORD_VALUE.
         """
+        lowered = item.lower()
+        if self.takes_word_values and WORD_VALUE.match(lowered):
+            return True
         return self._value_re is not None and \
-            self._value_re.match(item.lower()) is not None
+            self._value_re.match(lowered) is not None
 
     def take_shaped(self):
         """The texts ``taken_as_fake()`` took for values by their shape

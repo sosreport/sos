@@ -273,8 +273,13 @@ class RunContext():
         :returns:   ``ledger``
         """
         ledger.obfuscate = self.owner_name
-        ledger.kept_names = {name for p in self.parsers if p.cleans_owner_names
+        cleaning = [p for p in self.parsers if p.cleans_owner_names]
+        # and the values the maps gave, which owners have where the archive
+        # was cleaned before: each is written as it stands
+        ledger.kept_names = {name for p in cleaning
                              for name in p.mapping.kept_names}
+        ledger.kept_names.update(value for p in cleaning
+                                 for value in p.mapping.dataset.values())
         ledger.prepare_names()
         return ledger
 

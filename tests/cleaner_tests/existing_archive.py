@@ -63,11 +63,10 @@ class ExistingArchiveCleanTest(StageTwoReportTest):
         with open(self._log_name(), 'r', encoding='utf-8') as log:
             for line in log:
                 if 'Extracted path is' in line:
-                    path = line.split('Extracted path is')[-1].strip()
-                    assert \
-                        path.startswith(self.tmpdir), \
-                        (f"Extracted path appears wrong: {path} "
-                         f"(tmpdir: {self.tmpdir})")
+                    # by its base name alone, as the log may ship in a
+                    # collect's cleaned archive
+                    name = line.split('Extracted path is')[-1].strip()
+                    self.assertEqual(name, ARCHIVE, line)
                     return
             self.fail("Extracted path not logged")
 
