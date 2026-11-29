@@ -20,6 +20,7 @@ from unittest import mock
 from sos.cleaner.exceptions import CleanerFatalError, CleanerTerminated
 from sos.cleaner.archives import extract_archive
 from sos.cleaner.archives.sos import SoSReportArchive, SoSReportDirectory
+from sos.cleaner.engine.pipeline import ArchivePipeline
 from sos.cleaner.engine.workers import (Children, Step, StepFailed, WorkerPool,
                                         send_up, start_child)
 from tests.unittests.cleaner_tests.cleaner_utils import (_pack, _stop_after,
@@ -217,6 +218,21 @@ class WorkerPoolTests(unittest.TestCase):
             _SIGNALS_AT_FORK.clear()
         proc.join(30)
         self.assertEqual(proc.exitcode, 97)
+
+    def test_a_result_waits_for_its_worker_only_while_it_may_be_there(self):
+        pool = self._pool()
+        run = mock.Mock(over=False, pool=pool)
+        gone, busy = mock.Mock(exitcode=0), mock.Mock(exitcode=None)
+        # the sender exits right after its result, or is gone already
+        for processes, waited in (([busy], True), ([gone, busy], False),
+                                  ([gone], False), ([busy, busy], True)):
+            with self.subTest(processes=processes), \
+                    mock.patch('sos.cleaner.engine.pipeline.connection.wait'
+                               ) as wait:
+                pool.processes, pool.results = processes, []
+                ArchivePipeline._take(None, run, 'obfuscate', 'result')
+                self.assertEqual(wait.called, waited)
+        pool.processes = []
 
 
 def _crash_override(kind):

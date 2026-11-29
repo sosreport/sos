@@ -858,6 +858,8 @@ class StageOneReportTest(BaseSoSReportTest):
     def test_no_exceptions_during_execution(self):
         self.end_of_test_case = True
         self.assertSosLogNotContains('caught exception in plugin')
+        # a file the cleaner failed on, see sos.cleaner.exceptions
+        self.assertSosLogNotContains('an error in sos')
         self.assertFileGlobNotInArchive('sos_logs/*-plugin-errors.txt')
 
 

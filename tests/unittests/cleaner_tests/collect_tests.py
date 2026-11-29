@@ -713,7 +713,7 @@ class NodePipelineTests(unittest.TestCase):
                 if limit is not None:
                     # pass two's, and pass one's for files that stream in
                     stack.enter_context(mock.patch(
-                        'sos.cleaner.engine.split_limit', return_value=limit))
+                        'sos.cleaner.engine.SPLIT_SIZE', limit))
                     stack.enter_context(mock.patch(
                         'sos.cleaner.engine.collect.SPLIT_SIZE', limit))
                 for name in ('scan_part', 'obfuscate_part'):
@@ -902,6 +902,25 @@ class NodePipelineTests(unittest.TestCase):
         scan._ahead[1] -= 1
         CollectScan._deal(scan)
         self.assertEqual(scan._send.call_args_list[-1], mock.call(1, 'd'))
+
+    def test_a_reader_hands_a_large_manifest_whole(self):
+        workdir = _workdir(self)
+        sent = []
+        for rel in ('var/log/messages', 'sos_reports/manifest.json'):
+            path = join(workdir, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write('x\n' * 600)
+        scan = mock.Mock(jobs=4, split_at=512, archives=[mock.Mock()],
+                         _cut=iter(range(2)))
+        engine = scan.archives[0].engine
+        engine.cut.return_value = None
+        with mock.patch('sos.cleaner.engine.collect.send_up', sent.append):
+            for rel in ('sos_reports/manifest.json', 'var/log/messages'):
+                CollectScan.hand(scan, 0, workdir, join(workdir, rel))
+        self.assertEqual([call.args[0] for call in engine.cut.call_args_list],
+                         [join(workdir, 'var/log/messages')])
+        self.assertEqual(len(sent), 2)
 
     def test_a_scanner_that_is_killed_fails_the_run(self):
         scan = FileEngine.scan_arc_file
@@ -1341,6 +1360,34 @@ class NodePipelineTests(unittest.TestCase):
                 self.assertEqual(sorted(name for name, _ in listed), kept)
                 for _, copy_left in listed:
                     self.assertTrue(os.path.isfile(copy_left), copy_left)
+
+    def test_a_console_gone_stops_every_child(self):
+        _stop_after(self, 120, 'a worker was left running')
+        # each place a run of workers stops, with a bar that could not be
+        # blanked either, as one writing to a pipe whose reader is gone
+        children = []
+
+        def gone(*_):
+            children.extend(multiprocessing.active_children())
+            raise BrokenPipeError(32, 'Broken pipe')
+
+        for stage, method in ((CollectScan, '_hear'),
+                              (ArchivePipeline, '_take')):
+            with self.subTest(stage=stage.__name__):
+                cleaner = self._cleaner(_workdir(self))
+                children.clear()
+                with mock.patch.object(stage, method, gone), \
+                        mock.patch.object(ArchivePipeline, '_hide_bar',
+                                          gone), \
+                        mock.patch.object(CollectScan, '_hide_bar', gone):
+                    with self.assertRaises(BrokenPipeError):
+                        cleaner.execute()
+                for proc in children:
+                    # so that one left running fails the test, not its exit
+                    self.addCleanup(proc.kill)
+                self.assertGreater(len(children), 0)
+                self.assertEqual([proc.is_alive() for proc in children],
+                                 [False] * len(children))
 
     def test_cancel_stops_every_child(self):
         cleaner = self._cleaner(_workdir(self))

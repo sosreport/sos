@@ -298,6 +298,31 @@ class LongNameRenameTests(unittest.TestCase):
                 self.assertTrue(os.path.exists(link))
 
 
+class ExtractionRemovalTests(unittest.TestCase):
+    """An extraction is removed whatever modes its directories came with,
+    the top one's included."""
+
+    def test_an_extraction_with_closed_directories_is_removed(self):
+        workdir = _workdir(self)
+        top = join(workdir, 'extracted-x', 'sosreport-gibson')
+        _write_tree(top, {'etc/hosts': 'x\n',
+                          'proc/fs/nfsd/exports': 'y\n'})
+
+        def opened(path):
+            os.chmod(path, 0o700)
+            for entry in os.scandir(path):
+                if entry.is_dir(follow_symlinks=False):
+                    opened(entry.path)
+        self.addCleanup(opened, workdir)
+        for path, mode in (('proc/fs/nfsd', 0o500), ('proc/fs', 0o100),
+                           ('etc', 0o500), ('', 0o500)):
+            os.chmod(join(top, path), mode)
+        archive = DataDirArchive(top, workdir, False, 'obfuscate')
+        archive.extracted_path = top
+        archive.remove_extracted_path()
+        self.assertFalse(os.path.lexists(top))
+
+
 class CompressedNameTests(unittest.TestCase):
     """A file named as a compressed one is removed as one only if its
     content starts as one does; a text file so named is cleaned."""

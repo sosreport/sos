@@ -41,7 +41,7 @@ import time
 from sos.cleaner.archives import (extract_archive,
                                   make_safer_extract_filter,
                                   tarball_damage, unpack_dir)
-from sos.cleaner.engine import SPLIT_SIZE, FilePart, part_count
+from sos.cleaner.engine import MANIFEST, SPLIT_SIZE, FilePart, part_count
 from sos.cleaner.exceptions import CleanerFatalError, system_failure
 from sos.cleaner.archives.members import member_parts
 from sos.cleaner.engine.pipeline import scan_names
@@ -369,11 +369,8 @@ class CollectScan():
         self.unreadable = list(unreadable)
         self.readers = readers or self.jobs + 1
         self.one_node = one_node
-        # a file larger than this is handed to the scanners in parts. The
-        # files come as the nodes are read, so a large one may come last,
-        # when the others are done: an even share of all the nodes' bytes
-        # per job, as a pass over files known at its start allows, see
-        # split_limit(), would leave it to one scanner
+        # a file larger than this is handed to the scanners in parts, as
+        # FileEngine.plan_work() cuts one
         self.split_at = SPLIT_SIZE
         self._cut = itertools.count()
         self.children = context.children
@@ -405,7 +402,8 @@ class CollectScan():
         """For a reader: hand the file at ``path`` of the archive
         ``index``, whose root is ``root``, to the scanners, through the
         parent, see ``_deal()``: whole, or one larger than ``split_at`` in
-        parts, see ``FileEngine.cut()``. One it ``owned``, which it wrote,
+        parts, see ``FileEngine.cut()``, but for the report's manifest, see
+        ``FileEngine.plan_work()``. One it ``owned``, which it wrote,
         is removed once it is scanned, and was given a slot first; each
         part after the first takes one more, and is read through a link of
         its own in the scratch directory, so that the file is gone once
@@ -415,7 +413,8 @@ class CollectScan():
         """
         size = os.path.getsize(path)
         parts = None
-        if self.jobs > 1 and size > self.split_at:
+        if self.jobs > 1 and size > self.split_at and \
+                os.path.relpath(path, root) != MANIFEST:
             archive = self.archives[index]
             archive.extracted_path = root
             try:
@@ -510,8 +509,9 @@ class CollectScan():
             for process in self._scanners:
                 process.join()
         except BaseException:
-            self._hide_bar()
+            # first, as blanking the bar may fail too
             self.children.stop()
+            self._hide_bar()
             raise
         finally:
             for pipe in self._down:
