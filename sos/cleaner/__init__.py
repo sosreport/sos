@@ -24,6 +24,7 @@ from argparse import ArgumentTypeError
 from pwd import getpwuid
 
 from sos import __version__
+from sos.archive import P_LINK
 from sos.component import SoSComponent
 from sos.cleaner.mapfile import MapFile
 from sos.cleaner.archives.members import MemberLedger
@@ -248,6 +249,9 @@ class SoSCleaner(SoSComponent):
         # the files, of any archive, that could not be obfuscated and were
         # removed
         self.failed_files = []
+        # whether a directory target has been changed where it is, which
+        # a run that stops part way leaves partly cleaned
+        self.changed_in_place = False
         # where a dry run first saw the items it gave values, by the prepper
         # stage or pass one, {key: {item: path}}
         self.proposed = {}
@@ -652,10 +656,12 @@ third party.
         try:
             with self.sigterm_cancels():
                 return self._execute()
-        except CleanerTerminated as err:
+        except KeyboardInterrupt as err:
+            # a CleanerTerminated for a SIGTERM, or a Ctrl-C
             self.exit_canceled(err)
         except CleanerFatalError as err:
             self.rounds.stop()
+            self.restore_targets()
             if self.in_place:
                 raise
             self.ui_error(
@@ -663,9 +669,45 @@ third party.
                 "The target was not fully obfuscated and no obfuscated "
                 "archive was written.\n"
             )
+            self.say_partly_cleaned()
             self.cleanup()
             self._exit(EXIT_FAILED)
         return None
+
+    def restore_targets(self):
+        """Give each directory target back the modes, times and owners its
+        paths came with, see ``restore_tree()``, when the run stops before
+        it would have.
+        """
+        targets = [self.main_archive, self.nested_archive] + \
+            list(getattr(self, 'report_paths', None) or [])
+        seen = set()
+        for archive in targets:
+            if archive is None or archive.is_tarfile or id(archive) in seen:
+                continue
+            seen.add(id(archive))
+            try:
+                self.restore_tree(archive)
+            except Exception as err:
+                self.log_debug(f"Could not restore {archive.archive_name}: "
+                               f"{err}")
+
+    def say_partly_cleaned(self):
+        """Say that a directory target the run stopped on is changed where
+        it is and only partly cleaned, and how to finish it.
+        """
+        if not self.changed_in_place or self.in_place:
+            return
+        msg = (f"{self.opts.target} was changed in place and is only partly "
+               "cleaned. ")
+        if self.opts.no_update:
+            msg += ("As --no-update was given, the values it was given are "
+                    "in no mapping file: restore it from a copy, if there "
+                    "is one, before cleaning it again.")
+        else:
+            msg += ("Run sos clean on it again with --map-file "
+                    f"{self.opts.map_file} to finish cleaning it.")
+        self.ui_error(msg)
 
     def get_exit_handler(self):
         """sos clean exits with EXIT_TERMINATED on a SIGTERM, from the
@@ -704,12 +746,14 @@ third party.
         # a signal sent to this process alone does not reach the workers
         self.stop_workers()
         self.rounds.stop()
+        self.restore_targets()
         terminated = isinstance(err, CleanerTerminated)
         self.ui_error(
             f"\nExiting on {'SIGTERM' if terminated else 'user cancel'}. "
             f"The temporary directory {self.tmpdir} was left in place and "
             f"may hold data that has not been obfuscated."
         )
+        self.say_partly_cleaned()
         os._exit(EXIT_TERMINATED if terminated else 130)
 
     def _execute(self):
@@ -924,8 +968,13 @@ third party.
         # the collect's own files, as a directory target, stay where they
         # are; an extraction of ours goes as it is copied
         ours = self.nested_archive.is_tarfile
-        for dirn, _, files in os.walk(self.nested_archive.extracted_path):
-            for filename in files:
+        for dirn, dirs, files in os.walk(
+                self.nested_archive.extracted_path,
+                onerror=self.nested_archive.note_unlisted):
+            # a link to a directory is listed with the directories
+            links = [name for name in dirs
+                     if os.path.islink(os.path.join(dirn, name))]
+            for filename in files + links:
                 fname = os.path.join(dirn, filename)
                 dname = fname.split(self.nested_archive.extracted_path)[-1]
                 dname = dname.lstrip('/')
@@ -933,6 +982,8 @@ third party.
                 if ours:
                     # remove it now so we don't balloon our fs space needs
                     os.remove(fname)
+        # a directory that could not be listed would be left out of it
+        self.nested_archive.drop_unlisted()
         self.write_cleaner_log(archive=True)
         self.archive.xz_threads = max(self.opts.jobs, 1)
         try:
@@ -946,12 +997,18 @@ third party.
                 f"{err}") from err
 
     def _add_to_archive(self, path, dest):
-        """Copy ``path`` into the archive being built, as ``dest``. A copy
-        that fails ends the run: the archive would be written without the
-        file, and with a node's report cut short, as complete.
+        """Copy ``path`` into the archive being built, as ``dest``, and a
+        link as a link, to where it points, whether anything is there or
+        not. A copy that fails ends the run: the archive would be written
+        without the file, and with a node's report cut short, as complete.
         """
         try:
-            self.archive.add_file(path, dest=dest, strict=True)
+            if os.path.islink(path):
+                link = self.archive.check_path(dest, P_LINK)
+                if link:
+                    os.symlink(os.readlink(path), link)
+            else:
+                self.archive.add_file(path, dest=dest, strict=True)
         except OSError as err:
             raise CleanerFatalError(
                 f"could not copy {dest} into the obfuscated archive: "
@@ -1181,6 +1238,8 @@ third party.
         obfuscated counterparts. The nested archive is told their names, as
         they are not to be cleaned again with its own files.
         """
+        if not self.nested_archive.is_tarfile:
+            self.changed_in_place = True
         for archive in self.completed_reports:
             os.remove(archive.archive_path)
             dest = self.nested_archive.extracted_path

@@ -230,14 +230,18 @@ class MemberLedger():
         :rtype:     ``int``
         """
         as_root = os.geteuid() == 0
+        # a directory that cannot be listed counts as one path not given
+        # what it came with, as what it holds is not
+        unlisted = []
         failed = 0
-        for dirpath, dirs, files in os.walk(root, topdown=False):
+        for dirpath, dirs, files in os.walk(root, topdown=False,
+                                            onerror=unlisted.append):
             for name in files + dirs:
                 path = os.path.join(dirpath, name)
                 failed += not self._restore_path(
                     path, os.path.relpath(path, root), as_root)
         failed += not self._restore_path(root, '', as_root)
-        return failed
+        return failed + len(unlisted)
 
     def _restore_path(self, path, rel, as_root):
         meta = self.meta(rel)

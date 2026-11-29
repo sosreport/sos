@@ -14,6 +14,7 @@ import multiprocessing
 import os
 import shutil
 import signal
+import stat
 import sys
 import tarfile
 import tempfile
@@ -25,8 +26,8 @@ from unittest import mock
 from sos.cleaner import SoSCleaner
 from sos.cleaner.mapfile import MapFile, FORMAT
 from sos.cleaner.exceptions import (CleanerFatalError, CleanerTerminated,
-                                    EXIT_TERMINATED)
-from sos.cleaner.archives import MANIFEST
+                                    EXIT_FAILED, EXIT_TERMINATED)
+from sos.cleaner.archives import MANIFEST, SoSObfuscationArchive
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.mappings.ip_map import SoSIPMap
@@ -665,6 +666,80 @@ class CleanerLifetimeTests(unittest.TestCase):
             self.assertTrue(os.path.isdir(cleaner.tmpdir))
             self.assertIn(f"temporary directory {cleaner.tmpdir} was left "
                           "in place", logs.output[-1])
+
+    def test_a_cancel_before_any_archive_is_cleaned_is_a_cancel(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            cleaner, _ = self._cleaner(workdir, start=False, quiet=True)
+            top = join(workdir, 'sosreport-zerocool')
+            os.makedirs(join(top, 'etc'))
+            with open(join(top, 'etc', 'hosts'), 'w', encoding='utf-8') as f:
+                f.write('10.20.30.40 gibson\n')
+            with tarfile.open(f'{top}.tar.xz', 'w:xz') as tar:
+                tar.add(top, arcname='sosreport-zerocool')
+            cleaner.set_target_path(f'{top}.tar.xz')
+            # the extraction of a tarball given alone comes first
+            with mock.patch.object(SoSObfuscationArchive, 'extract',
+                                   side_effect=KeyboardInterrupt), \
+                    mock.patch('sos.cleaner.os._exit',
+                               side_effect=SystemExit) as _exit, \
+                    self.assertLogs('sos_ui', level='ERROR') as logs:
+                with self.assertRaises(SystemExit):
+                    cleaner.execute()
+            _exit.assert_called_once_with(130)
+            self.assertIn(f"temporary directory {cleaner.tmpdir} was left "
+                          "in place", logs.output[-1])
+
+    def test_a_directory_target_stopped_part_way_is_given_back(self):
+        this_process = os.getpid()
+        # pylint: disable=protected-access
+        really_exit = os._exit
+
+        def leave(status):
+            # a worker forked with this patch in place exits for real
+            if os.getpid() != this_process:
+                really_exit(status)
+            raise SystemExit(status)
+
+        for stop, status in ((CleanerFatalError('disk full'), EXIT_FAILED),
+                             (KeyboardInterrupt(), 130)):
+            with self.subTest(stop=type(stop).__name__), \
+                    tempfile.TemporaryDirectory() as workdir:
+                cleaner, _ = self._cleaner(workdir, start=False, jobs=1,
+                                           quiet=True)
+                # as sos clean runs, not report or collect
+                cleaner.in_place = False
+                target = join(workdir, 'sosreport-zerocool')
+                os.makedirs(join(target, 'etc'))
+                with open(join(target, 'etc', 'hosts'), 'w',
+                          encoding='utf-8') as f:
+                    f.write('10.20.30.40 gibson\n')
+                os.chmod(join(target, 'etc', 'hosts'), 0o400)
+                os.makedirs(join(target, 'sos_reports'))
+                with open(join(target, MANIFEST), 'w',
+                          encoding='utf-8') as f:
+                    json.dump({'components': {'report': {}}}, f)
+                cleaner.set_target_path(target)
+                # once pass two has rewritten its files where they are
+                with mock.patch.object(ArchiveRun, 'rename',
+                                       side_effect=stop), \
+                        mock.patch('sos.cleaner.os._exit',
+                                   side_effect=leave) as _exit, \
+                        mock.patch.object(cleaner, '_exit',
+                                          side_effect=SystemExit) as fail, \
+                        self.assertLogs('sos_ui', level='ERROR') as logs:
+                    with self.assertRaises(SystemExit):
+                        cleaner.execute()
+                (fail if status == EXIT_FAILED else _exit) \
+                    .assert_called_once_with(status)
+                self.assertEqual(stat.S_IMODE(
+                    os.stat(join(target, 'etc', 'hosts')).st_mode), 0o400)
+                said = logs.output[-1]
+                self.assertIn(f"{target} was changed in place and is only "
+                              "partly cleaned", said)
+                self.assertIn(f"--map-file {cleaner.opts.map_file}", said)
+                # so that, cleaned again, the values in it are values
+                with open(join(target, MANIFEST), encoding='utf-8') as f:
+                    self.assertIn('cleaner', json.load(f)['components'])
 
     def test_sigterm_stops_workers_and_keeps_the_tmpdir(self):
         with tempfile.TemporaryDirectory() as workdir:

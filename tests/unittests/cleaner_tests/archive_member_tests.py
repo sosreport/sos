@@ -9,6 +9,7 @@
 import errno
 import io
 import json
+import lzma
 import os
 import shutil
 import stat
@@ -20,6 +21,7 @@ from unittest import mock
 
 from sos.cleaner import SoSCleaner
 from sos.cleaner.archives.members import Meta, MemberLedger, member_parts
+from sos.cleaner.exceptions import CleanerFatalError
 from sos.cleaner.archives import (SoSObfuscationArchive, _top_directory,
                                   extract_archive)
 from sos.cleaner.archives import NAME_MAX
@@ -308,6 +310,82 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
                     info.size = len(payload)
                     tf.addfile(info, io.BytesIO(payload))
         return tar_path
+
+    def _damaged(self, how):
+        """A tarball of a report, damaged ``how``, and where its tenth
+        member's header is."""
+        tar_path = self._write_tar([('sosreport-host', 'dir', 0o755)] + [
+            (f'sosreport-host/f{num}', 'file', b'10.0.0.1 phreak\n' * 50)
+            for num in range(30)])
+        self.addCleanup(os.remove, tar_path)
+        with open(tar_path, 'rb') as f:
+            data = bytearray(f.read())
+        with tarfile.open(tar_path) as tar:
+            at = tar.getmembers()[10].offset
+        if how == 'header':
+            data[at:at + 60] = b'\xff' * 60
+        elif how == 'zeroed':
+            # read as the end of it, with the rest after
+            data[at:at + tarfile.BLOCKSIZE] = bytes(tarfile.BLOCKSIZE)
+        elif how == 'cut':
+            del data[at:]
+        elif how == 'concatenated':
+            data += bytes(data)
+        with lzma.open(f'{tar_path}.xz', 'wb') as f:
+            f.write(data)
+        self.addCleanup(os.remove, f'{tar_path}.xz')
+        if how == 'cut xz':
+            os.truncate(f'{tar_path}.xz', os.path.getsize(tar_path) // 50)
+        return f'{tar_path}.xz', at
+
+    def test_a_damaged_tarball_is_never_taken_for_a_whole_one(self):
+        for how, said in (('header', 'cannot be read'),
+                          ('zeroed', 'data past its end'),
+                          ('concatenated', 'data past its end'),
+                          ('cut', 'cut short'), ('cut xz', '')):
+            with self.subTest(how=how), \
+                    tempfile.TemporaryDirectory() as dest:
+                tar_path, at = self._damaged(how)
+                with self.assertRaises((tarfile.ReadError, EOFError)) as err:
+                    extract_archive(tar_path, dest)
+                self.assertIn(said, str(err.exception))
+                if how == 'header':
+                    self.assertIn(f'at byte {at}', str(err.exception))
+                # nothing of it is left extracted
+                self.assertEqual(os.listdir(join(dest, 'cleaner')), [])
+        with tempfile.TemporaryDirectory() as dest:
+            tar_path, _ = self._damaged('none')
+            root, _ = extract_archive(tar_path, dest)
+            self.assertEqual(len(os.listdir(root)), 30)
+
+    def test_a_damaged_tarball_given_to_clean_fails_the_run(self):
+        tar_path, _ = self._damaged('header')
+        with tempfile.TemporaryDirectory() as tmpdir:
+            archive = SoSReportArchive(tar_path, tmpdir, [], 'obfuscate')
+            with self.assertRaises(CleanerFatalError) as err:
+                archive.extract(quiet=True)
+            self.assertIn('the tarball is damaged', str(err.exception))
+
+    def test_members_outside_the_top_directory_are_warned_of(self):
+        tar_path = self._write_tar([
+            ('sosreport-host', 'dir', 0o755),
+            ('sosreport-host/hosts', 'file', b'10.0.0.1 phreak\n'),
+            ('sosreport-host/motd', 'file', b'hack the planet\n'),
+            ('elsewhere', 'dir', 0o755),
+            ('elsewhere/secret', 'file', b'10.0.0.1 phreak\n')])
+        # its own directory, so that runs at once do not share the name
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir)
+        named = join(workdir, 'sosreport-host.tar')
+        shutil.move(tar_path, named)
+        with tempfile.TemporaryDirectory() as dest, \
+                self.assertLogs('sos', level='WARNING') as logs:
+            root, _ = extract_archive(named, dest)
+            self.assertEqual(sorted(os.listdir(root)), ['hosts', 'motd'])
+            self.assertEqual(os.listdir(os.path.dirname(root)),
+                             ['sosreport-host'])
+        self.assertTrue(any('2 members of sosreport-host.tar are outside'
+                            in line for line in logs.output), logs.output)
 
     def test_absolute_symlink_does_not_write_outside_dest(self):
 

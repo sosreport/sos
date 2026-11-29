@@ -6,8 +6,13 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import re
+
 from sos_tests import StageOneReportTest, StageTwoReportTest
 
+# multicast groups name no host and are kept as written, apart from IPv6
+# solicited-node groups, which end in part of a host's address
+MULTICAST_GROUP = re.compile(r'01:00:5e:|33:33:(?!ff:)|01:80:c2:')
 
 ARCHIVE = 'sosreport-cleanertest-2021-08-03-qpkxdid.tar.xz'
 
@@ -48,11 +53,17 @@ class ReportDisabledParsersTest(StageOneReportTest):
         content = self.get_file_content(
             'sos_commands/networking/ip_maddr_show'
         )
+        # a solicited-node group, 33:33:ff and the end of an address,
+        # takes the end of its host's value where the map knows the host
+        values = set(
+            self.get_private_map()['maps']['mac_map']['entries'].values())
         for line in content.splitlines():
             if line.strip().startswith('link'):
                 mac = line.strip().split()[1]
+                if MULTICAST_GROUP.match(mac):
+                    continue
                 assert \
-                    mac.startswith('53:4f:53'), \
+                    mac in values, \
                     f"Found unobfuscated mac addr {mac}"
 
 

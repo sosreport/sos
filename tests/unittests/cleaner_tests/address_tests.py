@@ -7,6 +7,7 @@
 # See the LICENSE file in the source distribution for further information.
 
 import ipaddress
+import os
 import random
 import time
 import unittest
@@ -716,6 +717,170 @@ class LinkLocalMacTests(_ArchiveFixture, unittest.TestCase):
         parser.mapping.get(self.MAC)
         cleaned = parser.parse_line(line)[0]
         self.assertEqual(parser.scan_line(cleaned), [])
+
+
+class InfinibandGuidTests(_ArchiveFixture, unittest.TestCase):
+    """A GUID gets the value of its octets in every form it is written
+    in: IPoIB's hardware address, ibstat's and ibv_devinfo's, a GID, and
+    the link-local address IPoIB forms from it."""
+
+    IPOIB = ('link/infiniband 80:00:02:08:fe:80:00:00:00:00:00:00:00:02:c9:'
+             '03:00:a1:b2:c5 brd 00:ff:ff:ff:ff:12:40:1b:ff:ff:00:00:00:00:'
+             '00:00:ff:ff:ff:ff')
+    FORMS = (
+        'Port GUID: 0x0002c90300a1b2c5',
+        'Port GUID: 0x0002C90300A1B2C5',
+        'port_guid: 0002:c903:00a1:b2c5',
+        'inet6 fe80::202:c903:a1:b2c5/64 scope link',
+        'GID[  0]:  fe80:0000:0000:0000:0002:c903:00a1:b2c5',
+        'fe800000000000000202c90300a1b2c5 03 40 20 80     ib0',
+        'ib0 0002c90300a1b2c5 ACTIVE',
+    )
+
+    def test_every_form_of_a_guid_gets_one_value(self):
+        parser = SoSMacParser(config={})
+        for line in (self.IPOIB,) + self.FORMS:
+            parser.scan_line(line)
+            parser.parse_line(line)
+        self.assertEqual(list(parser.mapping.dataset),
+                         ['00:02:c9:03:00:a1:b2:c5'])
+        fake = parser.mapping.dataset['00:02:c9:03:00:a1:b2:c5']
+        digits = fake.replace(':', '')
+        quads = ':'.join(digits[at:at + 4] for at in range(0, 16, 4))
+        flipped = f"{int(digits[:2], 16) ^ 2:02x}{digits[2:]}"
+        local = ipaddress.IPv6Address(int('fe80' + '0' * 12 + flipped, 16))
+        parser.mapping.freeze()
+        for line, cleaned in zip(self.FORMS, (
+                f'Port GUID: 0x{digits}',
+                f'Port GUID: 0x{digits.upper()}',
+                f'port_guid: {quads}',
+                f'inet6 {local}/64 scope link',
+                f'GID[  0]:  fe80:0000:0000:0000:{quads}',
+                f'fe80000000000000{flipped} 03 40 20 80     ib0',
+                f'ib0 {digits} ACTIVE')):
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line)[0], cleaned)
+        self.assertEqual(parser.mapping.misses, {})
+
+    def test_only_known_guids_and_named_ones_are_taken(self):
+        parser = SoSMacParser(config={})
+        # ibstat names its GUIDs, which may be in no other file
+        named = 'System image GUID: 0x0002c90300a1b2c4'
+        self.assertEqual(parser.scan_line(named),
+                         [('00:02:c9:03:00:a1:b2:c4', named.index('0002'))])
+        # whether the map knows no GUID or another
+        for _ in range(2):
+            for line in ('inet6 fe80::1c2b:3d4e:5f60:7182/64 scope link',
+                         'checksum 0x1c2b3d4e5f607182',
+                         'GID[  1]:  '
+                         'fe80:0000:0000:0000:1c2b:3d4e:5f60:7182'):
+                with self.subTest(line=line):
+                    self.assertEqual(parser.scan_line(line), [])
+                    self.assertEqual(parser.parse_line(line)[0], line)
+            parser.mapping.get('00:02:c9:03:00:a1:b2:c4')
+        self.assertEqual(len(parser.mapping.guid_values()), 1)
+
+    def test_both_passes_clean_every_form(self):
+        workdir, root = self._fixture({
+            'sos_commands/networking/ip_addr': f'{self.IPOIB}\n'
+                                               f'{self.FORMS[3]}\n',
+            'sos_commands/infiniband/ibstat':
+                'Node GUID: 0x0002c90300a1b2c4\n'
+                f'{self.FORMS[0]}\n',
+            'sos_commands/infiniband/ibv_devinfo_-v':
+                'node_guid: 0002:c903:00a1:b2c4\n'
+                f'{self.FORMS[4]}\n',
+            'proc/net/if_inet6': f'{self.FORMS[5]}\n',
+        })
+        cleaner = self._cleaner(workdir, start=True)
+        cleaner.generate_parser_item_regexes()
+        _ArchiveFixture._clean_with(cleaner, root)
+        for dirname, _, files in os.walk(root):
+            for name in files:
+                with open(join(dirname, name), encoding='utf-8') as f:
+                    content = f.read().lower().replace(':', '')
+                for guid in ('0002c90300a1b2c4', '0002c90300a1b2c5',
+                             '0202c90300a1b2c5', '202c903a1b2c5'):
+                    self.assertNotIn(guid, content, name)
+        self.assertEqual(_ArchiveFixture._misses(cleaner), [{}])
+        cleaner.finalize()
+
+
+class MulticastTests(_ArchiveFixture, unittest.TestCase):
+    """A multicast group names no host and is kept as written, apart from a
+    host's solicited-node group, which follows its host's value, and an
+    IPv6 group that holds a network's prefix."""
+
+    KEPT = ('ff02::1', 'ff02::2', 'ff02::fb', 'ff05::1:3', 'ff0e::1234',
+            'ff15::db8:1', 'FF02::1:2', '01:00:5e:00:00:fb',
+            '01:00:5e:7f:ff:fa', '33:33:00:00:00:01', '33:33:00:01:00:03',
+            '01:80:c2:00:00:0e')
+
+    def test_groups_are_kept_as_written(self):
+        parsers = (SoSIPv6Parser(config={}), SoSMacParser(config={}))
+        for group in self.KEPT:
+            line = f'inet6 {group} users 1' if '::' in group else \
+                f'link  {group} users 1'
+            with self.subTest(group=group):
+                for parser in parsers:
+                    self.assertEqual(parser.scan_line(line), [])
+                    self.assertEqual(parser.parse_line(line)[0], line)
+        for parser in parsers:
+            self.assertEqual(parser.mapping.dataset, {})
+
+    def test_a_group_with_underscores_is_kept_in_every_form(self):
+        parser = SoSMacParser(config={})
+        lines = ('dev 01_00_5e_00_00_fb and 33_33_00_00_00_01',
+                 'dev_mcast 2 eth0 1 0 01005e0000fb',
+                 'cisco 0100.5e00.00fb')
+        # a host's address with underscores is still replaced
+        host = 'eth 52_54_00_12_34_56'
+        for line in lines + (host,):
+            for item, _ in parser.scan_line(line):
+                parser.mapping.get(item)
+        parser.mapping.freeze()
+        parser.prepare_lookups()
+        self.assertEqual(list(parser.mapping.dataset), ['52_54_00_12_34_56'])
+        for line in lines:
+            self.assertEqual(parser.parse_line(line)[0], line)
+        self.assertNotIn('12_34_56', parser.parse_line(host)[0])
+        parser.mapping.thaw()
+
+    def test_a_group_that_holds_a_prefix_is_replaced(self):
+        parser = SoSIPv6Parser(config={})
+        line = 'inet6 ff3e:30:2001:db8:1::1234'
+        self.assertNotIn('2001:db8', parser.parse_line(line)[0])
+
+    def test_solicited_node_groups_follow_their_hosts(self):
+        workdir, root = self._fixture({
+            'sos_commands/networking/ip_maddr':
+                '2: eth0\n'
+                '    link  33:33:ff:12:34:56\n'
+                '    link  33:33:ff:0d:ad:e0 users 2\n'
+                '    inet6 ff02::1:ff00:5\n'
+                '    inet6 ff02::1:ff0d:ade0\n',
+            'sos_commands/networking/ip_neigh':
+                '2001:db8:1::5 dev eth0 lladdr 52:54:00:12:34:56 STALE\n',
+        })
+        cleaner = self._cleaner(workdir, start=True)
+        cleaner.generate_parser_item_regexes()
+        _ArchiveFixture._clean_with(cleaner, root)
+        maps = {p.map_file_key: p.mapping for p in cleaner.parsers}
+        mac = maps['mac_map'].dataset['52:54:00:12:34:56']
+        host = maps['ipv6_map'].known('2001:db8:1::5')
+        low = int(ipaddress.IPv6Address(host)) & 0xffffff
+        with open(join(root, 'sos_commands/networking/ip_maddr'),
+                  encoding='utf-8') as f:
+            lines = f.read().splitlines()
+        # the group of a host the map knows, though seen before the host
+        self.assertEqual(lines[1], f'    link  33:33:ff:{mac[-8:]}')
+        self.assertEqual(lines[3], '    inet6 ' + str(ipaddress.IPv6Address(
+            int(ipaddress.IPv6Address('ff02::1:ff00:0')) | low)))
+        # one of no host it knows has a value of its own, as before
+        self.assertNotIn('0d:ad:e0', lines[2])
+        self.assertNotIn('ade0', lines[4])
+        self.assertEqual(_ArchiveFixture._misses(cleaner), [{}])
+        cleaner.finalize()
 
 
 class CompactIPv6Tests(_ArchiveFixture, unittest.TestCase):

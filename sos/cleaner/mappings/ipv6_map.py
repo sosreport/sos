@@ -35,6 +35,13 @@ SINGLE_MASK = (1 << 96) - 1
 # a network of this many bits or fewer names a provider or a site, not
 # hosts; it is left as it is
 UNCHANGED_PREFIXLEN = 16
+# a solicited-node multicast group, ff02::1:ffXX:XXXX, which ends in the
+# last 24 bits of the addresses it is the group of
+SOLICITED = ipaddress.IPv6Network('ff02::1:ff00:0/104')
+SOLICITED_BITS = (1 << 24) - 1
+# the P flag of a multicast address, in the fourth nibble: the group holds
+# a unicast prefix (RFC 3306), or a rendezvous point's address (RFC 3956)
+PREFIX_FLAG = 0x2 << 116
 # 0xfc is 11111100; shifted right by one it is 1111110, the first seven bits
 # of every address in fc00::/7
 ULA_BITS = 0xfc >> 1
@@ -44,6 +51,22 @@ soslog = logging.getLogger('sos')
 
 class IPv6PoolExhausted(Exception):
     """Raised when no fake IPv6 network or address is left for a request"""
+
+
+def solicited_node(item, _kind=None):
+    """Whether ``item`` is a solicited-node group, for the allocation steps:
+    such a group is given its value after the addresses it may be the group
+    of, see ``SoSIPv6Map._solicited_value()``."""
+    try:
+        return ipaddress.IPv6Address(item) in SOLICITED
+    except ValueError:
+        return False
+
+
+def plain_address(item, _kind=None):
+    """Whether ``item`` is an address with no prefix length, and not a
+    solicited-node group."""
+    return no_prefix_length(item) and not solicited_node(item)
 
 
 class SoSIPv6Map(OccupiedRanges, SoSMap):
@@ -75,7 +98,8 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
     # networks after the IPv4 networks and before the IPv4 bare addresses,
     # then bare addresses, see SoSIPMap.allocation_steps
     allocation_steps = ((20, has_prefix_length, None),
-                        (40, no_prefix_length, None))
+                        (40, plain_address, None),
+                        (45, solicited_node, None))
 
     def __init__(self, *args, **kwargs):
         # per-instance state, so two maps in one process share nothing
@@ -127,6 +151,11 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
             # problem analysis, so preserve them as they are; the loopback
             # and unspecified addresses, in any spelling, name no host
             return True
+        if addr.ip.is_multicast and addr.ip not in SOLICITED and \
+                not int(addr.ip) & PREFIX_FLAG:
+            # a group names no host, unless it is a host's solicited-node
+            # group or holds a network's prefix
+            return True
         # a provider or site prefix names no host
         return '/' in item and addr.ip == addr.network.network_address \
             and addr.network.prefixlen <= UNCHANGED_PREFIXLEN
@@ -163,7 +192,8 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
         """
         addr = ipaddress.IPv6Interface(item)
         if '/' not in item:
-            return self._sanitize_host(addr.ip)
+            return self._solicited_value(addr.ip) or \
+                self._sanitize_host(addr.ip)
         network = addr.network
         if network.prefixlen > 127 or \
                 network.prefixlen <= UNCHANGED_PREFIXLEN:
@@ -188,7 +218,28 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
             fake = self._host_in(net, ip)
         return fake
 
+    def _solicited_value(self, ip):
+        """The value of the solicited-node group ``ip`` of a host the map
+        knows, one whose address ends in the same 24 bits: the group of the
+        host's value. None for any other address, and for a group whose
+        value would not be free.
+        """
+        if ip not in SOLICITED:
+            return None
+        felly = int(ip) & SOLICITED_BITS
+        for real, fake in self._hosts.items():
+            host = ipaddress.IPv6Address(real)
+            if int(host) & SOLICITED_BITS == felly and not host.is_multicast:
+                value = ipaddress.IPv6Address(
+                    int(SOLICITED.network_address)
+                    | int(ipaddress.IPv6Address(fake)) & SOLICITED_BITS)
+                return value.compressed if self.value_free(str(value)) \
+                    else None
+        return None
+
     def known(self, item):
+        if self.ignore_item(item):
+            return None
         value = self.dataset.get(item)
         if value is None:
             value = self.dataset.get(item.lower())

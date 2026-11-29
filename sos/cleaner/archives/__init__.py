@@ -11,9 +11,11 @@
 import codecs
 import contextlib
 import glob
+import gzip
 import hashlib
 import json
 import logging
+import lzma
 import os
 import shlex
 import shutil
@@ -21,8 +23,11 @@ import stat
 import tarfile
 import tempfile
 import re
+import zlib
 
 from pathlib import PurePosixPath
+from sos.cleaner.engine.audit import (hex_fields, is_audit_log,
+                                      rewrite_hex_fields)
 from sos.cleaner.mappings import LineTokens
 from sos.cleaner.engine.scan import (CERTIFICATE, CLEANED, FAILED, KEEP,
                                      PACKED, REMOVE, SCAN, SKIP, SYMLINK,
@@ -253,9 +258,14 @@ def _extract_into(archive, path):
     ledger = MemberLedger.from_tar(archive.getmembers(), top)
     not_root = os.getuid() != 0
     members = []
+    outside = 0
     for member in archive.getmembers():
         member = filt(member, path)
         if member is None:
+            continue
+        # nothing is cleaned or written but the top directory
+        if member_parts(member.name)[:1] != (top,):
+            outside += 1
             continue
         # Directories collected from the host may lack u+w or u+x
         # permissions, preventing child members from being created during
@@ -269,8 +279,41 @@ def _extract_into(archive, path):
             _warn_skip_member(member, "device node requires root")
             continue
         members.append(member)
+    if outside:
+        logging.getLogger('sos').warning(
+            "[cleaner] %d members of %s are outside its top directory, "
+            "and are left out", outside, os.path.basename(archive.name))
     archive.extractall(path, members=members)
+    damage = _damage(archive)
+    if damage:
+        raise tarfile.ReadError(f"the tarball is damaged: {damage}")
     return os.path.join(path, top), ledger
+
+
+def _damage(archive):
+    """Why the tarball ``archive``, its members read, is damaged, or None.
+    tarfile takes a header it cannot read, other than the first, for the
+    end of the archive and says nothing, so what follows where it stopped
+    must be the end-of-archive marker, and nothing but zeros after that.
+    Read after the members, it only goes on through the stream.
+    """
+    stream = archive.fileobj
+    try:
+        stream.seek(archive.offset)
+        block = stream.read(tarfile.BLOCKSIZE)
+        if len(block) < tarfile.BLOCKSIZE:
+            return "it is cut short"
+        if block.count(0) != tarfile.BLOCKSIZE:
+            return f"a header at byte {archive.offset} cannot be read"
+        while True:
+            jam = stream.read(1 << 20)
+            if not jam:
+                return None
+            if jam.count(0) != len(jam):
+                return f"it holds data past its end at byte {archive.offset}"
+    except (EOFError, gzip.BadGzipFile, lzma.LZMAError, zlib.error,
+            tarfile.ReadError) as err:
+        return f"it is cut short ({err})"
 
 
 class SoSObfuscationArchive():
@@ -310,6 +353,8 @@ class SoSObfuscationArchive():
         self.unpacked_dirs = []
         self.is_extracted = False
         self.extraction_dir = None
+        # the directories of it a walk could not list, see drop_unlisted()
+        self.unlisted = set()
         self._load_self()
         self.archive_root = ''
         self.keep_binary_files = keep_binary_files
@@ -637,7 +682,8 @@ class SoSObfuscationArchive():
                 for _p in _parsers:
                     if _p.map_file_key in action.lookups:
                         looking.enter_context(_p.looking_up_only())
-                subs = self._rewrite_file(filename, _parsers)
+                subs = self._rewrite_file(filename, _parsers,
+                                          is_audit_log(rel_name))
             if subs:
                 self.update_sub_count(subs)
 
@@ -649,15 +695,16 @@ class SoSObfuscationArchive():
         except Exception as err:
             self._drop_failed_file(filename, rel_name, err)
 
-    def _rewrite_file(self, filename, parsers):
-        """Clean the content of ``filename`` with ``parsers``. The cleaned
-        copy is written beside the file and takes its place in one step,
-        and only if a line changed, so the file is never seen half written
-        and another name for the same inode, a hard link, keeps the content
-        it had. Bytes that are not UTF-8 and the line endings pass through
-        as they are, whatever the locale. A file with a UTF-16 or UTF-32
-        byte order mark is cleaned in that encoding, and one that is not
-        valid in it raises, as it cannot be cleaned.
+    def _rewrite_file(self, filename, parsers, audit=False):
+        """Clean the content of ``filename`` with ``parsers``, and the
+        text in the hex fields of its records if it is an ``audit`` log.
+        The cleaned copy is written beside the file and takes its place in
+        one step, and only if a line changed, so the file is never seen
+        half written and another name for the same inode, a hard link,
+        keeps the content it had. Bytes that are not UTF-8 and the line
+        endings pass through as they are, whatever the locale. A file with
+        a UTF-16 or UTF-32 byte order mark is cleaned in that encoding, and
+        one that is not valid in it raises, as it cannot be cleaned.
 
         :returns:   The number of matches the parsers found
         :rtype:     ``int``
@@ -675,6 +722,11 @@ class SoSObfuscationArchive():
                                errors=errors, newline='') as raw:
                 for line in raw:
                     new_line, cnt = self.obfuscate_line(line, parsers)
+                    if audit:
+                        new_line, more = rewrite_hex_fields(
+                            new_line,
+                            lambda part: self.obfuscate_line(part, parsers))
+                        cnt += more
                     subs += cnt
                     changed = changed or new_line != line
                     cleaned.write(new_line)
@@ -761,14 +813,20 @@ class SoSObfuscationArchive():
 
     @staticmethod
     def _scan_lines(lines, parsers, rel_name, result):
+        audit = is_audit_log(rel_name)
         for lineno, line in enumerate(lines, start=1):
             if not line.strip():
                 continue
-            for parser in parsers:
-                for item, column in parser.scan_line(line):
-                    result.add(parser.map_file_key, item,
-                               (rel_name, lineno, column),
-                               parser.match_kind(line, column))
+            texts = [(line, 0)]
+            if audit:
+                texts += [(part, start) for start, _, parts in
+                          hex_fields(line) for part in parts]
+            for text, at in texts:
+                for parser in parsers:
+                    for item, column in parser.scan_line(text):
+                        result.add(parser.map_file_key, item,
+                                   (rel_name, lineno, at + column),
+                                   parser.match_kind(text, column))
 
     def scan_name(self, name, rel_name, result, column=0):
         """Record the items in a name that renaming it would allocate. A
@@ -1014,26 +1072,23 @@ class SoSObfuscationArchive():
 
     def extract(self, quiet=False):
         """Extract the tarball, or take a directory target where it is.
+        This is the tarball given to clean, or the collect archive whose
+        nodes are: nothing of the run goes on without it.
 
-        :raises CleanerFatalError: when the system fails the extraction,
-                                   as a full disk does, which no other
-                                   archive would get past
+        :raises CleanerFatalError: when the tarball cannot be extracted,
+                                   as one that is damaged cannot, or the
+                                   system fails the extraction, as a full
+                                   disk does
         """
         if self.is_tarfile:
             if not quiet:
                 self.report_msg("Extracting...")
             try:
                 extracted = self.extract_self()
-            except CleanerFatalError as err:
+            except Exception as err:
                 raise CleanerFatalError(
                     f"could not extract {self.archive_name}: {err}"
                 ) from err
-            except Exception as err:
-                if system_failure(err):
-                    raise CleanerFatalError(
-                        f"could not extract {self.archive_name}: {err}"
-                    ) from err
-                raise
             self.set_extracted(*extracted)
         else:
             self.set_extracted(None)
@@ -1077,33 +1132,74 @@ class SoSObfuscationArchive():
             # bits are added, and taken away again once the archive is
             # written, see SoSCleaner.restore_tree(); a link is not
             # followed, as what it points to may be outside the archive
-            for dirname, dirs, files in os.walk(self.extracted_path):
-                try:
-                    for _dir in dirs:
-                        _dirname = os.path.join(dirname, _dir)
-                        if os.path.islink(_dirname):
-                            continue
-                        _dir_perms = os.stat(_dirname).st_mode
-                        os.chmod(_dirname, _dir_perms | stat.S_IRWXU)
-                    for filename in files:
-                        fname = os.path.join(dirname, filename)
-                        # protect against symlink race conditions
-                        if not os.path.exists(fname) or os.path.islink(fname):
-                            continue
-                        if (not os.access(fname, os.R_OK) or not
-                                os.access(fname, os.W_OK)):
-                            self.log_debug(
-                                "Adding owner rw permissions to "
-                                f"{fname.split(self.archive_path)[-1]}"
-                            )
-                            _mode = stat.S_IMODE(os.stat(fname).st_mode)
-                            os.chmod(fname,
-                                     _mode | stat.S_IRUSR | stat.S_IWUSR)
-                except Exception as err:
-                    self.log_debug(f"Error while trying to set perms: {err}")
+            for dirname, dirs, files in self.walk():
+                for name in dirs:
+                    self._add_owner_bits(os.path.join(dirname, name),
+                                         stat.S_IRWXU)
+                for name in files:
+                    self._add_owner_bits(os.path.join(dirname, name),
+                                         stat.S_IRUSR | stat.S_IWUSR)
         if self.is_extracted or not self.read_only:
             self.unpack_dirs()
         self.log_debug(f"Extracted path is {self.extracted_path}")
+
+    def _add_owner_bits(self, path, bits):
+        """Add the owner permission ``bits`` to ``path``, unless it is a
+        link, so that the cleaner may read and rewrite it. A path this
+        cannot be done to is warned of: a directory it leaves unlisted is
+        then dropped, see ``drop_unlisted()``, and a file that cannot be
+        read is removed as one that could not be obfuscated.
+        """
+        try:
+            now = os.lstat(path)
+            mode = stat.S_IMODE(now.st_mode)
+            if stat.S_ISLNK(now.st_mode) or mode & bits == bits:
+                return
+            os.chmod(path, mode | bits)
+        except OSError as err:
+            rel = os.path.relpath(path, self.extracted_path)
+            self.log_warn(f"Could not give the cleaner access to '{rel}': "
+                          f"{err}")
+
+    def walk(self, top=None, topdown=True):
+        """``os.walk()`` over the archive, or ``top`` in it, that notes in
+        ``unlisted`` each directory it cannot list rather than pass it by.
+        """
+        return os.walk(top or self.extracted_path, topdown=topdown,
+                       onerror=self.note_unlisted)
+
+    def note_unlisted(self, err):
+        """Note the directory a walk could not list for ``err``."""
+        if err.filename:
+            self.unlisted.add(err.filename)
+
+    def drop_unlisted(self):
+        """Remove each directory a walk could not list, as a file that
+        could not be obfuscated, since nothing in it could be. A dry run
+        of a directory target changes nothing, and warns of it.
+
+        :raises CleanerFatalError: if one cannot be removed either, as one
+                                   that is not empty cannot be: what it
+                                   holds would stay as it is
+        """
+        unlisted, self.unlisted = sorted(self.unlisted), set()
+        for path in unlisted:
+            if not os.path.lexists(path):
+                continue
+            rel = os.path.relpath(path, self.extracted_path)
+            if self.read_only and not self.is_extracted:
+                self.log_warn(f"'{rel}' could not be listed, so nothing in "
+                              "it is scanned")
+                continue
+            try:
+                os.rmdir(path)
+            except OSError as crash:
+                raise CleanerFatalError(
+                    f"'{rel}' could not be listed, so nothing in it could "
+                    f"be obfuscated, and it could not be removed ({crash})"
+                ) from crash
+            self.log_warn(f"Removed '{rel}', as it could not be listed")
+            self.failed_files.append(f"{rel}/")
 
     def unpack_dirs(self):
         """Unpack each tarball of ``packed_dirs`` where sos report packed
@@ -1348,7 +1444,7 @@ class SoSObfuscationArchive():
 
     def get_symlinks(self):
         """Iterator for a list of symlinks in the archive"""
-        for dirname, dirs, files in os.walk(self.extracted_path):
+        for dirname, dirs, files in self.walk():
             for _dir in dirs:
                 _dirpath = os.path.join(dirname, _dir)
                 if os.path.islink(_dirpath):
@@ -1364,7 +1460,7 @@ class SoSObfuscationArchive():
 
         Will not include symlinks, as those are handled separately
         """
-        for dirname, _, files in os.walk(self.extracted_path):
+        for dirname, _, files in self.walk():
             for filename in files:
                 _fname = os.path.join(dirname, filename.lstrip('/'))
                 if not os.path.islink(_fname):
@@ -1373,7 +1469,7 @@ class SoSObfuscationArchive():
     def get_directory_list(self):
         """Return a list of all directories within the archive"""
         dir_list = []
-        for dirname, _, _ in os.walk(self.extracted_path):
+        for dirname, _, _ in self.walk():
             dir_list.append(dirname)
         return dir_list
 
@@ -1484,8 +1580,10 @@ class SoSObfuscationArchive():
 
     def note_cleaned(self):
         """Add a section of the cleaner's to the manifest of the archive,
-        where it has one without, once pass two has cleaned it, so that a
-        later run takes the values in the archive for values, see
+        where it has one without: once pass two has cleaned it, or, for a
+        directory cleaned where it is, before pass two writes to it, as a
+        run that stops part way leaves values in it. A later run then
+        takes the values in the archive for values, see
         ``cleaned_before``.
         """
         path = os.path.join(self.extracted_path, MANIFEST)

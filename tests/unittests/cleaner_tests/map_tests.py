@@ -387,7 +387,8 @@ class CleanerMapTests(unittest.TestCase):
         self.assertNotEqual(_net, _ob_net, 'Private network was unchanged')
 
     def test_ipv6_short_network(self):
-        _net = 'ff02::'
+        # a unicast one: a multicast group is kept as written
+        _net = '2602::'
         _ob_net = self.ipv6_map.get(_net)
         self.assertTrue(_ob_net.startswith(('53', '54')),
                         f'Short network does not start with identifier: '
