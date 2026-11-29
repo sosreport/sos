@@ -15,7 +15,9 @@ from unittest import mock
 
 from sos.cleaner.mapfile import FORMAT, merge_section
 from sos.cleaner.exceptions import CleanerFatalError
+from sos.cleaner.engine import FileEngine
 from sos.cleaner.engine.context import RunContext, RunOptions
+from sos.cleaner.engine.rounds import AllocationRounds
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
@@ -27,10 +29,12 @@ from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.mappings.username_map import SoSUsernameMap
-from sos.cleaner.mappings import LineTokens, SoSMap, WholeWord
-from sos.cleaner.parsers import SoSCleanerParser, _moved_spans
+from sos.cleaner.mappings import LineTokens, SoSMap, WholeWord, shared_pass
+from sos.cleaner.parsers import SoSCleanerParser, parser_classes
+from sos.cleaner.parsers.claims import LineClaims
 from tests.unittests.cleaner_tests.cleaner_utils import (_fold_in,
                                                          _in_place_cleaner,
+                                                         _take_shaped, _thaw,
                                                          _workdir)
 
 
@@ -67,7 +71,7 @@ class CleanerMapTests(unittest.TestCase):
 
     def test_mac_map_avoid_duplicate_obfuscation(self):
         # as in an archive sos clean cleaned before
-        self.mac_map.values_real = False
+        self.mac_map.run_pass.values_real = False
         _test = self.mac_map.get('ab:cd:ef:fe:dc:ba')
         _dup = self.mac_map.get(_test)
         self.assertEqual(_test, _dup)
@@ -82,7 +86,7 @@ class CleanerMapTests(unittest.TestCase):
         ipv6_map = SoSIPv6Map()
         for _map in (mac_map, ip_map, host_map, kw_map, ipv6_map):
             # as in an archive sos clean cleaned before
-            _map.values_real = False
+            _map.run_pass.values_real = False
             _map.insert_to_dataset('plague', 'razor')
             self.assertTrue(_map.value_known('razor'))
         for _map in (mac_map, host_map, kw_map):
@@ -469,6 +473,32 @@ class MapSectionTests(unittest.TestCase):
         self.assertTrue(mac_map.value_known('53:4f:53:00:00:bb'))
         self.assertEqual(mac_map.export_section(), self.mac_section)
 
+    def test_a_section_is_loaded_once_the_map_is_whole(self):
+        class StateAfter(SoSMacMap):
+            """sets its own state after the base's, as any map may"""
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.loaded = []
+
+            def load_config(self, entries, section=None):
+                self.loaded.extend(entries)
+                super().load_config(entries, section)
+
+        mac_map = StateAfter(config=self.mac_section)
+        self.assertFalse(mac_map.section_discarded)
+        self.assertFalse(mac_map.initializing)
+        self.assertEqual(sorted(mac_map.loaded),
+                         sorted(self.mac_section['entries']))
+        self.assertEqual(mac_map.dataset, self.mac_section['entries'])
+        # and so is the map a fold-in makes of another run's section
+        self.assertEqual(mac_map.fold_in({
+            'version': 1,
+            'entries': {**self.mac_section['entries'],
+                        '52:54:00:00:00:01': '53:4f:53:00:00:cc'}}), 1)
+        self.assertEqual(mac_map.dataset['52:54:00:00:00:01'],
+                         '53:4f:53:00:00:cc')
+
     def test_map_section_version_mismatch_discards(self):
         section = dict(self.mac_section, version=0)
         mac_map = SoSMacMap(config=section)
@@ -476,6 +506,30 @@ class MapSectionTests(unittest.TestCase):
         self.assertIn('section version 0', mac_map.section_error)
         self.assertEqual(mac_map.dataset, {})
         self.assertFalse(mac_map.value_known('53:4f:53:00:00:aa'))
+
+    def test_a_section_giving_two_items_one_value_is_loaded_and_counted(self):
+        for cls, entries, shared in (
+                # an address with and without its prefix length is one
+                (SoSIPMap, {'10.0.0.0/24': '100.0.0.0/24',
+                            '10.0.0.0': '100.0.0.0',
+                            '10.0.0.5': '100.0.0.5',
+                            '10.0.0.6': '100.0.0.5/24'}, 1),
+                # 'unknown' under a domain's value is every cut name's
+                (SoSHostnameMap, {
+                    'example.com': 'obfuscateddomain0.com',
+                    'ab.example.com': 'unknown.obfuscateddomain0.com',
+                    'cd.example.com': 'unknown.obfuscateddomain0.com',
+                    'x1.example.com': 'host0.obfuscateddomain0.com',
+                    'X1.example.com': 'HOST0.obfuscateddomain0.com',
+                    'x2.example.com': 'Host0.obfuscateddomain0.com'}, 1),
+                (SoSKeywordMap, {'zero cool': 'obfuscatedword0',
+                                 'Zero-Cool': 'obfuscatedword0'}, 0)):
+            with self.subTest(map=cls.__name__):
+                mapping = cls(config={'version': cls.version,
+                                      'entries': entries})
+                self.assertFalse(mapping.section_discarded)
+                self.assertEqual(mapping.dataset, entries)
+                self.assertEqual(mapping.section_shared, shared)
 
     def test_map_section_of_a_newer_version_is_left_alone(self):
         # a newer release's, in whatever shape, is not this map's to replace
@@ -602,6 +656,42 @@ class MapSectionTests(unittest.TestCase):
         self.assertEqual(parser.get_map_contents()['entries'], entries)
 
 
+class RunPassTests(unittest.TestCase):
+    """The maps of a run share one pass, which the engine sets once for
+    all of them, and which counts what each map misses"""
+
+    def test_the_maps_of_a_run_share_the_pass_the_engine_sets(self):
+        pink_shirt = SoSKeywordMap()
+        self.assertIsNot(pink_shirt.run_pass, SoSKeywordMap().run_pass)
+        addresses = SoSIPParser({})
+        words = SoSKeywordParser({})
+        words.mapping.add('davinci')
+        rounds = AllocationRounds(None, [addresses, words], mock.Mock(),
+                                  mock.Mock())
+        engine = FileEngine(mock.Mock(), False, 'obfuscate')
+        engine.parsers = [addresses, words]
+        self.assertIs(engine.run_pass, rounds.run_pass)
+        self.assertIs(words.mapping.run_pass, engine.run_pass)
+        self.assertEqual(addresses.mapping.run_pass.allocator_pid,
+                         os.getpid())
+        engine.run_pass.freeze()
+        self.assertTrue(addresses.mapping.frozen and words.mapping.frozen)
+        self.assertFalse(pink_shirt.frozen)
+        engine.set_miss_context('var/log/messages')
+        self.assertEqual(words.mapping.add('cereal'), 'cereal')
+        self.assertEqual(addresses.mapping.add('192.0.2.7'), '192.0.2.7')
+        self.assertEqual(words.mapping.misses,
+                         {'cereal': 'var/log/messages'})
+        self.assertEqual(engine.pass_misses(), (
+            {'ip_map': {'192.0.2.7': 'var/log/messages'},
+             'keyword_map': {'cereal': 'var/log/messages'}},
+            {'var/log/messages'}))
+        engine.run_pass.thaw()
+        self.assertFalse(words.mapping.frozen)
+        self.assertEqual(words.mapping.misses, {})
+        self.assertNotEqual(words.mapping.add('cereal'), 'cereal')
+
+
 class MapInstanceStateTests(unittest.TestCase):
     """Every map keeps its state per instance, so two maps in one process
     share nothing and the same input gives the same output in each"""
@@ -720,7 +810,7 @@ class MapLoadConfigTests(unittest.TestCase):
 
     def _held_host_loaded(self, domain):
         fresh = SoSHostnameMap()
-        with fresh.values_as_real(True):
+        with fresh.run_pass.values_as_real(True):
             fresh.add_item(domain, 'domain')
             fresh.get(f'gibson.{domain}')
             # an audit record's name, whose short name is held back
@@ -909,7 +999,7 @@ class FoldInPlaceTests(unittest.TestCase):
                 'entries': dict(held['entries'], **{
                     'zerocool.org': 'obfuscateddomain7.org'})}))
 
-        hosts.before_allocate = round_opens
+        hosts.run_pass.before_allocate = round_opens
         hosts.add_domain('corp.example.com')
         self.assertEqual(hosts.dataset['zerocool.org'],
                          'obfuscateddomain7.org')
@@ -1069,11 +1159,11 @@ class FoldInPlaceTests(unittest.TestCase):
 
     def test_a_real_address_of_the_file_is_no_value_after_a_reload(self):
         ours = SoSIPMap()
-        ours.values_real = True
+        ours.run_pass.values_real = True
         ours.reserve(['98.0.0.4/30'])
         ours.get('98.0.0.4/30')
         other = SoSIPMap(config=ours.export_section())
-        other.values_real = True
+        other.run_pass.values_real = True
         values = [other.get(f"10.9.9.{host}") for host in range(1, 6)]
         self.assertNotIn('98.0.0.4', values)
         self.assertEqual(ours.fold_in(merge_section(
@@ -1102,17 +1192,89 @@ class FoldInPlaceTests(unittest.TestCase):
     def test_a_worker_asked_for_a_value_stops_before_a_round_opens(self):
         # which would take the mapping file's lock, and read it
         words = SoSKeywordMap()
-        words.allocator_pid = os.getpid() + 1
-        words.before_allocate = mock.Mock()
+        words.run_pass.allocator_pid = os.getpid() + 1
+        words.run_pass.before_allocate = mock.Mock()
         with self.assertRaises(CleanerFatalError):
             words.add('zerocool')
-        words.before_allocate.assert_not_called()
+        words.run_pass.before_allocate.assert_not_called()
         self.assertNotIn('zerocool', words.dataset)
 
 
 class MapHookTests(unittest.TestCase):
     """What the cleaner once decided per map by its key, each map and
     parser now says for itself."""
+
+    def test_the_parsers_are_found_in_the_order_they_clean_a_line_in(self):
+        look_ahead = parser_classes()
+        self.assertEqual([cls.__name__ for cls in look_ahead], [
+            'SoSHostnameParser', 'SoSIPParser', 'SoSIPv6Parser',
+            'SoSMacParser', 'SoSKeywordParser', 'SoSUsernameParser'])
+        self.assertEqual(len({cls.priority for cls in look_ahead}), 6)
+        self.assertEqual(len({cls.map_file_key for cls in look_ahead}), 6)
+        # one with no priority, or a name --disable-parsers cannot give,
+        # is named
+        for name, priority in (('SoSPhreakParser', None),
+                               ('PhreakCleaner', 70)):
+            ultra_laser = type(name, (SoSCleanerParser,),
+                               {'priority': priority})
+            with self.subTest(name=name), mock.patch(
+                    'sos.cleaner.parsers.import_module',
+                    return_value=[ultra_laser]):
+                with self.assertRaisesRegex(TypeError, name):
+                    parser_classes.__wrapped__()
+
+    def test_a_map_says_which_names_end_in_a_hosts(self):
+        hosts = SoSHostnameMap()
+        hosts.add_domain('ellingson.com')
+        for name in ('backup.ellingson.com', 'zerocool.ellingson.com',
+                     'web-1.ellingson.com', 'proxy.ellingson.com'):
+            hosts.get(name)
+        for name, named in (
+                ('zerocool', True), ('web-1', True),
+                ('zerocool.ellingson.com', True), ('ellingson.com', True),
+                # after a '.', '-' or '_', where the short name is replaced
+                ('ip-zerocool', True), ('x_zerocool', True),
+                ('mirror.zerocool', True),
+                # a common word, replaced only beside more of the name
+                ('backup', False), ('proxy', False),
+                ('proxy.ellingson.com', True),
+                ('acidburn', False), ('libfoo.so', False), ('com', False),
+                ('zerocool-1', False)):
+            with self.subTest(name=name):
+                self.assertEqual(hosts.names_host(name), named)
+        # a common word given as a keyword is replaced wherever it stands
+        hosts.heed_keywords({'proxy'})
+        self.assertTrue(hosts.names_host('proxy'))
+        addresses = SoSIPMap()
+        addresses.get('10.20.30.40')
+        self.assertFalse(addresses.names_host('10.20.30.40'))
+        keywords = SoSKeywordMap()
+        keywords.get('secretbox')
+        self.assertFalse(keywords.names_host('secretbox'))
+        self.assertEqual(
+            [cls.obfuscated_everywhere for cls in (
+                SoSHostnameMap, SoSIPMap, SoSIPv6Map, SoSMacMap,
+                SoSKeywordMap, SoSUsernameMap)],
+            [False, False, False, False, True, False])
+
+    def test_a_map_reviews_its_own_options(self):
+        opts = mock.Mock(domains=['.ellingson.com', 'ellingson', 'lan',
+                                  'office'],
+                         keywords=['davinci'], disable_parsers=[])
+        self.assertEqual(SoSKeywordMap.review_options(opts), [])
+        green_book = SoSHostnameMap.review_options(opts)
+        self.assertEqual(opts.domains, ['ellingson.com', 'ellingson', 'lan',
+                                        'office'])
+        self.assertEqual(opts.keywords, ['davinci', 'ellingson'])
+        self.assertEqual(green_book, [
+            "Domains of one label kept as written, as words a report also "
+            "writes, and only the names under them obfuscated: office",
+            "Domains of one label, also obfuscated as keywords wherever "
+            "they stand: ellingson"])
+        for bad in ('ellingson..com', 'io'):
+            with self.subTest(domain=bad), self.assertRaises(Exception):
+                SoSHostnameMap.review_options(mock.Mock(
+                    domains=[bad], keywords=[], disable_parsers=[]))
 
     def test_only_a_map_that_keeps_names_takes_them(self):
         users = SoSUsernameMap()
@@ -1135,7 +1297,9 @@ class MapHookTests(unittest.TestCase):
                 words = parser_cls({})
                 words.mapping.add('davinci')
                 words.generate_item_regexes()
-                context = mock.Mock(parsers=[words, SoSHostnameParser({})])
+                parsers = [words, SoSHostnameParser({})]
+                context = mock.Mock(parsers=parsers, run_pass=shared_pass(
+                    p.mapping for p in parsers))
                 self.assertEqual(RunContext.owner_name(context, 'davinci'),
                                  written)
 
@@ -1200,6 +1364,14 @@ class MapRuleTests(unittest.TestCase):
 
         class TokenParser(SerialParser):
             map_class = TokenMap
+
+        # the map that does not look items up by token finds none
+        for cls, found in ((_CountingMap, []), (TokenMap, ['sn-7g4k2q9x'])):
+            serials = cls()
+            serials.get('SN-7G4K2Q9X')
+            self.assertEqual([item for item, _ in
+                              serials.get_matched_items('x SN-7G4K2Q9X')],
+                             found)
 
         class PatternMap(_CountingMap):
             compile_regexes = False
@@ -1280,7 +1452,7 @@ class MapRuleTests(unittest.TestCase):
                      ['obfuscateddomain1.com', 'obfuscateddomain0.com']):
             with self.subTest(real=real):
                 names = SoSHostnameMap()
-                with names.values_as_real(True):
+                with names.run_pass.values_as_real(True):
                     names.reserve(real)
                     for domain in real:
                         names.add_domain(domain)
@@ -1294,7 +1466,7 @@ class MapRuleTests(unittest.TestCase):
         # as a round reserves the name it finds, the domain the name makes a
         # key of with it
         names = SoSHostnameMap()
-        with names.values_as_real(True):
+        with names.run_pass.values_as_real(True):
             names.reserve(['host0.obfuscateddomain0.com'])
             virus = names.add('host0.obfuscateddomain0.com')
         self.assertNotIn('obfuscateddomain0.com', virus)
@@ -1303,7 +1475,7 @@ class MapRuleTests(unittest.TestCase):
         # where a known domain's value under another top-level domain is a
         # real one, the domain is left as written, and stored with none
         names = SoSHostnameMap()
-        with names.values_as_real(True):
+        with names.run_pass.values_as_real(True):
             names.add_domain('ellingson.com')
             names.reserve(['obfuscateddomain0.net'])
             names.add_domain('ellingson.net')
@@ -1337,20 +1509,20 @@ class ValueEqualItemTests(unittest.TestCase):
 
     @staticmethod
     def _frozen(parser, line, real):
-        parser.mapping.values_real = real
-        parser.mapping.freeze()
+        parser.mapping.run_pass.values_real = real
+        parser.mapping.run_pass.freeze()
         try:
             return (parser.parse_line(line, LineTokens(line))[0],
                     dict(parser.mapping.misses))
         finally:
-            parser.mapping.thaw()
+            _thaw(parser.mapping)
 
     def test_an_address_equal_to_a_value_gets_its_own(self):
         for parser, real in ((SoSIPParser(config={}), '10.0.0.1'),
                              (SoSIPv6Parser(config={}), '2001:db8:1::5'),
                              (SoSMacParser(config={}), '52:54:00:12:34:56')):
             with self.subTest(parser=parser.name):
-                with parser.mapping.values_as_real():
+                with parser.mapping.run_pass.values_as_real():
                     fake = parser.mapping.get(real)
                     own = parser.mapping.get(fake)
                 self.assertNotIn(own, (real, fake))
@@ -1363,8 +1535,8 @@ class ValueEqualItemTests(unittest.TestCase):
     def test_a_value_in_another_form_is_left_only_where_cleaned(self):
         ip_parser = SoSIPParser(config={})
         mac_parser = SoSMacParser(config={})
-        with ip_parser.mapping.values_as_real(), \
-                mac_parser.mapping.values_as_real():
+        with ip_parser.mapping.run_pass.values_as_real(), \
+                mac_parser.mapping.run_pass.values_as_real():
             fake = ip_parser.mapping.get('10.0.0.1')
             own = ip_parser.mapping.get(fake)
             fake_mac = mac_parser.mapping.get('52:54:00:12:34:56')
@@ -1410,17 +1582,17 @@ class ValueEqualItemTests(unittest.TestCase):
         for kind, texts in shaped.items():
             with self.subTest(kind=kind.__name__):
                 mapping = kind()
-                with mapping.values_as_real(True):
+                with mapping.run_pass.values_as_real(True):
                     for item in texts + real:
                         self.assertFalse(mapping.taken_as_fake(item), item)
-                self.assertEqual(mapping.take_shaped(), set())
-                with mapping.values_as_real(False):
+                self.assertEqual(_take_shaped(mapping), set())
+                with mapping.run_pass.values_as_real(False):
                     for item in texts:
                         self.assertTrue(mapping.taken_as_fake(item), item)
                     for item in real:
                         self.assertFalse(mapping.taken_as_fake(item), item)
-                self.assertEqual(mapping.take_shaped(), set(texts))
-                self.assertEqual(mapping.take_shaped(), set())
+                self.assertEqual(_take_shaped(mapping), set(texts))
+                self.assertEqual(_take_shaped(mapping), set())
                 self.assertEqual(len(mapping.dataset), 0)
         # an address has no shape of its own
         self.assertFalse(SoSIPMap().value_shaped('100.0.0.1'))
@@ -1429,14 +1601,14 @@ class ValueEqualItemTests(unittest.TestCase):
         ip_map = SoSIPMap()
         fake = ip_map.get('10.0.0.1')
         # a map no pass has told takes nothing for a value
-        self.assertIsNone(ip_map.values_real)
+        self.assertIsNone(ip_map.run_pass.values_real)
         self.assertEqual(ip_map.candidate(fake), fake)
         self.assertFalse(ip_map.ignore_item(fake))
-        ip_map.values_real = False
+        ip_map.run_pass.values_real = False
         self.assertIsNone(ip_map.candidate(fake))
         self.assertEqual(ip_map.get(fake), fake)
         self.assertNotIn(fake, ip_map.dataset)
-        ip_map.values_real = True
+        ip_map.run_pass.values_real = True
         self.assertEqual(ip_map.candidate(fake), fake)
 
     def test_a_short_name_equal_to_a_value_is_looked_for_after_a_load(self):
@@ -1457,16 +1629,157 @@ class ValueEqualItemTests(unittest.TestCase):
         self.assertEqual(self._frozen(loaded, line, False),
                          (f"{fake} {short}", {}))
 
-    def test_the_spans_written_move_with_each_value(self):
-        for written, applied, moved in (
-                ([(5, 14)], [(0, 3, 'XXXXX')], [(0, 5), (7, 16)]),
-                # a value over the end of one written before joins it
-                ([(5, 14)], [(10, 20, 'YY')], [(5, 12)]),
-                ([(5, 14)], [(3, 20, 'Z')], [(3, 4)]),
-                ([(5, 14)], [(14, 16, 'QQQ')], [(5, 17)]),
-                ([], [(1, 2, 'aa'), (4, 6, 'b')], [(1, 3), (5, 6)])):
-            with self.subTest(written=written, applied=applied):
-                self.assertEqual(_moved_spans(written, applied), moved)
+    def test_the_first_claim_on_a_span_of_the_line_stands(self):
+        claims = LineClaims('aa bb cc dd')
+        # of two found at once that overlap, the first, or the shorter
+        self.assertEqual(claims.claim(
+            [(6, 8, 'Z'), (3, 8, 'YYY'), (3, 5, 'XX')], 'one'), 2)
+        self.assertFalse(claims.free(4, 7))
+        self.assertTrue(claims.free(5, 6))
+        # a later claim on any of a span claimed before is refused
+        self.assertEqual(claims.claim([(0, 4, 'Q'), (9, 11, 'W')], 'two'),
+                         1)
+        self.assertEqual(claims.ending_at(8), (6, 8, 'Z', 'one', 8))
+        self.assertIsNone(claims.ending_at(7))
+        self.assertEqual(claims.text(), 'aa XX Z W')
+        feet_stomping = LineClaims('aa')
+        self.assertTrue(feet_stomping.free(0, 2))
+        self.assertEqual(feet_stomping.text(), 'aa')
+
+    def test_claims_given_in_order_are_read_as_they_come(self):
+        line = 'ab ' * 5000
+        claims = LineClaims(line)
+        # as a pattern's matches come, more than text() joins at once
+        self.assertEqual(claims.claim(
+            ((at, at + 2, 'XY') for at in range(3, len(line), 3)), 'one',
+            ordered=True), 4999)
+        self.assertEqual(claims.text(), 'ab ' + 'XY ' * 4999)
+        # one out of order is claimed after the rest, where it is free
+        claims = LineClaims('aa bb cc dd')
+        self.assertEqual(claims.claim(
+            iter([(3, 5, 'B'), (0, 2, 'A'), (6, 8, 'C'), (4, 7, 'D')]),
+            'one', ordered=True), 3)
+        self.assertEqual(claims.text(), 'A B C dd')
+        # and a later stage's claims fall in among the earlier ones
+        self.assertEqual(claims.claim([(9, 10, 'E'), (2, 3, '_')], 'two'),
+                         2)
+        self.assertEqual(claims.text(), 'A_B C Ed')
+        self.assertEqual(claims.ending_at(3), (2, 3, '_', 'two', 3))
+        # many fall in among them as a few do, each in its place
+        line = 'a b ' * 40
+        for every in (1, 13):
+            with self.subTest(every=every):
+                claims = LineClaims(line)
+                claims.claim([(at, at + 1, 'A')
+                              for at in range(0, len(line), 4)], 'one')
+                self.assertEqual(claims.claim(
+                    [(at, at + 1, 'B')
+                     for at in range(2, len(line), 4 * every)], 'two'),
+                    len(range(0, 40, every)))
+                self.assertEqual(claims.text(), ''.join(
+                    'A B ' if i % every == 0 else 'A b ' for i in range(40)))
+                self.assertEqual(claims.ending_at(159),
+                                 (158, 159, 'B', 'two', 159))
+
+    def test_a_longer_claim_takes_the_place_only_of_those_that_give_way(
+            self):
+        def gives_way(owner):
+            return owner == 'word'
+
+        survival_trait = 'cereal_killer cereal'
+        for earlier, later, cleaned, count in (
+                # a word it holds whole gives way
+                ([(0, 6, 'W')], [(0, 13, 'U')], 'U cereal', 0),
+                ([(0, 6, 'W'), (14, 20, 'W')], [(0, 13, 'U')], 'U W', 0),
+                # not one of an owner that does not, nor beside one, nor
+                # one it holds only part of, nor one as long
+                ([(0, 6, 'H')], [(0, 13, 'U')], 'H_killer cereal', 0),
+                ([(0, 6, 'W'), (7, 13, 'H')], [(0, 13, 'U')],
+                 'W_H cereal', 0),
+                ([(0, 6, 'W')], [(3, 13, 'U')], 'W_killer cereal', 0),
+                ([(14, 20, 'W')], [(14, 20, 'U')], 'cereal_killer W', 0),
+                # and what is free is claimed as by claim()
+                ([], [(0, 13, 'U'), (6, 20, 'X')], 'U cereal', 1)):
+            claims = LineClaims(survival_trait)
+            for start, end, value in earlier:
+                claims.claim([(start, end, value)],
+                             'word' if value == 'W' else value)
+            with self.subTest(earlier=earlier, later=later):
+                self.assertEqual(
+                    claims.claim_over(later, 'user', gives_way), count)
+                self.assertEqual(claims.text(), cleaned)
+
+    def test_a_later_claim_may_cut_a_claims_open_tail(self):
+        devil_book = 'gibson.ELLINGSON x'
+        for later, cleaned in (
+                ([], 'host0.ellingson x'),
+                ([(7, 16, 'obfuscatedword0')], 'host0.obfuscatedword0 x'),
+                ([(6, 7, '_'), (8, 10, 'II')], 'host0_eIIingson x'),
+                ([(5, 8, 'no')], 'host0.ellingson x'),
+                # and from there past its end
+                ([(7, 18, 'U')], 'host0.U')):
+            with self.subTest(later=later):
+                claims = LineClaims(devil_book)
+                # the value's tail, '.ellingson', is the text's
+                claims.claim([(0, 16, 'host0.ellingson', 6)], 'hosts')
+                claims.claim(later, 'words')
+                self.assertEqual(claims.text(), cleaned)
+
+    def test_a_claim_from_an_open_tail_past_its_end_cuts_it(self):
+        def gives_way(owner):
+            return owner == 'word'
+
+        kernel_panic = 'ellingson.com.cereal_killer'
+        domain = 'obfuscateddomain0.com.cereal_'
+        for after, over, cleaned, count in (
+                ([], False, 'obfuscateddomain0.com.U', 1),
+                ([], True, 'obfuscateddomain0.com.U', 1),
+                # not where a claim stands between, but one that gives way
+                # to a claim it holds whole
+                ([(21, 27, 'W', 'word')], False,
+                 'obfuscateddomain0.com.cereal_W', 0),
+                ([(21, 27, 'W', 'word')], True, 'obfuscateddomain0.com.U',
+                 0),
+                ([(21, 27, 'H', 'hosts')], True,
+                 'obfuscateddomain0.com.cereal_H', 0)):
+            claims = LineClaims(kernel_panic)
+            # the value's tail, '.com.cereal_', is the text's
+            claims.claim([(0, 21, domain, 9)], 'hosts')
+            for start, end, value, owner in after:
+                claims.claim([(start, end, value)], owner)
+            later = [(14, 27, 'U')]
+            with self.subTest(after=after, over=over):
+                self.assertEqual(
+                    claims.claim_over(later, 'user', gives_way) if over
+                    else claims.claim(later, 'user'), count)
+                self.assertEqual(claims.text(), cleaned)
+        # a claim cut in the tail leaves the rest of the tail as a piece of
+        # its own, the text as written, which a claim that holds it whole
+        # takes whoever's it is, and does not count; one that does not
+        # hold it whole, or holds a claim that does not give way, does not
+        for tail, cut, later, cleaned in (
+                (21, 'word', (14, 27), 'obfuscateddomain0.com.U'),
+                (27, 'word', (14, 27), 'obfuscateddomain0.com.U'),
+                (27, 'word', (14, 24), 'obfuscateddomain0.com.W_killer'),
+                (21, 'hosts', (14, 27), 'obfuscateddomain0.com.W_killer')):
+            claims = LineClaims(kernel_panic)
+            claims.claim([(0, tail, 'obfuscateddomain0.com.'
+                           + kernel_panic[14:tail], 9)], 'hosts')
+            claims.claim([(14, 20, 'W')], cut)
+            with self.subTest(tail=tail, cut=cut, later=later):
+                self.assertEqual(claims.free_over(*later, gives_way),
+                                 cleaned.endswith('.U'))
+                self.assertEqual(claims.claim_over([(*later, 'U')], 'user',
+                                                   gives_way), 0)
+                self.assertEqual(claims.text(), cleaned)
+        # a claim that runs past the end of the one that would take its
+        # place is not held whole, and stays
+        claims = LineClaims('janet.doe-labs')
+        claims.claim([(6, 14, 'W')], 'word')
+        self.assertFalse(claims.free_over(0, 9, gives_way))
+        self.assertEqual(claims.claim_over([(0, 9, 'U')], 'user', gives_way),
+                         0)
+        self.assertEqual(claims.text(), 'janet.W')
 
 
 class FrozenMapTests(unittest.TestCase):
@@ -1475,19 +1788,19 @@ class FrozenMapTests(unittest.TestCase):
 
     def test_a_frozen_map_is_not_frozen_again(self):
         ip_map = SoSIPMap()
-        ip_map.values_real = True
-        ip_map.freeze()
+        ip_map.run_pass.values_real = True
+        ip_map.run_pass.freeze()
         self.assertEqual(ip_map.get('10.20.30.40'), '10.20.30.40')
         with self.assertRaises(CleanerFatalError):
-            ip_map.freeze()
+            ip_map.run_pass.freeze()
         # the inner caller's thaw() would have ended the outer freeze and
         # dropped its misses
         self.assertEqual(ip_map.get('10.20.30.41'), '10.20.30.41')
-        self.assertEqual(sorted(ip_map.thaw()),
+        self.assertEqual(sorted(_thaw(ip_map)),
                          ['10.20.30.40', '10.20.30.41'])
         self.assertNotIn('10.20.30.40', ip_map.dataset)
-        ip_map.freeze()
-        ip_map.thaw()
+        ip_map.run_pass.freeze()
+        _thaw(ip_map)
 
 
 class MapAllocationTests(unittest.TestCase):
@@ -1502,9 +1815,9 @@ class MapAllocationTests(unittest.TestCase):
     def test_only_a_new_valid_item_is_announced(self):
         ip_map, mac_map = SoSIPMap(), SoSMacMap()
         # as in an archive sos clean cleaned before
-        ip_map.values_real = False
-        ip_map.before_allocate = mock.Mock()
-        mac_map.before_allocate = mock.Mock()
+        ip_map.run_pass.values_real = False
+        ip_map.run_pass.before_allocate = mock.Mock()
+        mac_map.run_pass.before_allocate = mock.Mock()
         for item in ('127.0.0.1', '999.1.1.1', '2.16.840.1'):
             self.assertEqual(ip_map.get(item), item)
             self.assertNotIn(item, ip_map.dataset)
@@ -1512,13 +1825,13 @@ class MapAllocationTests(unittest.TestCase):
                          'ff:ff:ff:ff:ff:ff')
         self.assertEqual(mac_map.add('zz:zz:zz:zz:zz:zz'),
                          'zz:zz:zz:zz:zz:zz')
-        ip_map.before_allocate.assert_not_called()
-        mac_map.before_allocate.assert_not_called()
+        ip_map.run_pass.before_allocate.assert_not_called()
+        mac_map.run_pass.before_allocate.assert_not_called()
         fake = ip_map.get('10.66.6.6')
         # neither the item again nor its obfuscated value is
         self.assertEqual(ip_map.get('10.66.6.6'), fake)
         self.assertEqual(ip_map.get(fake), fake)
-        ip_map.before_allocate.assert_called_once_with()
+        ip_map.run_pass.before_allocate.assert_called_once_with()
 
     def test_fqdn_brings_its_domain_and_short_name(self):
         parser = SoSHostnameParser(
@@ -1545,15 +1858,15 @@ class MapAllocationTests(unittest.TestCase):
 
         def round_opens():
             # as the cleaner's round does, once
-            ours.before_allocate = None
+            ours.run_pass.before_allocate = None
             _fold_in(ours, theirs)
 
-        ours.before_allocate = round_opens
+        ours.run_pass.before_allocate = round_opens
         # the item is new to this run and to the other: it gets a value
         # the other run gave to nothing
         self.assertEqual(ours.get('zerocool'), 'obfuscateduser2')
         self.assertEqual(ours.dataset['acidburn'], 'obfuscateduser0')
-        ours.before_allocate = round_opens
+        ours.run_pass.before_allocate = round_opens
         # the other run takes in what this one committed, and gives an
         # item a value before this run meets it: that value is used
         _fold_in(theirs, ours)
@@ -1568,8 +1881,8 @@ class MapAllocationTests(unittest.TestCase):
         _map = parser.mapping
         # a common word is replaced only as a host the preppers named
         _map.mark_known(['mail'])
-        _map.before_allocate = hook = mock.Mock()
-        _map.miss_context = 'etc/hosts'
+        _map.run_pass.before_allocate = hook = mock.Mock()
+        _map.run_pass.miss_context = 'etc/hosts'
         self.assertEqual(_map.get('zerocool.gibson.example.com'),
                          'host0.obfuscateddomain0.com')
         other = SoSHostnameMap(config=self._domain_section)
@@ -1578,8 +1891,8 @@ class MapAllocationTests(unittest.TestCase):
                          'host1.obfuscateddomain0.com')
         self.assertEqual(_fold_in(_map, other), 2)
         self.assertIs(parser.mapping, _map)
-        self.assertIs(_map.before_allocate, hook)
-        self.assertEqual(_map.miss_context, 'etc/hosts')
+        self.assertIs(_map.run_pass.before_allocate, hook)
+        self.assertEqual(_map.run_pass.miss_context, 'etc/hosts')
         self.assertEqual(
             parser.parse_line('zerocool and mail logged in\n')[0],
             'host0 and host1 logged in\n')

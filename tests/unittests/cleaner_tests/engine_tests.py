@@ -46,8 +46,8 @@ from sos.cleaner.engine.scan import (CERTIFICATE, FAILED, KEEP, SCAN, UNPARSED,
 from sos.cleaner.engine.pipeline import ArchiveRun, archive_worker
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _big_log, _content,
-                                                         _pass_two, _workdir,
-                                                         _write_tree)
+                                                         _pass_two, _thaw,
+                                                         _workdir, _write_tree)
 
 
 class PassOneScanTests(_ArchiveFixture, unittest.TestCase):
@@ -365,7 +365,7 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
             'sos_commands/host/phreak.example.com/nikon': 'quiet\n',
         })
         # pass one finds neither the address nor the directory name
-        with mock.patch.object(SoSIPParser, 'scan_line', return_value=[]), \
+        with mock.patch.object(SoSIPParser, 'scan_items', return_value=[]), \
                 mock.patch.object(ArchiveRun, 'scan_names'), \
                 self.assertLogs('sos', level='DEBUG') as logs:
             cleaner, maps = self._clean_root(workdir, root, jobs=2)
@@ -399,14 +399,14 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         """Clean a fixture in which the IPv4 parser fails on one line of
         var/log/garbage; return the root, the cleaner and the UI log."""
         workdir, root = self._fixture(files or self.FAILING)
-        parse = SoSIPParser.parse_line
+        parse = SoSIPParser.claim_line
 
-        def cookie(parser, line, tokens=None):
-            if 'cookie' in line:
+        def cookie(parser, claims):
+            if 'cookie' in claims.line:
                 raise RuntimeError('hack the planet')
-            return parse(parser, line, tokens)
+            return parse(parser, claims)
 
-        with mock.patch.object(SoSIPParser, 'parse_line', cookie), \
+        with mock.patch.object(SoSIPParser, 'claim_line', cookie), \
                 self.assertLogs('sos_ui', level='WARNING') as logs:
             cleaner, _ = self._clean_root(workdir, root, jobs=2)
         return root, cleaner, logs.output
@@ -640,7 +640,7 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
                 raise PermissionError(1, 'Operation not permitted')
             return remove(path, *args, **kwargs)
 
-        with mock.patch.object(SoSIPParser, 'parse_line',
+        with mock.patch.object(SoSIPParser, 'claim_line',
                                side_effect=RuntimeError('gone')), \
                 mock.patch('sos.cleaner.archives.os.remove', stuck):
             with self.assertRaises(CleanerFatalError) as err:
@@ -650,10 +650,10 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
     def test_a_worker_that_gives_a_value_stops_the_run(self):
         # as a scan that called get() where it means candidate() would: the
         # worker's values would be found as items and given values in turn
-        scan = SoSIPParser.scan_line
+        scan = SoSIPParser.scan_items
 
         def allocating(parser, line):
-            found = scan(parser, line)
+            found = list(scan(parser, line))
             for item, _ in found:
                 parser.mapping.get(item)
             return found
@@ -661,7 +661,7 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         for jobs in (1, 2):
             workdir, root = self._fixture(self.FAILING)
             with self.subTest(jobs=jobs), \
-                    mock.patch.object(SoSIPParser, 'scan_line', allocating), \
+                    mock.patch.object(SoSIPParser, 'scan_items', allocating), \
                     self.assertRaises(CleanerFatalError) as err:
                 self._clean_root(workdir, root, jobs=jobs)
             self.assertIn('sosipmap was asked to give a value in a worker '
@@ -681,7 +681,7 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
                 workdir, root = self._fixture(self.FAILING)
                 with open(join(root, 'var/log/garbage'), 'rb') as f:
                     before = f.read()
-                with mock.patch.object(SoSIPParser, 'parse_line',
+                with mock.patch.object(SoSIPParser, 'claim_line',
                                        side_effect=err), \
                         self.assertLogs('sos_ui', level='INFO') as logs, \
                         self.assertRaises(CleanerFatalError):
@@ -717,14 +717,14 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         # pass two would clean it with no values for what pass one did
         # not record
         workdir, root = self._fixture(self.FAILING)
-        scan = SoSIPParser.scan_line
+        scan = SoSIPParser.scan_items
 
         def cookie(parser, line):
             if 'cookie' in line:
                 raise RuntimeError('hack the planet')
             return scan(parser, line)
 
-        with mock.patch.object(SoSIPParser, 'scan_line', cookie), \
+        with mock.patch.object(SoSIPParser, 'scan_items', cookie), \
                 self.assertLogs('sos_ui', level='WARNING') as logs:
             cleaner, maps = self._clean_root(workdir, root, jobs=2)
         self.assertFalse(os.path.exists(join(root, 'var/log/garbage')))
@@ -737,7 +737,7 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
                          _content(join(root, 'var/log/messages')))
         # a failing system stops the run, and the file is kept
         workdir, root = self._fixture(self.FAILING)
-        with mock.patch.object(SoSIPParser, 'scan_line',
+        with mock.patch.object(SoSIPParser, 'scan_items',
                                side_effect=OSError(errno.ENOSPC, 'full')), \
                 self.assertRaises(CleanerFatalError):
             self._clean_root(workdir, root, jobs=1)
@@ -750,14 +750,14 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         workdir, root = self._fixture(files)
         os.makedirs(join(root, 'etc/ssh'))
         os.symlink('../hosts', join(root, 'etc/ssh/cookie'))
-        name = SoSIPParser.parse_string_for_keys
+        name = SoSIPParser.claim_name
 
-        def cookie(parser, string_data):
-            if 'cookie' in string_data:
+        def cookie(parser, claims):
+            if 'cookie' in claims.line:
                 raise RuntimeError('hack the planet')
-            return name(parser, string_data)
+            return name(parser, claims)
 
-        with mock.patch.object(SoSIPParser, 'parse_string_for_keys',
+        with mock.patch.object(SoSIPParser, 'claim_name',
                                cookie), \
                 self.assertLogs('sos_ui', level='WARNING') as logs:
             cleaner, _ = self._clean_root(workdir, root, jobs=2)
@@ -773,7 +773,7 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         self.assertTrue(any('2 directories or symlinks could not be renamed'
                             in line for line in logs.output), logs.output)
         # what report and collect write their output under is fatal
-        with mock.patch.object(SoSIPParser, 'parse_string_for_keys',
+        with mock.patch.object(SoSIPParser, 'claim_name',
                                cookie), \
                 self.assertRaises(CleanerFatalError):
             cleaner.obfuscate_string('sosreport-cookie')
@@ -786,7 +786,7 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
         os.makedirs(os.path.dirname(late))
         with open(late, 'w', encoding='utf-8') as f:
             f.write('ran on 10.0.0.1\n')
-        with mock.patch.object(SoSIPParser, 'parse_line',
+        with mock.patch.object(SoSIPParser, 'claim_line',
                                side_effect=RuntimeError('gone')), \
                 self.assertLogs('sos_ui', level='WARNING') as logs:
             cleaner.obfuscate_file(late)
@@ -994,10 +994,10 @@ class FileEngineTests(unittest.TestCase):
                 finally:
                     self.quiet = was
 
-            def parse_line(self, line, tokens=None):
+            def claim_line(self, claims):
                 if self.quiet:
-                    return line, 0
-                return super().parse_line(line, tokens)
+                    return 0
+                return super().claim_line(claims)
 
         root = _workdir(self)
         os.makedirs(join(root, 'var', 'log'))
@@ -1070,6 +1070,39 @@ class FileEngineTests(unittest.TestCase):
         # no parser at all is a choice a run can make
         engine.parsers = []
         self.assertEqual(engine.classify_file(log_path).action, UNPARSED)
+
+    def test_a_worker_is_told_of_a_file_as_it_reads_it(self):
+        # so that the progress line moves while one large file is worked
+        root = _workdir(self)
+        log_path = join(root, 'peers.log')
+        text = ''.join(f"peer 10.20.30.{n} up\n" for n in range(1, 21))
+        with open(log_path, 'w', encoding='utf-8') as log:
+            log.write(text)
+        archive = mock.Mock(extracted_path=root)
+        archive.fit_name_max.side_effect = lambda name: name
+        archive.should_skip_file.return_value = False
+        archive.should_remove_file.return_value = False
+        archive.is_packed_dir_tarball.return_value = False
+        engine = FileEngine(archive, False, 'obfuscate')
+        parser = SoSIPParser(config={})
+        engine.parsers = [parser]
+        counted = []
+        engine.progress = counted.append
+        result = ScanResult()
+        with mock.patch('sos.cleaner.engine.PROGRESS_STEP', 100):
+            engine.scan_arc_file(log_path, result)
+            scanned = list(counted)
+            for item in result.items['ip_map']:
+                parser.mapping.get(item)
+            engine.file_actions = result.files
+            del counted[:]
+            with _pass_two(self, parser):
+                engine.obfuscate_arc_file(log_path)
+        self.assertNotIn('10.20.30.1 ', _content(log_path))
+        for told in (scanned, counted):
+            self.assertGreater(len(told), 1)
+            self.assertTrue(all(count >= 100 for count in told), told)
+            self.assertLessEqual(sum(told), len(text))
 
 
 class NameFormTests(_ArchiveFixture, unittest.TestCase):
@@ -1389,15 +1422,14 @@ class SplitFileTests(_ArchiveFixture, unittest.TestCase):
         workdir, root = self._tree(odd_line=self.LINES // 2 + 1)
         scan_lines = FileEngine._scan_lines
 
-        def failing(lines, parsers, rel_name, result):
+        def failing(engine, lines, parsers, rel_name, result):
             lines = list(lines)
             if any('davinci' in line for line in lines):
                 raise RuntimeError('garbage')
-            return scan_lines(lines, parsers, rel_name, result)
+            return scan_lines(engine, lines, parsers, rel_name, result)
 
         runs = []
-        with mock.patch.object(FileEngine, '_scan_lines',
-                               staticmethod(failing)):
+        with mock.patch.object(FileEngine, '_scan_lines', failing):
             for limit in (None, 2048):
                 cleaner, copy, plans = self._clean(workdir, root, limit)
                 runs.append(self._written(cleaner, copy))
@@ -1435,8 +1467,9 @@ class SplitFileTests(_ArchiveFixture, unittest.TestCase):
                 engine, parts = self._parts(workdir, root)
                 self.addCleanup(
                     lambda parsers=engine.parsers: [
-                        p.mapping.thaw() for p in parsers])
-                pool = mock.Mock(archive=engine.archive, task='obfuscate')
+                        _thaw(p.mapping) for p in parsers])
+                pool = mock.Mock(archive=engine.archive, task='obfuscate',
+                                 root=None)
                 # the first part is written, then the worker is stopped
                 pool.next_file.side_effect = [(parts[0], 1), stop]
                 with contextlib.ExitStack() as stack:
@@ -1545,3 +1578,32 @@ class SplitFileTests(_ArchiveFixture, unittest.TestCase):
             result.join_parts()
             self.assertEqual(result.files['f'].action, FAILED)
             self.assertNotIn('ip_map', result.items)
+
+    def test_noted_items_keep_their_least_position_and_every_name(self):
+        first, second = ScanResult(), ScanResult()
+        first.note('ip_map', '81.169.9.12', ('f', 3, 0), 'jumpbox')
+        second.note('ip_map', '81.169.9.12', ('e', 1, 4), 'libfoo.so')
+        second.note('ip_map', '81.169.9.12', ('g', 1, 0), 'jumpbox')
+        for workers in ((first, second), (second, first)):
+            with self.subTest(first=workers[0] is first):
+                result = ScanResult()
+                for worker in workers:
+                    result.merge(worker)
+                self.assertEqual(result.noted, {'ip_map': {'81.169.9.12': [
+                    ('e', 1, 4), {'jumpbox', 'libfoo.so'}]}})
+                # apart from the items, which the round's steps take
+                self.assertEqual(result.items, {})
+        node = ScanResult()
+        node.merge(first, source=2)
+        self.assertEqual(node.noted['ip_map']['81.169.9.12'][0],
+                         (2, 'f', 3, 0))
+        # in a file cut in parts, at the line of the file
+        parts = [FilePart('f', 'f', index, 2, 0, 0,
+                          FileAction(SCAN, ('ip_map',)))
+                 for index in range(2)]
+        cut = ScanResult()
+        cut.add_part(parts[1], 'f', 4, second)
+        cut.add_part(parts[0], 'f', 10, ScanResult())
+        cut.join_parts()
+        self.assertEqual(cut.noted['ip_map']['81.169.9.12'][0],
+                         ('e', 11, 4))

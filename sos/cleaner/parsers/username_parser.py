@@ -23,6 +23,7 @@ class SoSUsernameParser(SoSCleanerParser):
     """
 
     name = 'Username Parser'
+    priority = 60
     map_file_key = 'username_map'
     map_class = SoSUsernameMap
     cleans_owner_names = True

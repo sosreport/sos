@@ -38,7 +38,7 @@ def plugin_names(archive):
     lists them and as the directories right under sos_commands/ are named,
     for those whose commands wrote there, with the words of each name of
     more than three characters, cut at '_' and '-': the words the hostname
-    map keeps, see ``SoSHostnameMap.leave_plugin_words()``.
+    map keeps, see ``SoSHostnameMap.leave_report_words()``.
     """
     names = {path.split('/')[1]
              for path in archive.glob_files('sos_commands/*/*')}

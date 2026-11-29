@@ -9,7 +9,10 @@
 import random
 import re
 import unittest
+from unittest import mock
 
+from sos.cleaner.finders.reversed_domains import ReversedDomains
+from sos.cleaner.finders.underscore_names import UnderscoreNames
 from sos.cleaner.mapfile import FORMAT
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser
@@ -20,10 +23,12 @@ from sos.cleaner.parsers.username_parser import SoSUsernameParser
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings import LineTokens
+from sos.cleaner.parsers.claims import LineClaims
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _clean_in_place,
                                                          _fold_in, _frozen,
-                                                         _pass_two, _workdir)
+                                                         _pass_two, _thaw,
+                                                         _workdir)
 
 
 class CleanerParserTests(unittest.TestCase):
@@ -60,7 +65,7 @@ class CleanerParserTests(unittest.TestCase):
 
     def test_parser_skips_known_values(self):
         # as in an archive sos clean cleaned before
-        self.ip_parser.mapping.values_real = False
+        self.ip_parser.mapping.run_pass.values_real = False
         fake = self.ip_parser.mapping.add('10.73.3.1')
         line = f'addr {fake} up'
         _test, _count = self.ip_parser.parse_line(line)
@@ -186,7 +191,7 @@ class CleanerParserTests(unittest.TestCase):
         mapping.add_domain('ellingson.net')
         for item in ('dc01.ellingson.net', 'dc01'):
             mapping.get(item)
-        mapping.freeze()
+        mapping.run_pass.freeze()
         self.host_parser.prepare_lookups()
         for line in ('2a02:c7f:77:20::dc01 up\n',
                      'client 2a02:c7f:77:20::dc01#53 query\n',
@@ -524,14 +529,14 @@ class MatchSubstitutionTests(unittest.TestCase):
                         self.assertNotIn(item.split('/')[0], cleaned)
                     self.assertEqual(cleaned.count('-'), line.count('-'))
                     # pass two finds them all with the map frozen
-                    parser.mapping.freeze()
+                    parser.mapping.run_pass.freeze()
                     self.assertEqual(parser.parse_line(line)[0], cleaned)
-                    self.assertEqual(parser.mapping.thaw(), {})
+                    self.assertEqual(_thaw(parser.mapping), {})
 
     def test_an_ipv6_key_after_a_hyphen_is_replaced(self):
         parser = SoSIPv6Parser(config={})
         fake = parser.mapping.get('2001:db8::9')
-        parser.mapping.freeze()
+        parser.mapping.run_pass.freeze()
         # the first address of the range is not one the map holds
         self.assertEqual(parser.parse_line('fe80::1-2001:db8::9')[0],
                          f'fe80::1-{fake}')
@@ -680,6 +685,38 @@ class MatchSubstitutionTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual([item for item, _ in parser.scan_line(line)],
                                  [line.split()[1]])
+
+    def test_what_names_a_version_reads_the_same_backwards(self):
+        parser = SoSIPParser(config={})
+
+        def forwards(line, at):
+            return parser._version_before.search(
+                line, max(0, at - 64), at) is not None
+
+        # a word cut by the first of the 64 characters, one that fills
+        # them, and a '$' before a line's end
+        for line, at, named in (('x' + 'version:' + ' ' * 56, 65, False),
+                                (' version:' + ' ' * 56, 65, True),
+                                ('version:' + ' ' * 56, 64, True),
+                                ('x' * 60 + 'FWVersion(', 70, True),
+                                ('edge-fw ' + ' ' * 57, 65, False),
+                                ('v\n', 2, True), ('x', 0, False)):
+            with self.subTest(line=line, at=at):
+                self.assertEqual(forwards(line, at), named)
+                self.assertEqual(parser._version_named(line, at), named)
+        trash = ('version', 'VerSion', 'driver', 'firmware', 'revision',
+                 'rev', 'ver', 'fw', 'MFW', 'storm', 'version(', '/pkg',
+                 'v', 'V', '"', "'", ' ', '\t', '\n', ':', '=', '(', '/',
+                 '-', '.', '_', '0', 'x', '\xe9', '\u017f', '\u212a')
+        dice = random.Random(2600)
+        for _ in range(400):
+            words = [dice.choice(trash) for _ in range(dice.randint(1, 12))]
+            words.insert(dice.randrange(len(words) + 1),
+                         dice.choice('x ') * dice.randint(0, 70))
+            line = ''.join(words)
+            for at in range(len(line) + 1):
+                self.assertEqual(parser._version_named(line, at),
+                                 forwards(line, at), (line, at))
 
     def test_a_netmask_and_a_network_of_under_8_bits_are_kept(self):
         parser = SoSIPParser(config={})
@@ -926,6 +963,24 @@ class TokenIndexTests(unittest.TestCase):
             self.assertEqual(LineTokens(line).get(splitter), tokens,
                              repr(line))
 
+    def test_a_long_lines_tokens_are_those_of_the_line_whole(self):
+        # a long line's tokens are split from pieces of it, which give
+        # those the line gives whole, under each splitter
+        splitters = (SoSHostnameMap._token_split_re,
+                     SoSHostnameMap._token_split_re_strict)
+        razor = random.Random(1989)
+        alphabet = 'ab9 ,"\t%2F#01\x1b[;m\\n-_.\u00e9\udc80'
+        for _ in range(2000):
+            line = ''.join(razor.choices(alphabet, k=razor.randint(0, 60)))
+            whole = LineTokens(line)
+            wanted = [whole.get(splitter) for splitter in splitters]
+            for size in (1, 3, 8):
+                with mock.patch('sos.cleaner.mappings._PIECE', size):
+                    tokens = LineTokens(line)
+                    self.assertEqual(
+                        [tokens.get(splitter) for splitter in splitters],
+                        wanted, repr((line, size)))
+
     def _fleet(self):
         """A map with more hosts under one first word than are looked
         for one by one, of several lengths, and a few under others"""
@@ -968,7 +1023,7 @@ class TokenIndexTests(unittest.TestCase):
             self.assertFalse(_map._index_complex)
             self.assertIn('ad-min', self._substituted(_map, 'x%41ad-min'))
 
-    def test_shared_tokens_give_the_same_line(self):
+    def test_shared_claims_give_the_same_line(self):
         parsers = [SoSHostnameParser({}), SoSKeywordParser({}),
                    SoSUsernameParser({})]
         hosts, words, users = (p.mapping for p in parsers)
@@ -982,21 +1037,124 @@ class TokenIndexTests(unittest.TestCase):
         for line in ('crash-override.example.com runs crash-override',
                      'db-myhost.example.com acid-burn pump-up the-jam',
                      'ACID-BURN on crash-override:22', 'nothing'):
-            alone = shared = line
-            tokens = LineTokens(line)
+            alone = line
+            claims = LineClaims(line, LineTokens(line))
             for p in parsers:
                 alone = p.parse_line(alone)[0]
-                shared = p.parse_line(shared, tokens)[0]
+                p.claim_line(claims)
+            shared = claims.text()
             self.assertEqual(shared, alone)
             self.assertNotIn('crash-override', shared.lower())
             self.assertNotIn('acid-burn', shared.lower())
+
+    def test_a_stage_that_finds_nothing_claims_nothing(self):
+        # a stage's items may come one by one, and none may come: the
+        # claims are then never asked, which is most stages on most lines
+        parsers = [SoSHostnameParser({}), SoSKeywordParser({}),
+                   SoSUsernameParser({}), SoSIPParser({}), SoSMacParser({}),
+                   SoSIPv6Parser({})]
+        parsers[0].mapping.add('example.com')
+        parsers[0].parse_line('crash-override.example.com')
+        parsers[1].mapping.add('the-jam')
+        for p in parsers:
+            p.generate_item_regexes()
+        for line, jam_is_pumping in (
+                ('nothing to see in 10.0 or 1.2.3', False),
+                ('crash-override up', True),
+                ('the-jam at 10.0.0.1', True)):
+            with self.subTest(line=line), \
+                    mock.patch.object(
+                        LineClaims, 'claim', autospec=True,
+                        side_effect=LineClaims.claim) as claim, \
+                    mock.patch.object(
+                        LineClaims, 'claim_over', autospec=True,
+                        side_effect=LineClaims.claim_over) as over:
+                claims = LineClaims(line, LineTokens(line))
+                for p in parsers:
+                    p.claim_line(claims)
+                self.assertEqual(claim.called or over.called, jam_is_pumping)
+
+    def test_an_address_after_a_known_short_name_is_replaced(self):
+        hosts = SoSHostnameParser({})
+        hosts.mapping.add('example.com')
+        _frozen(self, hosts, 'web-1.example.com')
+        ips = _frozen(self, SoSIPParser({}), 'inet 10.20.30.71/24')
+        name = hosts.mapping.known('web-1')
+        address = ips.mapping.known('10.20.30.71')
+        self.assertIsNotNone(name)
+        # the address stands after a dot that follows a digit, where the
+        # name as read is no label the address is looked up after
+        for line, cleaned in (
+                ('peer web-1.10.20.30.71 up', f"peer {name}.{address} up"),
+                ('web-1.10.20.30.71.data', f"{name}.{address}.data"),
+                ('pkg-1.10.20.30.71', 'pkg-1.10.20.30.71')):
+            with self.subTest(line=line):
+                claims = LineClaims(line, LineTokens(line))
+                for parser in (hosts, ips):
+                    parser.claim_line(claims)
+                self.assertEqual(claims.text(), cleaned)
+
+    def test_an_address_after_a_name_is_noted_unless_a_version(self):
+        ips = SoSIPParser({})
+        for line, noted in (
+                ('remote/jumpbox.81.169.9.12.log',
+                 [('81.169.9.12', 15, 'jumpbox')]),
+                ('remote/Jumpbox.Ellingson.com.81.169.9.13.log',
+                 [('81.169.9.13', 29, 'jumpbox.ellingson.com')]),
+                ('peer web-1.10.20.30.71:514', [('10.20.30.71', 11, 'web-1')]),
+                ('libibverbs.so.1.12.34.0',
+                 [('1.12.34.0', 14, 'libibverbs.so')]),
+                # the tail of a longer run of numbers, an OID's or a
+                # reversed address
+                ('a.1.2.3.4.5', []), ('1.2.3.4.5.6.7.8', []),
+                ('jumpbox.12.2.0.1.0', []), ('x.4.3.2.1.in-addr.arpa', []),
+                # written as a version, before the name too
+                ('jumpbox.5.14.0.1-rc1', []), ('jumpbox.1.7.0.0-k', []),
+                ('firmware-version: jumpbox.5.14.0.1', []),
+                ('"Version" : "jumpbox.1.0.0.12"', []),
+                ('iwl1000-firmware-1:jumpbox.39.31.5.1-119.fc34', [])):
+            with self.subTest(line=line):
+                self.assertEqual(list(ips.scan_noted(line)), noted)
+                # none is an item of the round
+                self.assertEqual(ips.scan_line(line), [])
+        # an address a line names alone is
+        line = 'peer 81.169.9.12 jumpbox.81.169.9.14'
+        self.assertEqual(ips.scan_line(line), [('81.169.9.12', 5)])
+        self.assertEqual(list(ips.scan_noted(line)),
+                         [('81.169.9.14', 25, 'jumpbox')])
+        # nor in a file the parser skips, as pass two cleans it
+        with ips.looking_up_only():
+            self.assertEqual(list(ips.scan_noted('jumpbox.81.169.9.12')), [])
+
+    def test_an_address_after_a_host_name_the_round_missed_is_a_miss(self):
+        hosts = SoSHostnameParser({})
+        hosts.mapping.add('ellingson.com')
+        _frozen(self, hosts, 'jumpbox.ellingson.com proxy.ellingson.com')
+        ips = _frozen(self, SoSIPParser({}), 'inet 10.20.30.71/24')
+        for line, missed in (
+                ('remote/jumpbox.81.169.9.12.log', True),
+                # in the open tail of the full name's value
+                ('remote/jumpbox.ellingson.com.81.169.9.12.log', True),
+                ('remote/jumpbox.10.20.30.71.log', False),
+                ('proxy.81.169.9.12', False),
+                # HeldWords replaces the held name, which is no host's here
+                ('proxy.ellingson.com is proxy.81.169.9.12', False),
+                ('jumpbox.5.14.0.1-rc1', False),
+                ('libfoo.so.81.169.9.12', False)):
+            with self.subTest(line=line):
+                claims = LineClaims(line, LineTokens(line))
+                for parser in (hosts, ips):
+                    parser.claim_line(claims)
+                self.assertEqual(dict(ips.mapping.misses),
+                                 {'81.169.9.12': ''} if missed else {})
+                ips.mapping.misses.clear()
 
 
 class StrictTokenisationTests(unittest.TestCase):
     """Tests for the --strict-tokenisation feature.
 
-    Covers the split regex, word-boundary regex, hostname-map
-    compiled_search, and end-to-end parser behaviour.
+    Covers the split regex, word-boundary regex, hostname-map token
+    lookup, and end-to-end parser behaviour.
     """
 
     def setUp(self):
@@ -1279,13 +1437,13 @@ class KnownItemSubstitutionTests(unittest.TestCase):
         parser = self._parser({'gibson': 'razor', 'razor': 'blade'})
         # in a report sos clean has not cleaned, 'razor' as it stands is a
         # real item: only the value written where 'gibson' stood is not
-        parser.mapping.values_real = True
+        parser.mapping.run_pass.values_real = True
         self.assertEqual(parser.parse_line('gibson and razor')[0],
                          'razor and blade')
         self.assertEqual(parser.parse_string_for_keys('gibson_razor.log'),
                          'razor_blade.log')
         # in one it has, 'razor' is taken for the value it equals
-        parser.mapping.values_real = False
+        parser.mapping.run_pass.values_real = False
         self.assertEqual(parser.parse_line('gibson and razor')[0],
                          'razor and razor')
 
@@ -1383,7 +1541,7 @@ class SkippedFileTests(unittest.TestCase):
                 f"pkg 6.4.7.2 from {parser.mapping.get('10.20.30.40')}")
         self.assertEqual(parser.mapping.misses, {})
         # the same text in a file the parser cleans is a miss
-        parser.mapping.miss_context = 'var/log/messages'
+        parser.mapping.run_pass.miss_context = 'var/log/messages'
         parser.parse_line('peer 6.4.7.2')
         self.assertEqual(parser.mapping.misses,
                          {'6.4.7.2': 'var/log/messages'})
@@ -1475,6 +1633,10 @@ class SkippedFileTests(unittest.TestCase):
                 ('at COM.Ellingson.App', f"at {tld}.{org}.App"),
                 ('at com.ellingson.été',
                  f"at {tld}.{org}.été"),
+                # a joined form and a reversed one that overlap: the
+                # one that starts first stands, and the next is free
+                ('com.ellingson_com.ellingson',
+                 f"{tld}.{org}_{tld}.{org}"),
                 # what is no name the map knows stays, as does the
                 # organization's label in no context of its own
                 ('my-net and example-com and x-com', 'my-net and '
@@ -1509,14 +1671,13 @@ class SkippedFileTests(unittest.TestCase):
             names.add_item(domain, 'domain')
         line = ('at COM.Ellingson0.sub.App, net.com.ellingson1 and '
                 'com.ellingson1-x, org.ellingson0')
-        found = {line[start:end]: value
-                 for start, end, value in names.known_forms(line)}
+        on_the_floor = {
+            line[start:end]: domain
+            for start, end, domain in ReversedDomains(names).find(line)}
         # the longest from where a label starts, in any case
-        self.assertEqual(found, {
-            'COM.Ellingson0.sub': '.'.join(reversed(
-                names.get('sub.ellingson0.com').split('.'))),
-            'com.ellingson1': '.'.join(reversed(
-                names.get('ellingson1.com').split('.')))})
+        self.assertEqual(on_the_floor, {
+            'COM.Ellingson0.sub': 'sub.ellingson0.com',
+            'com.ellingson1': 'ellingson1.com'})
 
     def test_a_domain_with_an_empty_label_starts_no_reversed_domain(self):
         parser = SoSHostnameParser(config={})
@@ -1536,6 +1697,10 @@ class SkippedFileTests(unittest.TestCase):
         for name in ('cereal_01.ellingson.com', 'cereal_01'):
             parser.mapping.add(name)
         line = 'up cereal_01.ellingson.com, as CEREAL_01.ELLINGSON.COM'
+        self.assertEqual([line[start:end] for start, end, _
+                          in UnderscoreNames(parser.mapping).find(line)],
+                         ['cereal_01.ellingson.com',
+                          'CEREAL_01.ELLINGSON.COM'])
         # pass one finds nothing to give a value to
         self.assertEqual(parser.scan_line(line), [])
         _frozen(self, parser)
@@ -1546,6 +1711,53 @@ class SkippedFileTests(unittest.TestCase):
                          [0], 'ssh ip_cereal_01.ellingson.com'.replace(
                              'cereal_01.ellingson.com', fqdn))
         self.assertEqual(parser.mapping.misses, {})
+
+    def test_a_name_right_after_a_name_and_an_underscore_is_found_whole(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add_item('ellingson.com', 'domain')
+        lines = ('iqn.1995-09.com.ellingson_razor-01.corp.ellingson.com',
+                 'blade.ellingson.com_plague.corp.ellingson.com')
+        # the '_' after the first name is where the next one starts, so
+        # pass one finds it from its first label
+        found = [[item for item, _ in parser.scan_line(line)]
+                 for line in lines]
+        self.assertEqual(found, [['razor-01.corp.ellingson.com'],
+                                 ['blade.ellingson.com',
+                                  'plague.corp.ellingson.com']])
+        for item in found[0] + found[1]:
+            parser.mapping.get(item)
+        _frozen(self, parser)
+        mapping = parser.mapping
+        domain = '.'.join(reversed(mapping.get('ellingson.com').split('.')))
+        self.assertEqual(
+            [parser.parse_line(line)[0] for line in lines],
+            [f"iqn.1995-09.{domain}_"
+             f"{mapping.get('razor-01.corp.ellingson.com')}",
+             f"{mapping.get('blade.ellingson.com')}_"
+             f"{mapping.get('plague.corp.ellingson.com')}"])
+        self.assertEqual(mapping.misses, {})
+
+    def test_a_known_name_holding_an_underscore_stays_whole_after_a_name(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add_item('ellingson.com', 'domain')
+        parser.mapping.add_item('lan', 'domain')
+        parser.mapping.add('web.cereal_01.ellingson.com')
+        lines = ('blade.ellingson.com_web.cereal_01.ellingson.com',
+                 'razor.lan_=1')
+        # the name after the '_' is the known one, not one from the '_'
+        # on, and a name right before '_=' is a setting's
+        self.assertEqual([[item for item, _ in parser.scan_line(line)]
+                          for line in lines],
+                         [['blade.ellingson.com'], []])
+        parser.mapping.get('blade.ellingson.com')
+        _frozen(self, parser)
+        mapping = parser.mapping
+        self.assertEqual(
+            [parser.parse_line(line)[0] for line in lines],
+            [f"{mapping.get('blade.ellingson.com')}_"
+             f"{mapping.get('web.cereal_01.ellingson.com')}",
+             'razor.lan_=1'])
+        self.assertEqual(mapping.misses, {})
 
     def test_a_version_is_not_looked_up_as_an_address(self):
         parser = SoSIPParser(config={})

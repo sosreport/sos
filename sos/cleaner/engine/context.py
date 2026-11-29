@@ -20,11 +20,37 @@ from collections import namedtuple
 
 from sos.cleaner.exceptions import CleanerFatalError, error_text
 from sos.cleaner.engine.scan import module_words_in, plugins_in
+from sos.cleaner.mappings import shared_pass
+from sos.cleaner.parsers.claims import LineClaims
 
 
 def cleaner_message(msg, caller=None):
     """``msg`` as the cleaner logs it, tagged with ``caller`` if given."""
     return f"[cleaner{f':{caller}' if caller else ''}] {msg}"
+
+
+def listed(names, shown=10):
+    """``names`` sorted and joined, as the console lists them: the first
+    ``shown`` of them, and how many more there are.
+
+    :rtype:     ``str``
+    """
+    names = sorted(names)
+    said = ', '.join(names[:shown])
+    if len(names) > shown:
+        said += f" and {len(names) - shown} more"
+    return said
+
+
+def keywords_given(parsers):
+    """The items given as keywords to the maps of ``parsers``, in lower
+    case.
+
+    :rtype:     ``set``
+    """
+    return {item.lower() for parser in parsers
+            if parser.mapping.obfuscated_everywhere
+            for item in parser.mapping.dataset}
 
 
 class ArchiveCounts(namedtuple('ArchiveCounts', [
@@ -108,6 +134,10 @@ class RunResults():
         # where a dry run first saw the items it gave values, by the prepper
         # stage or pass one, {key: {item: path}}
         self.proposed = {}
+        # the host and user names left as written for being too short, and
+        # whether they were said, see RunContext.warn_of_short_names()
+        self.short_names = set()
+        self.short_names_said = False
 
     def propose(self, key, item, where):
         """Note, for a dry run, that ``item`` of the map ``key`` was first
@@ -159,6 +189,8 @@ class RunContext():
                 f"so each parser's map needs one of its own")
         self.options = options
         self.parsers = parsers
+        # the step of the run the maps are in, see Pass
+        self.run_pass = shared_pass(p.mapping for p in parsers)
         self.rounds = rounds
         self.children = children
         self.manifest = manifest
@@ -179,24 +211,24 @@ class RunContext():
             parser.mapping.scan_starts()
 
     def leave_plugin_words(self, plugins, paths):
-        """Have each map keep as words the words of the names of the
-        plugins that ran for the archive, or for any report of a collect:
-        ``plugins`` as pass one read them from a report's manifest, and the
-        directories right under sos_commands/ of ``paths``, see
-        ``SoSMap.leave_plugin_words()``. The console and the log say how
-        many names are kept as words, and the console alone which, as the
-        short names are given, see ``Prepping.warn_of_short_names()``: the
-        logs ship in the archive, sos_logs/ui.log too, and a name that is
-        one of a report's host names, though met only under a domain of
-        one label, would stay there as written.
+        """Have each map keep as words the words of the names of the plugins
+        that ran for the archive, or for any report of a collect: ``plugins``
+        as pass one read them from a report's manifest, and the directories
+        right under sos_commands/ of ``paths``, and the words of its kernel
+        modules' names, see ``SoSMap.leave_report_words()``. The console and
+        the log say how many names are kept as words, and the console alone
+        which, as the short names are given, see
+        ``warn_of_short_names()``: the logs ship in the archive,
+        sos_logs/ui.log too, and a name that is one of a report's host names,
+        though met only under a domain of one label, would stay there as
+        written.
         """
         paths = list(paths)
         plugins = set(plugins) | plugins_in(paths)
         modules = module_words_in(paths)
         cereal = set()
         for parser in self.parsers:
-            parser.mapping.leave_module_words(modules)
-            cereal.update(parser.mapping.leave_plugin_words(plugins))
+            cereal.update(parser.mapping.leave_report_words(plugins, modules))
         # a user name or keyword is replaced wherever it stands, see
         # prepare_lookups()
         cereal.difference_update(*self._whole_words().values())
@@ -212,7 +244,49 @@ class RunContext():
         self.log_info(msg)
         if not self.options.quiet:
             print(f"Names kept as words, listed here and in no log: "
-                  f"{', '.join(sorted(cereal))}")
+                  f"{listed(cereal)}")
+
+    def add_short_names(self, added):
+        """Note which keys a round of pass one added are left as written
+        for being too short, see ``SoSMap.too_short()``, as the 'db1' of
+        a 'db1.example.com' that only a log names, for
+        ``warn_of_short_names()``.
+
+        :param added:   The keys the round added, ``{map key: {item:
+                        position}}``, see ``AllocationRounds.allocate()``
+        :type added:    ``dict``
+        """
+        for parser in self.parsers:
+            self.results.short_names.update(
+                item for item in added.get(parser.map_file_key, ())
+                if parser.mapping.too_short(item))
+
+    def warn_of_short_names(self):
+        """Say which names the run met are left as written for being too
+        short, once every pass one has given its items their values: those
+        the preppers gave, and those the maps made of them, see
+        ``Prepping.note_short_names()``, and those pass one added, see
+        ``add_short_names()``. Nothing else tells the user that such a name
+        stays in the archive. It is said once in a run, and the names are
+        given on the console alone: the logs ship in the archive, where
+        they would stay as written too.
+        """
+        results = self.results
+        if results.short_names_said or not results.short_names:
+            return
+        results.short_names_said = True
+        count = len(results.short_names)
+        one = count == 1
+        msg = (f"{count} host or user {'name' if one else 'names'} "
+               f"of three characters or fewer {'is' if one else 'are'} left "
+               f"as written wherever {'it stands' if one else 'they stand'} "
+               f"alone. Name a user with --usernames, or any name with "
+               f"--keywords, to have it obfuscated.")
+        self.ui_log.warning(f"WARNING: {msg}")
+        self.log_info(msg)
+        if not self.options.quiet:
+            print(f"Short names left as written, listed here and in no "
+                  f"log: {listed(results.short_names)}")
 
     def obfuscate_string(self, string_data):
         """The obfuscated form of a name: an archive's, a map's, or one
@@ -235,10 +309,11 @@ class RunContext():
         symlink's, as ``obfuscate_string()`` gives it, but with a parser's
         failure raised as it is, for the caller to keep the name.
         """
+        claims = LineClaims(name)
         with self.rounds.late():
             for parser in self.parsers:
-                name = parser.parse_string_for_keys(name)
-        return name
+                parser.claim_name(claims)
+        return claims.text()
 
     def prepare_lookups(self):
         """Make the tables the parsers look known items up in, once, before
@@ -246,11 +321,18 @@ class RunContext():
         ``SoSCleanerParser.prepare_lookups()``.
         """
         whole = self._whole_words()
-        keywords = {item.lower() for parser in self.parsers
-                    if parser.map_file_key == 'keyword_map'
-                    for item in parser.mapping.dataset}
+        keywords = keywords_given(self.parsers)
         for parser in self.parsers:
             parser.heed_whole_words(whole, keywords)
+
+    def heed_keywords(self):
+        """Hand each map the items given as keywords, see
+        ``SoSMap.heed_keywords()``, once the words of the archive's
+        plugins are left, see ``leave_plugin_words()``, for the round's
+        last step, see ``Rounds.allocate_noted()``."""
+        keywords = keywords_given(self.parsers)
+        for parser in self.parsers:
+            parser.mapping.heed_keywords(keywords)
 
     def _whole_words(self):
         """The maps whose items are replaced whole, each with those items,
@@ -268,18 +350,12 @@ class RunContext():
         nothing gets a value it did not have.
         """
         ellingson = [p for p in self.parsers if p.cleans_owner_names]
-        frozen = []
-        try:
+        # after pass two, whose misses are already counted
+        claims = LineClaims(name)
+        with self.run_pass.looking_up():
             for parser in ellingson:
-                parser.mapping.freeze()
-                frozen.append(parser)
-            for parser in ellingson:
-                name = parser.parse_line(name)[0]
-        finally:
-            # after pass two, whose misses are already counted
-            for parser in frozen:
-                parser.mapping.thaw()
-        return name
+                parser.claim_line(claims)
+        return claims.text()
 
     def dress_ledger(self, ledger):
         """Have ``ledger`` write owner and group names as the maps do, see

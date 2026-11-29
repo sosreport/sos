@@ -16,7 +16,7 @@ from os.path import join
 from unittest import mock
 
 from sos.cleaner.engine import MANIFEST
-from sos.cleaner.engine.context import RunOptions
+from sos.cleaner.engine.context import RunOptions, RunResults
 from sos.cleaner.engine.harvest import PrepPaths, harvest_node
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
 from sos.cleaner.parsers.username_parser import SoSUsernameParser
@@ -315,6 +315,7 @@ class PrepperTests(unittest.TestCase):
 
             def __init__(self, parser):
                 self.parsers = [parser]
+                self.results = RunResults()
 
             def log_debug(self, msg, caller=None):
                 pass
@@ -427,6 +428,7 @@ class PrepperTests(unittest.TestCase):
 
             def __init__(self, parser):
                 self.parsers = [parser]
+                self.results = RunResults()
 
             def log_debug(self, msg, caller=None):
                 pass

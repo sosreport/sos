@@ -36,6 +36,7 @@ from sos.cleaner.engine.pipeline import ArchiveRun
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _as_sos_clean,
                                                          _certificate_to_text,
+                                                         _clean_in_place,
                                                          _content,
                                                          _in_place_cleaner,
                                                          _workdir, _write_tree)
@@ -218,8 +219,11 @@ class _LongKeywordParser:
         # the archive names the path it cleans on each parser's map
         self.mapping = mock.Mock(miss_context=None)
 
-    def parse_string_for_keys(self, string_data):
-        return string_data.replace('gibson', 'obfuscatedword0' * 20)
+    def claim_name(self, claims):
+        start = claims.line.find('gibson')
+        while start >= 0:
+            claims.claim([(start, start + 6, 'obfuscatedword0' * 20)], self)
+            start = claims.line.find('gibson', start + 6)
 
 
 class LongNameRenameTests(unittest.TestCase):
@@ -297,6 +301,75 @@ class LongNameRenameTests(unittest.TestCase):
                 self.assertTrue(os.path.exists(self.tmpdir + target))
             else:
                 self.assertTrue(os.path.exists(link))
+
+
+class FileRenameTests(unittest.TestCase):
+    """A file whose obfuscated name something beside it has already is
+    given a free one, as a directory or a symlink is, the same one on
+    every run."""
+
+    FILES = {
+        'sos_logs/sos.log': 'quiet\n',
+        'var/log/gibson.log': 'one\n',
+        'var/log/GIBSON.log': 'two\n',
+        # already named as the others are to be
+        'var/log/obfuscatedword0.log': 'three\n',
+    }
+
+    def test_names_that_obfuscate_to_one_are_all_kept(self):
+        runs = []
+        for jobs in (1, 4):
+            with self.subTest(jobs=jobs):
+                cleaner, _, cleaned = _clean_in_place(
+                    self, self.FILES, keywords=['gibson'], jobs=jobs)
+                self.assertEqual(cleaner.results.failed_files, [])
+                self.assertEqual(cleaned, {
+                    'sos_logs/sos.log': 'quiet\n',
+                    'var/log/obfuscatedword0.log': 'three\n',
+                    'var/log/obfuscatedword0.log-1': 'two\n',
+                    'var/log/obfuscatedword0.log-2': 'one\n'})
+                runs.append(cleaned)
+        self.assertEqual(runs[0], runs[1])
+
+
+class CertificateLinkTests(_ArchiveFixture, unittest.TestCase):
+    """A link to a certificate written as text points at the text, from
+    where it is or from the archive's root, as it pointed at the
+    certificate."""
+
+    def test_a_link_to_a_certificate_points_at_its_text(self):
+        workdir, root = self._fixture({
+            'etc/hosts': '10.0.0.1 crash-override.example.com\n',
+            'etc/pki/tls/certs/crash-override.example.com.pem': self.CERT,
+            'etc/pki/tls/certs/site.pem': self.CERT})
+        for link, target in (
+                ('etc/pki/tls/cert.pem', 'certs/site.pem'),
+                ('etc/pki/tls/crash-override.pem',
+                 'certs/crash-override.example.com.pem'),
+                ('etc/pki/site.pem', '/etc/pki/tls/certs/site.pem'),
+                ('etc/pki/missing.pem', 'tls/certs/missing.pem'),
+                ('etc/pki/hosts', '../hosts')):
+            os.symlink(target, join(root, link))
+        self._clean_root(workdir, root)
+        links = {}
+        for dirpath, _, files in os.walk(root):
+            for name in files:
+                path = join(dirpath, name)
+                if os.path.islink(path):
+                    links[os.path.relpath(path, root)] = os.readlink(path)
+        self.assertEqual(len(links), 5, links)
+        self.assertEqual(links.pop('etc/pki/tls/cert.pem'),
+                         'certs/site.pem.text')
+        self.assertEqual(links.pop('etc/pki/site.pem'),
+                         '/etc/pki/tls/certs/site.pem.text')
+        self.assertEqual(links.pop('etc/pki/missing.pem'),
+                         'tls/certs/missing.pem')
+        self.assertEqual(links.pop('etc/pki/hosts'), '../hosts')
+        self.assertEqual(len(links), 1, links)
+        link, target = links.popitem()
+        self.assertNotIn('crash-override', link + target)
+        self.assertTrue(target.endswith('.pem.text'), target)
+        self.assertTrue(os.path.isfile(join(root, link)), target)
 
 
 class ExtractionRemovalTests(unittest.TestCase):
@@ -1345,6 +1418,50 @@ class MemberMetadataTests(unittest.TestCase):
                     text = tar.extractfile('fs/exports').read().decode()
                 self.assertRegex(text, r'^/srv host\d+\.obfuscateddomain'
                                        r'\d+\.com\(ro\)\n$')
+
+    def test_a_dry_run_of_a_directory_scans_its_packed_directories(self):
+        # as a real run, which unpacks them in the directory to clean them,
+        # or a dry run of a tarball, which unpacks them in its extraction
+        inner = tempfile.mktemp(dir=_workdir(self))
+        _craft_tarball(inner, 'fs', (
+            ('', self.D, 0o555, 0, 'root', None),
+            ('exports', self.F, 0o444, 0, 'root',
+             '/srv cereal.example.com(ro)\n'),
+        ), self.WHEN, compression=None)
+        with open(inner, 'rb') as f:
+            inner = f.read()
+        proposed = []
+        for kind in ('tarball', 'directory'):
+            workdir = _workdir(self)
+            members = self._packed_report(workdir, packed=inner)
+            target = join(workdir, 'sosreport-gibson')
+            if kind == 'tarball':
+                target += '.tar.xz'
+                _craft_tarball(target, 'sosreport-gibson', members,
+                               self.WHEN)
+            else:
+                _craft_tree(target, members, self.WHEN)
+                self.addCleanup(_writable, target)
+            with self.subTest(kind=kind), \
+                    mock.patch.object(SoSCleaner, 'dry_run',
+                                      return_value=True,
+                                      new_callable=mock.PropertyMock):
+                cleaner = self._cleaner(workdir, target)
+                path = self._clean(cleaner, as_sos_clean=True)
+                with open(path, encoding='utf-8') as f:
+                    proposal = json.load(f)
+                self.assertEqual(
+                    proposal['dry_run']['hostname_map']['first_seen']
+                    ['cereal.example.com'],
+                    'sosreport-gibson/proc/fs/exports')
+                proposed.append(proposal['maps'])
+                if kind == 'directory':
+                    self.assertEqual(os.listdir(join(target, 'proc')),
+                                     ['fs.tar'])
+                    self.assertEqual(
+                        os.listdir(join(workdir, 'run', 'tmp', 'cleaner')),
+                        [])
+        self.assertEqual(proposed[0], proposed[1])
 
     def test_names_of_one_file_cleaned_alike_are_written_as_one(self):
         members = (

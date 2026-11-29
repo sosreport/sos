@@ -21,8 +21,9 @@ from sos.cleaner.exceptions import CleanerFatalError, CleanerTerminated
 from sos.cleaner.archives import extract_archive
 from sos.cleaner.archives.sos import SoSReportArchive, SoSReportDirectory
 from sos.cleaner.engine.pipeline import ArchivePipeline
-from sos.cleaner.engine.workers import (Children, Step, StepFailed, WorkerPool,
-                                        send_up, start_child)
+from sos.cleaner.engine.workers import (Children, FileProgress, Step,
+                                        StepFailed, WorkerPool, send_up,
+                                        start_child)
 from tests.unittests.cleaner_tests.cleaner_utils import (_pack, _stop_after,
                                                          _warn_then_return,
                                                          _workdir, _write_tree)
@@ -167,6 +168,20 @@ class WorkerPoolTests(unittest.TestCase):
         self.assertEqual(pool.bytes_done.value, 9)
         self.assertEqual((pool.alive, pool.failed), (0, []))
         self.assertEqual(pool.unfinished, 0)
+
+    def test_a_file_is_counted_as_it_is_read_and_whole_once_done(self):
+        pool = self._pool()
+        progress = FileProgress(pool, 5)
+        progress(2)
+        self.assertEqual((pool.bytes_done.value, pool.unfinished), (2, 4))
+        # never past its size, as a certificate's text may be longer
+        progress(7)
+        self.assertEqual(pool.bytes_done.value, 5)
+        progress.done()
+        self.assertEqual((pool.bytes_done.value, pool.unfinished), (5, 3))
+        progress = FileProgress(pool, 2)
+        progress.done()
+        self.assertEqual((pool.bytes_done.value, pool.unfinished), (7, 2))
 
     def test_pools_heard_together_are_told_apart_by_tag(self):
         scan = self._pool(files=[('file', 1)], tag='scan')

@@ -21,6 +21,7 @@ import sys
 
 from sos.cleaner.mapfile import merge_section
 from sos.cleaner.engine.scan import allocation_order
+from sos.cleaner.mappings import shared_pass
 
 
 def added_keys(mapping, count):
@@ -54,10 +55,9 @@ class AllocationRounds():
     def __init__(self, map_file, parsers, log_info, log_error):
         self.map_file = map_file
         self.parsers = parsers
+        self.run_pass = shared_pass(p.mapping for p in parsers)
         # the one process that gives values, see SoSMap._allocate()
-        mainframe = os.getpid()
-        for parser in parsers:
-            parser.mapping.allocator_pid = mainframe
+        self.run_pass.allocator_pid = os.getpid()
         self.log_info = log_info
         self.log_error = log_error
         # set by start() until stop()
@@ -93,8 +93,7 @@ class AllocationRounds():
         self._update = bool(update)
         if update:
             self._enabled = True
-            for parser in self.parsers:
-                parser.mapping.before_allocate = self._allocating
+            self.run_pass.before_allocate = self._allocating
 
     def stop(self):
         """Write nothing more to the mapping file: for a run that failed or
@@ -120,10 +119,7 @@ class AllocationRounds():
         one and pass two of the archive, its allocation round and its
         prepping run so, each worker setting it for itself.
         """
-        real = not archive.cleaned_before
-        with contextlib.ExitStack() as stack:
-            for parser in self.parsers:
-                stack.enter_context(parser.mapping.values_as_real(real))
+        with self.run_pass.values_as_real(not archive.cleaned_before):
             yield
 
     @contextlib.contextmanager
@@ -218,8 +214,7 @@ class AllocationRounds():
         self.gave_up = plague
         self.refused = refused
         self._enabled = False
-        for parser in self.parsers:
-            parser.mapping.before_allocate = None
+        self.run_pass.before_allocate = None
 
     def fold_in(self, disk):
         """Take in the entries other runs committed to the mapping file
@@ -337,7 +332,7 @@ class AllocationRounds():
                         text equal to a value is taken for one: given an
                         item's position, the ``values_real`` the maps take
                         it with, see ``SoSMap.taken_as_fake()``. Without
-                        it, the maps' own
+                        it, the one their pass has
         :type real:     ``callable``
 
         :returns:   Per map key, every key the round added, each with the
@@ -363,13 +358,19 @@ class AllocationRounds():
                 # the values a node cleaned before holds, which the map
                 # does not, are given to no item either
                 maps[key].reserve(texts)
+        for key, noted in result.noted.items():
+            # nor what may be an item after the round, see allocate_noted()
+            mine = [item for item, (position, _) in noted.items()
+                    if real is None or real(position)]
+            if key in maps and mine:
+                maps[key].reserve(mine)
         summary = {}
+        run_pass = self.run_pass
         with contextlib.ExitStack() as stack:
             if real is not None:
-                # given back as they were when the round ends
-                for mapping in maps.values():
-                    stack.enter_context(
-                        mapping.values_as_real(mapping.values_real))
+                # given back as it was when the round ends
+                stack.enter_context(
+                    run_pass.values_as_real(run_pass.values_real))
             taken = None
             for key, item in allocation_order(result, maps):
                 mapping = maps.get(key)
@@ -378,8 +379,7 @@ class AllocationRounds():
                 position = result.items[key][item]
                 if real is not None and real(position) != taken:
                     taken = real(position)
-                    for each in maps.values():
-                        each.values_real = taken
+                    run_pass.values_real = taken
                 if mapping.candidate(item) is None:
                     continue
                 count = len(mapping.dataset)
@@ -388,6 +388,46 @@ class AllocationRounds():
                     mapping.get(item)
                 else:
                     mapping.add_item(item, kind)
+                for new in added_keys(mapping, count):
+                    summary.setdefault(key, {}).setdefault(new, position)
+        return summary
+
+    def allocate_noted(self, result, real=None):
+        """Give each item pass one noted, see ``ScanResult.note()``, its
+        value, in the order of where it was first seen, where a text seen
+        right before it is a name another map replaces, see
+        ``SoSMap.names_host()``: an address after a host's name and a dot.
+        It follows the round, so that the values the round gives are
+        given as without it, and the words a map keeps as words are
+        settled, as pass two has them, see
+        ``ArchiveRun.allocate()``.
+
+        :param real:    As for ``allocate()``
+
+        :returns:   As ``allocate()`` does, what it added
+        :rtype:     ``dict``
+        """
+        maps = {p.map_file_key: p.mapping for p in self.parsers}
+        order = sorted((position, key, item)
+                       for key, noted in result.noted.items() if key in maps
+                       for item, (position, _) in noted.items())
+        summary = {}
+        run_pass = self.run_pass
+        with contextlib.ExitStack() as stack:
+            if real is not None:
+                stack.enter_context(
+                    run_pass.values_as_real(run_pass.values_real))
+            for position, key, item in order:
+                mapping = maps[key]
+                if real is not None:
+                    run_pass.values_real = real(position)
+                if mapping.candidate(item) is None or not any(
+                        other.names_host(name)
+                        for name in result.noted[key][item][1]
+                        for other in maps.values() if other is not mapping):
+                    continue
+                count = len(mapping.dataset)
+                mapping.get(item)
                 for new in added_keys(mapping, count):
                     summary.setdefault(key, {}).setdefault(new, position)
         return summary

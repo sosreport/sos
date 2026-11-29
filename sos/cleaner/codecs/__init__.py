@@ -30,8 +30,8 @@ Why this package is separate
    math to helpers in this package.
 
 3. ``sos.cleaner.parsers`` -- Top-level domain orchestrators (one per map
-   and ``--disable-parsers`` target) that own a ``SoSMap`` and discover and
-   run their map's finders.
+   and ``--disable-parsers`` target) that own a ``SoSMap``, discover and run
+   their map's finders, and coordinate ``LineClaims`` precedence.
 
 Because ``parsers`` imports ``finders`` (via ``finders_for()``), placing
 shared encoding helpers inside ``parsers`` creates a package-level import

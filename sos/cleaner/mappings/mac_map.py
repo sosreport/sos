@@ -129,6 +129,11 @@ class SoSMacMap(SoSMap):
         """The form a match is stored and looked up in."""
         return item.replace('-', ':').lower().strip('=.,').strip()
 
+    def form_key(self, text):
+        """As ``SoSMap.form_key()``, with any separator a ':', as an
+        address written with underscores is stored as it is written."""
+        return self.normalize(text).replace('_', ':')
+
     def add(self, item):
         return super().add(self.normalize(item))
 

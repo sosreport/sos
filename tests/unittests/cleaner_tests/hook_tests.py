@@ -437,8 +437,8 @@ class CleanerHookFatalTests(unittest.TestCase):
                                                jobs=1, quiet=True,
                                                no_update=no_update)
                 _as_sos_clean(cleaner, tarball)
-                scan = SoSIPParser.scan_line
-                with mock.patch.object(SoSIPParser, 'scan_line',
+                scan = SoSIPParser.scan_items
+                with mock.patch.object(SoSIPParser, 'scan_items',
                                        (lambda *args: []) if virus
                                        else scan), \
                         mock.patch.object(SoSCleaner, 'cleanup'), \
@@ -558,7 +558,7 @@ class CleanerHookFatalTests(unittest.TestCase):
             self.addCleanup(soslog.removeHandler, handler)
             self.addCleanup(soslog.setLevel, soslog.level)
             soslog.setLevel(logging.DEBUG)
-            with mock.patch.object(SoSIPParser, 'scan_line',
+            with mock.patch.object(SoSIPParser, 'scan_items',
                                    lambda *args: []), \
                     mock.patch.object(SoSCleaner, 'cleanup'), \
                     self.assertLogs('sos_ui', level='INFO') as logs, \

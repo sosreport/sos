@@ -328,7 +328,8 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
         """
         if super().taken_as_fake(item):
             return True
-        if self.values_real is not False or not solicited_node(item):
+        if self.run_pass.values_real is not False or \
+                not solicited_node(item):
             return False
         ends = self.lookup_table('host_ends', lambda: {
             int(ipaddress.IPv6Address(fake)) & SOLICITED_BITS

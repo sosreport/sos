@@ -344,6 +344,38 @@ class Children():
         self._heard.clear()
 
 
+class FileProgress():
+    """What a worker of a ``WorkerPool`` has read of the file it works,
+    counted into the pool's ``bytes_done`` as it reads, so that the
+    progress line moves while one large file is worked, see
+    ``FileEngine.progress``. What is read is counted in characters, which
+    are no more than the bytes they are read from, and never past the
+    file's size, which ``done()`` makes up.
+
+    :param pool:    The worker's pool
+    :type pool:     ``WorkerPool``
+
+    :param size:    The size of the file, or of the part of one, in bytes
+    :type size:     ``int``
+    """
+
+    def __init__(self, pool, size):
+        self.pool = pool
+        self.size = size
+        self.counted = 0
+
+    def __call__(self, read):
+        """Count ``read`` characters more of the file"""
+        read = min(read, self.size - self.counted)
+        if read > 0:
+            self.counted += read
+            self.pool.file_progress(read)
+
+    def done(self):
+        """Count the file as finished, with what is left of its size"""
+        self.pool.file_done(self.size - self.counted)
+
+
 # what a worker of a WorkerPool that fails sends in place of its result,
 # see WorkerPool.send_failure(); at module level, to be pickled
 WorkerFailed = namedtuple('WorkerFailed', ('why',))
@@ -383,6 +415,9 @@ class WorkerPool():
         self.body = body
         self.tag = tag
         self.total_bytes = sum(size for _, size in files)
+        # the root the workers take the archive's files to be under, where
+        # it is not the archive's own, see ArchiveRun.shadow_packed()
+        self.root = None
         # how many files have been taken, how many are finished, and the
         # bytes of those
         self.taken = multiprocessing.Value('L', 0)
@@ -405,10 +440,17 @@ class WorkerPool():
         return self.files[mine]
 
     def file_done(self, size):
-        """For a worker: count a finished file of ``size`` bytes"""
+        """For a worker: count a finished file, and ``size`` bytes of it
+        that ``file_progress()`` did not count"""
         with self.bytes_done.get_lock():
             self.bytes_done.value += size
             self.finished.value += 1
+
+    def file_progress(self, size):
+        """For a worker: count ``size`` bytes more of the file it works,
+        see ``FileProgress``"""
+        with self.bytes_done.get_lock():
+            self.bytes_done.value += size
 
     def send(self, result):
         """For a worker: send back its one result"""

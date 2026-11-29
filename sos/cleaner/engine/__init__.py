@@ -31,7 +31,8 @@ from collections import namedtuple
 
 from sos.cleaner.engine.audit import (hex_fields, is_audit_log,
                                       is_audit_record, rewrite_hex_fields)
-from sos.cleaner.mappings import LineTokens, SoSMap
+from sos.cleaner.mappings import LineTokens, shared_pass
+from sos.cleaner.parsers.claims import LineClaims
 from sos.cleaner.engine.scan import (CERTIFICATE, CLEANED, FAILED, KEEP,
                                      PACKED, REMOVE, SCAN, SKIP, SYMLINK,
                                      UNPARSED, FileAction, ScanResult,
@@ -78,6 +79,10 @@ _CUT_READ = 64 * 1024
 CLEANED_LINES = 1 << 14
 CLEANED_TEXT = 16 * 1024 * 1024
 CLEANED_LINE_MAX = 4096
+# a worker counts what it has read of a file into the progress line every
+# so many characters, see FileEngine.progress, so that it moves while one
+# large file is worked
+PROGRESS_STEP = 1024 * 1024
 
 FilePart = namedtuple('FilePart', ('path', 'key', 'index', 'count', 'start',
                                    'end', 'action', 'read'),
@@ -94,6 +99,18 @@ PartWritten = namedtuple('PartWritten', ('part', 'temp', 'subs', 'changed',
 PartWritten.__doc__ = """What pass two made of a ``FilePart``: the file it
 was written to, ``temp``, the matches it found, whether a line of it
 changed, and if it could not be cleaned, why, with no file written."""
+
+
+def free_path(dirpath, name):
+    """``name`` in ``dirpath``, or where something has that name already,
+    the first of ``name``-1, ``name``-2 and so on that nothing has.
+    """
+    path = os.path.join(dirpath, name)
+    taken = 0
+    while os.path.lexists(path):
+        taken += 1
+        path = os.path.join(dirpath, f"{name}-{taken}")
+    return path
 
 
 def part_count(size, jobs, limit):
@@ -191,20 +208,29 @@ class FileEngine():
         self.archive = archive
         self.keep_binary_files = keep_binary_files
         self.treat_certificates = treat_certificates
-        # given once the archive is prepped, see parsers
+        # given once the archive is prepped, see parsers, with the pass
+        # their maps share
         self._parsers = None
+        self._run_pass = None
         # pass one's classification of each file, by relative path, which
         # the second pass acts on instead of classifying again
         self.file_actions = None
         # files that could not be obfuscated and were removed, by name
         # relative to the archive's root
         self.failed_files = []
+        # where pass two puts the renames of the files it cleans, for
+        # rename_files() once its workers are done; None to rename each
+        # file at once, as the parent does
+        self.renaming = None
         # pass two's photographic memory: what it made of each line it
         # cleaned, by line, under each setup of the parsers that cleaned
         # it, see _clean_lines(), and how many lines and characters that is
         self._photographic = {}
         self._held_lines = 0
         self._held_text = 0
+        # in a worker, called with how many characters more of the file it
+        # works it has read, every PROGRESS_STEP of them
+        self.progress = None
 
     # Trees of kernel and firmware state. A file there that cannot be
     # obfuscated, such as an ACPI table, is the kernel's own data and is
@@ -229,15 +255,40 @@ class FileEngine():
     @parsers.setter
     def parsers(self, parsers):
         self._parsers = parsers
+        self._run_pass = shared_pass(p.mapping for p in parsers)
+
+    @property
+    def run_pass(self):
+        """The ``Pass`` the maps of the parsers share, which the engine
+        sets for them.
+
+        :raises CleanerFatalError: as ``parsers`` does, before it is given
+        """
+        if self._run_pass is None:
+            return shared_pass(p.mapping for p in self.parsers)
+        return self._run_pass
+
+    def pass_misses(self):
+        """What the frozen maps left as written, for the misses of pass
+        two: per map key, each item with the path it stands in, and every
+        path one stands in.
+
+        :rtype:     ``tuple``, ``({key: {item: path}}, set)``
+        """
+        misses = self.run_pass.misses
+        return ({p.map_file_key: misses[p.mapping] for p in self.parsers
+                 if misses.get(p.mapping)},
+                set(self.run_pass.missed_in))
 
     def obfuscate_string(self, string_data):
         """The obfuscated form of a file's name or a symlink's target. A
         parser's error is raised, as the name would be kept as written:
         ``obfuscate_arc_file()`` then removes the file.
         """
+        claims = LineClaims(string_data)
         for parser in self.parsers:
-            string_data = parser.parse_string_for_keys(string_data)
-        return string_data
+            parser.claim_name(claims)
+        return claims.text()
 
     # TODO: merge content to obfuscate_arc_file as that is the only place we
     # call obfuscate_filename ?
@@ -260,7 +311,12 @@ class FileEngine():
             # ensure that any plugin subdirs that contain obfuscated strings
             # get created with obfuscated counterparts
             if not os.path.islink(filename):
-                os.rename(filename, _ob_path)
+                renamed = (short_name, _ob_short_name,
+                           os.path.basename(was or short_name))
+                if self.renaming is None:
+                    self._give_name(*renamed)
+                else:
+                    self.renaming.append(renamed)
             else:
                 # generate the obfuscated name of the link target
                 _target = os.readlink(filename)
@@ -274,8 +330,42 @@ class FileEngine():
                 # obfuscated target name, which may not exist just yet, but
                 # when the actual file is obfuscated, will be created
                 os.symlink(_target_ob, _ob_path)
-            self.archive.note_rename(parent, os.path.basename(_ob_filename),
-                                     os.path.basename(was or short_name))
+                self.archive.note_rename(
+                    parent, os.path.basename(_ob_filename),
+                    os.path.basename(was or short_name))
+
+    def _give_name(self, rel_name, new_name, was):
+        """Rename the file at ``rel_name`` in the archive to ``new_name``
+        in its directory, or where something there has that name already,
+        to the first free one of that name with -1, -2 and so on appended,
+        as a directory or a symlink is. ``was`` is the name of the member
+        it was made from, for the ledger.
+        """
+        parent = os.path.dirname(rel_name)
+        filename = os.path.join(self.archive.extracted_path, rel_name)
+        new_path = free_path(os.path.dirname(filename), new_name)
+        os.rename(filename, new_path)
+        self.archive.note_rename(parent, os.path.basename(new_path), was)
+
+    def rename_files(self, renaming):
+        """Give the files pass two cleaned the names its workers made
+        them, ``renaming`` as ``obfuscate_filename()`` gives each, once
+        the workers are done: in the order of their paths, so that of two
+        files whose names obfuscate to one, or one whose new name is
+        another's that keeps its own, the same one is given the free name
+        on every run, however many workers there were. A file that cannot
+        be renamed is removed, as one that could not be obfuscated.
+
+        :raises CleanerFatalError: if one can be neither renamed nor
+                                   removed
+        """
+        for rel_name, new_name, was in sorted(renaming):
+            try:
+                self._give_name(rel_name, new_name, was)
+            except Exception as err:
+                self._drop_failed_file(
+                    os.path.join(self.archive.extracted_path, rel_name),
+                    rel_name, err)
 
     def _cleaning_parsers(self, action, lookups=False):
         """The parsers that clean a file ``classify_file()`` gave
@@ -306,13 +396,12 @@ class FileEngine():
             return line, count
         if parsers is None:
             parsers = self.parsers
-        tokens = LineTokens(line)
+        claims = LineClaims(line, LineTokens(line))
         for parser in parsers:
             # a parser that fails leaves the line with what it would have
             # replaced: the caller must not keep the file
-            line, _count = parser.parse_line(line, tokens)
-            count += _count
-        return line, count
+            count += parser.claim_line(claims)
+        return claims.text(), count
 
     def classify_file(self, filename):
         """Decide how ``filename`` is handled, without changing anything:
@@ -381,11 +470,10 @@ class FileEngine():
         return FileAction(action, tuple(parsers), tuple(lookups))
 
     def set_miss_context(self, rel_name):
-        """Name the path being cleaned, for the misses a frozen map
-        records.
+        """Name the path being cleaned, for the misses the frozen maps
+        record.
         """
-        for parser in self.parsers:
-            parser.mapping.miss_context = rel_name
+        self.run_pass.miss_context = rel_name
 
     def obfuscate_arc_file(self, filename):
         """Pass two over one file: clean its content and its name as its
@@ -496,13 +584,13 @@ class FileEngine():
 
     def _clean_lines(self, raw, cleaned, parsers, audit):
         """Write each line of ``raw`` to ``cleaned`` as ``parsers`` clean
-        it, see ``_rewrite_file()``. With every map frozen, as in pass two,
+        it, see ``_rewrite_file()``. With the maps frozen, as in pass two,
         what a line becomes depends on the line and on the setup of the
         parsers alone, see ``SoSCleanerParser.cleaning_setup()``: a line
         cleaned before under the same setup, in this file or another, is
         given what it was made then, with its count, and not cleaned again.
         One in which an item was left as written is not kept, so that each
-        file it stands in is noted, see ``SoSMap.missed_in``.
+        file it stands in is noted, see ``Pass.missed_in``.
 
         :returns:   The number of matches, and whether a line changed
         :rtype:     ``tuple``
@@ -510,17 +598,25 @@ class FileEngine():
         subs = 0
         changed = False
         known = None
-        if all(parser.mapping.frozen for parser in parsers):
+        run_pass = self.run_pass
+        if run_pass.frozen:
             setup = tuple((parser, parser.cleaning_setup())
                           for parser in parsers)
             known = self._photographic.setdefault(setup, {})
+        progress = self.progress
+        read = 0
         for line in raw:
+            if progress is not None:
+                read += len(line)
+                if read >= PROGRESS_STEP:
+                    progress(read)
+                    read = 0
             remember = known is not None and len(line) <= CLEANED_LINE_MAX
             got = known.get(line) if remember else None
             if got is None:
-                noted = SoSMap.misses_noted
+                noted = run_pass.misses_noted
                 got = self.obfuscate_line(line, parsers)
-                if remember and noted == SoSMap.misses_noted:
+                if remember and noted == run_pass.misses_noted:
                     self._remember_cleaned(known, line, got)
             new_line, cnt = got
             if audit or is_audit_record(line):
@@ -641,8 +737,8 @@ class FileEngine():
                                   f"{file_failure(err)}")
             result.files[rel_name] = FileAction(FAILED, ())
 
-    @staticmethod
-    def _scan_lines(lines, parsers, rel_name, result, cleaned_as=None):
+    def _scan_lines(self, lines, parsers, rel_name, result,
+                    cleaned_as=None):
         """Record the items each of ``lines`` holds for ``parsers``, as
         each runs in the file ``cleaned_as``, the path pass two cleans
         them at, where that is not ``rel_name``: a certificate's text.
@@ -652,14 +748,20 @@ class FileEngine():
         """
         audit = is_audit_log(rel_name)
         lineno = 0
-        for parser in parsers:
-            # only what this file holds
-            parser.mapping.take_shaped()
+        progress = self.progress
+        read = 0
+        # only what this file holds
+        self.run_pass.take_shaped()
         with contextlib.ExitStack() as files:
             for parser in parsers:
                 files.enter_context(
                     parser.in_file(cleaned_as or rel_name))
             for lineno, line in enumerate(lines, start=1):
+                if progress is not None:
+                    read += len(line)
+                    if read >= PROGRESS_STEP:
+                        progress(read)
+                        read = 0
                 if not line.strip():
                     continue
                 texts = [(line, 0)]
@@ -670,13 +772,18 @@ class FileEngine():
                 for text, at in texts:
                     for parser in parsers:
                         scan = (parser.scan_record if record
-                                else parser.scan_line)
+                                else parser.scan_items)
                         for item, column in scan(text):
                             result.add(parser.map_file_key, item,
                                        (rel_name, lineno, at + column),
                                        parser.match_kind(text, column))
+                        for item, column, before in parser.scan_noted(text):
+                            result.note(parser.map_file_key, item,
+                                        (rel_name, lineno, at + column),
+                                        before)
+        shaped = self.run_pass.take_shaped()
         for parser in parsers:
-            result.hold(parser.map_file_key, parser.mapping.take_shaped())
+            result.hold(parser.map_file_key, shaped.get(parser.mapping))
         return lineno
 
     def scan_name(self, name, rel_name, result, column=0):
@@ -689,13 +796,18 @@ class FileEngine():
         :param result:      Where the items go
         :param column:      Where ``name`` starts at that position
         """
+        self.run_pass.take_shaped()
         for parser in self.parsers:
-            parser.mapping.take_shaped()
             for item, col in parser.scan_name(name):
                 result.add(parser.map_file_key, item,
                            (rel_name, 0, column + col),
                            parser.match_kind(name, col))
-            result.hold(parser.map_file_key, parser.mapping.take_shaped())
+            for item, col, before in parser.scan_noted(name):
+                result.note(parser.map_file_key, item,
+                            (rel_name, 0, column + col), before)
+        shaped = self.run_pass.take_shaped()
+        for parser in self.parsers:
+            result.hold(parser.map_file_key, shaped.get(parser.mapping))
 
     def _rel(self, filename):
         return os.path.relpath(filename, start=self.archive.extracted_path)

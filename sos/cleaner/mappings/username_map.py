@@ -72,6 +72,11 @@ class SoSUsernameMap(SoSMap):
         return {item for item in items
                 if bare_name(item) == item or bare_name(item) not in items}
 
+    def form_key(self, text):
+        """As ``SoSMap.form_key()``, of the login name alone, see
+        ``bare_name()``."""
+        return bare_name(text).lower()
+
     def too_short(self, item):
         """As ``SoSMap.too_short()``, but a name the mapping file holds
         that is that short was named with --usernames by the run that
@@ -89,6 +94,21 @@ class SoSUsernameMap(SoSMap):
         :rtype: ``set``
         """
         return self._named_before - self.named
+
+    # pylint: disable-next=unused-argument
+    def prep_notices(self, given, whole):
+        """Name, on the console alone, the user names of three characters
+        or fewer that the mapping file holds, from a run that was given
+        them with --usernames: each is obfuscated wherever it stands in
+        this run too, as 'pm' is in '10:00 PM', see ``too_short()``.
+        Nothing else tells the user so.
+        """
+        pool_on_the_roof = sorted(self.named_before())
+        if not pool_on_the_roof:
+            return []
+        return [(None, f"User names of three characters or fewer that the "
+                       f"mapping file holds, obfuscated wherever they stand: "
+                       f"{', '.join(pool_on_the_roof)}")]
 
     def ignore_item(self, item):
         return item.lower() in self.kept_names or super().ignore_item(item)

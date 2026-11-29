@@ -36,11 +36,17 @@ class Finder():
 
     Writing a finder: a module of this package, a subclass that sets
     ``map_file_key`` and ``priority``, and ``find()``; ``write()`` too, if
-    pass two writes a value otherwise than the map gives it, and
-    ``known()``, if one that gives no values looks items up otherwise.
-    The finder tests hold every finder to a priority no other of its map
-    has, and one of the IP, IPv6 or MAC map to a line it finds an item
-    in, in their ``LINES``: add one there.
+    pass two writes a value otherwise than the map gives it, ``known()`` if
+    one that gives no values looks items up otherwise, and ``prepare()`` if
+    it uses lookup tables the map builds. One that gives no values and
+    weighs several readings of a span, as a byte order a line does not
+    tell, or reads spans together, gives ``resolve()`` in place of
+    ``find()``. Every form an item is written in besides the parser's
+    pattern belongs here, whether its items are given values or only
+    looked up. The finder tests hold every finder to a priority no other
+    of its map has, and one of the IP, IPv6 or MAC map to a line it finds
+    an item in, or replaces one in if it gives no values, in their
+    ``LINES``: add one there.
 
     :param mapping: The map of the parser that runs it
     :type mapping:  ``SoSMap``
@@ -56,7 +62,18 @@ class Finder():
                         one wrote a value
     :cvar files:        A compiled regex of the paths, in the archive, of
                         the files it runs in; None for every file and name
+    :cvar in_names:     Whether the finder runs in file, directory and link
+                        names; False for line-only tables such as
+                        ``/proc/net`` or Open vSwitch flows
     :cvar gives_values: Whether pass one gives the items it finds values
+    :cvar stage:        For one that gives no values, the stage of its
+                        parser it runs in, where the parser runs it in one
+                        of its own, as the hostname parser runs those of
+                        names in other forms in ``_known_forms()``
+                        and has those of 'pattern' give it matches: one of
+                        the parser's ``finder_stages``, which it checks;
+                        None for the lookups, see
+                        ``SoSCleanerParser._run_lookups()``
     :cvar counts_all:   Whether pass two counts every item it finds, or
                         only those it replaces
     :cvar looked_up_elsewhere: Whether a finder with ``files`` has a twin
@@ -65,7 +82,9 @@ class Finder():
     map_file_key = None
     priority = 100
     files = None
+    in_names = True
     gives_values = True
+    stage = None
     counts_all = False
     looked_up_elsewhere = False
 
@@ -81,7 +100,7 @@ class Finder():
 
     def runs_in(self, rel_name):
         """Whether the finder runs in the file at ``rel_name``, a path in
-        the archive, or for None in a name.
+        the archive, or for None in any file outside ``in_file()``.
 
         :rtype: ``bool``
         """
@@ -91,15 +110,21 @@ class Finder():
             self.files.match(rel_name) is not None
         return named != self.twin
 
-    def find(self, line):
+    def prepare(self):
+        """Build any lookup tables on ``self.mapping`` that this finder
+        needs in pass two, before workers fork. The base does nothing.
+        """
+
+    def find(self, line):  # pylint: disable=W0613
         """The items in ``line``, as ``(start, end, item)``, or ``(start,
         end, item, how)`` where ``write()`` needs to know more of what was
         written: where the item is written, and the item as the map takes
-        it.
+        it. The base finds none, for a finder that gives ``resolve()`` in
+        its place; the finder tests hold every other finder to one.
 
         :rtype: ``list``, or another iterable
         """
-        raise NotImplementedError
+        return ()
 
     def write(self, value, written, how=None):  # pylint: disable=W0613
         """What pass two writes in place of ``written``, an item found
@@ -109,6 +134,15 @@ class Finder():
         """
         return value
 
+    def may_hold(self, tokens):  # pylint: disable=W0613
+        """Whether a line whose tokens, as read, are ``tokens``, see
+        ``LineTokens``, may hold an item the finder finds: its parser runs
+        it only in one that may. The base says every line may.
+
+        :rtype: ``bool``
+        """
+        return True
+
     def known(self, item):
         """For a finder that gives no values, the value of ``item`` where
         the map holds it, else None.
@@ -116,6 +150,26 @@ class Finder():
         :rtype: ``str`` or ``None``
         """
         return self.mapping.known(item)
+
+    def resolve(self, line, claimed):
+        """For a lookup-only finder: ``(start, end, replacement)`` for each
+        known match in ``line`` outside ``claimed``. The base runs
+        ``find()``, skips what ``taken_as_fake()`` says is a value, looks
+        up the rest with ``known()``, and writes each with ``write()``. A
+        finder that weighs several readings of a span, or reads spans
+        together, overrides this, and needs no ``find()``.
+
+        :rtype: ``list``
+        """
+        found = []
+        for start, end, item, *how in self.find(line):
+            if claimed(start, end) or self.mapping.taken_as_fake(item):
+                continue
+            value = self.known(item)
+            if value is not None:
+                found.append((start, end, self.write(
+                    value, line[start:end], *how)))
+        return found
 
 
 @functools.lru_cache(maxsize=None)

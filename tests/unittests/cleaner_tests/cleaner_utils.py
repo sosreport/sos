@@ -151,11 +151,23 @@ def _content(path):
 @contextlib.contextmanager
 def _pass_two(test, parser):
     """``parser`` as pass two runs it, to miss nothing"""
-    parser.mapping.freeze()
+    parser.mapping.run_pass.freeze()
     try:
         yield
     finally:
-        test.assertEqual(parser.mapping.thaw(), {})
+        test.assertEqual(_thaw(parser.mapping), {})
+
+
+def _thaw(mapping):
+    """Thaw the pass of ``mapping``, see ``Pass.thaw()``, and give the
+    misses it recorded for ``mapping``, ``{item: context}``"""
+    return mapping.run_pass.thaw().get(mapping, {})
+
+
+def _take_shaped(mapping):
+    """What ``mapping`` took for its values by their shape alone, see
+    ``Pass.take_shaped()``, given as that takes them"""
+    return mapping.run_pass.take_shaped().get(mapping, set())
 
 
 def _frozen(test, parser, *known):
@@ -163,8 +175,8 @@ def _frozen(test, parser, *known):
     runs it, until ``test`` ends"""
     for line in known:
         parser.parse_line(line)
-    parser.mapping.freeze()
-    test.addCleanup(parser.mapping.thaw)
+    parser.mapping.run_pass.freeze()
+    test.addCleanup(_thaw, parser.mapping)
     return parser
 
 
@@ -291,7 +303,7 @@ class _ArchiveFixture():
         cleaner.results.completed_reports = []
         scanned = []
 
-        def scanned_alone(run):
+        def scanned_alone(run, last=True):  # pylint: disable=unused-argument
             scanned.append(run.result)
             return False
 

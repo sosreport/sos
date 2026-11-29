@@ -34,6 +34,7 @@ from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.mappings.username_map import SoSUsernameMap
 from sos.cleaner.mappings import SoSMap
+from sos.cleaner.engine.pipeline import ArchiveRun
 from sos.cleaner.engine.scan import ScanResult, allocation_order
 from sos.cleaner.preppers.ip import IPPrepper
 from sos.cleaner.archives.sos import SoSReportArchive
@@ -43,7 +44,7 @@ from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _commit, _content,
                                                          _deny_creating,
                                                          _in_place_cleaner,
-                                                         _stub_report,
+                                                         _stub_report, _thaw,
                                                          _workdir, _write_tree)
 
 
@@ -417,7 +418,7 @@ class LockedRoundTests(unittest.TestCase):
                  ('razor.lan', False), ('initech', False),
                  ('srv.ellingson.com', True), ('razor.hackers', True),
                  ('ellingson', True))
-        mapping.freeze()
+        mapping.run_pass.freeze()
         names.prepare_lookups()
         try:
             for name, host in cases:
@@ -427,7 +428,7 @@ class LockedRoundTests(unittest.TestCase):
                              ['ellingson.com'])
             line = names.parse_line('to srv.initech.com, alpha.initech.com')
         finally:
-            misses = mapping.thaw()
+            misses = _thaw(mapping)
         # pass two takes no more than pass one took, as when the other run
         # commits after this one: a name under the domain stays as written
         self.assertEqual(line[0], f"to srv.initech.com, {alpha}")
@@ -474,7 +475,7 @@ class LockedRoundTests(unittest.TestCase):
                 {'hostname_map': garbage_file.export_section()})
         with cleaner.rounds.locked():
             pass
-        mapping.freeze()
+        mapping.run_pass.freeze()
         try:
             self.assertTrue(
                 mapping.domain_name_in_loaded_domains('srv.initech.com'))
@@ -482,7 +483,7 @@ class LockedRoundTests(unittest.TestCase):
             self.assertFalse(
                 mapping.domain_name_in_loaded_domains('srv.ellingson.net'))
         finally:
-            mapping.thaw()
+            _thaw(mapping)
 
     def test_a_section_an_older_release_rewrote_meanwhile_is_backed_up(self):
         workdir = _workdir(self)
@@ -1082,3 +1083,154 @@ class RealItemValueTests(_ArchiveFixture, unittest.TestCase):
         self.assertEqual(hosts, {'host1': 'host2', 'host0': 'host3'})
         self.assertEqual(cleaned['var/log/messages'],
                          'host2 pinged host3 and gibson\n')
+
+
+class NotedItemTests(_ArchiveFixture, unittest.TestCase):
+    """An address right after a host's name and a dot, as rsyslog's
+    remote/<host>.<address>.log writes it, is given its value after the
+    round, once the words a map keeps as words are settled, where the
+    name is one the run replaces; after any other name, or one kept as a
+    word, it stays as written, as versions are written so."""
+
+    HOSTS = ('10.44.16.50 jumpbox.ellingson.com jumpbox\n'
+             '10.44.16.51 web-1.ellingson.com web-1\n'
+             '10.44.16.52 proxy.ellingson.com proxy\n'
+             '10.44.16.53 foreman.ellingson.com foreman\n')
+
+    def _clean(self, lines, names=(), **opts):
+        """Clean a report holding ``lines`` and files named ``names``;
+        return its maps, the files as cleaned and the misses of pass two.
+        """
+        files = {'sos_logs/sos.log': '', 'etc/hosts': self.HOSTS,
+                 # the foreman plugin ran, so 'foreman' is kept as a word
+                 'sos_commands/foreman/foreman-debug': 'done\n',
+                 'var/log/rsyslog.log': ''.join(f"{line}\n"
+                                                for line in lines)}
+        for name in names:
+            files[f"var/log/remote/{name}"] = 'quiet\n'
+        with mock.patch.object(ArchiveRun, 'report_misses', autospec=True,
+                               side_effect=ArchiveRun.report_misses) as told:
+            _, parsers, cleaned = _clean_in_place(self, files, jobs=1, **opts)
+        maps = {key: parser.mapping for key, parser in parsers.items()}
+        misses = {key: found for key, found in told.call_args.args[1].items()
+                  if found}
+        return maps, cleaned['var/log/rsyslog.log'].splitlines(), cleaned, \
+            misses
+
+    def test_an_address_after_a_host_name_is_replaced(self):
+        maps, lines, cleaned, misses = self._clean((
+            'writing /var/log/remote/jumpbox.81.169.9.12.log',
+            'writing /var/log/remote/jumpbox.ellingson.com.81.169.9.13.log',
+            'peer web-1.81.169.9.14 up',
+            'from ip-jumpbox.81.169.9.15:514'),
+            names=('jumpbox.81.169.9.17.log',))
+        hosts, ips = maps['hostname_map'], maps['ip_map']
+        host = hosts.known('jumpbox')
+        values = {address: ips.known(address) for address in (
+            '81.169.9.12', '81.169.9.13', '81.169.9.14', '81.169.9.15',
+            '81.169.9.17')}
+        self.assertNotIn(None, values.values())
+        self.assertEqual(lines, [
+            f"writing /var/log/remote/{host}.{values['81.169.9.12']}.log",
+            f"writing /var/log/remote/"
+            f"{hosts.known('jumpbox.ellingson.com')}."
+            f"{values['81.169.9.13']}.log",
+            f"peer {hosts.known('web-1')}.{values['81.169.9.14']} up",
+            f"from ip-{host}.{values['81.169.9.15']}:514"])
+        self.assertIn(f"var/log/remote/{host}.{values['81.169.9.17']}.log",
+                      cleaned)
+        self.assertEqual(misses, {})
+
+    def test_after_a_name_kept_as_a_word_or_no_host_it_stays(self):
+        kept = ('proxy.81.169.9.20 up', 'foreman.81.169.9.21 up',
+                'libfoo.so.81.169.9.23')
+        # a host's short name heads a name in a domain the run does not
+        # know: that name is no host the run replaces
+        unknown = 'jumpbox.example.net.81.169.9.25 up'
+        versions = ('firmware-version: jumpbox.5.14.0.1',
+                    'jumpbox.5.14.0.2-rc1',
+                    'iwl1000-firmware-1:jumpbox.39.31.5.1-119.fc34')
+        maps, lines, _, misses = self._clean(
+            kept + versions + ('proxy.ellingson.com.81.169.9.22 up',
+                               unknown))
+        ips = maps['ip_map']
+        # a held name, one a plugin that ran names, no host's name
+        self.assertEqual(lines[:3], list(kept))
+        for address in ('81.169.9.20', '81.169.9.21', '81.169.9.23',
+                        '81.169.9.25', '5.14.0.1', '5.14.0.2', '39.31.5.1'):
+            with self.subTest(address=address):
+                self.assertIsNone(ips.known(address))
+        for line, version in zip(lines[3:6], ('5.14.0.1', '5.14.0.2',
+                                              '39.31.5.1')):
+            self.assertIn(f".{version}", line)
+            self.assertNotIn('jumpbox', line)
+        # the full name of a host whose short name is held is no word
+        full = maps['hostname_map'].known('proxy.ellingson.com')
+        self.assertEqual(lines[6],
+                         f"{full}.{ips.known('81.169.9.22')} up")
+        self.assertTrue(lines[7].endswith('.example.net.81.169.9.25 up'))
+        self.assertEqual(misses, {})
+
+    def test_a_held_name_given_as_a_keyword_is_a_host_name(self):
+        maps, lines, _, misses = self._clean(
+            ('proxy.81.169.9.20 up', 'secretbox.81.169.9.24 up'),
+            keywords=['proxy', 'secretbox'])
+        ips = maps['ip_map']
+        self.assertIsNotNone(ips.known('81.169.9.20'))
+        self.assertNotIn('81.169.9.20', lines[0])
+        self.assertNotIn('proxy', lines[0])
+        # a name only the keywords replace names no host
+        self.assertIsNone(ips.known('81.169.9.24'))
+        self.assertTrue(lines[1].endswith('.81.169.9.24 up'))
+        self.assertEqual(misses, {})
+
+    def test_the_round_gives_its_own_values_as_without_them(self):
+        def give(noted):
+            result = ScanResult()
+            result.add('hostname_map', 'jumpbox.example.com', ('b', 1, 0))
+            result.add('ip_map', '10.20.30.5', ('c', 1, 0))
+            result.add('ip_map', '10.20.30.0/24', ('d', 1, 0))
+            for position, (address, name) in enumerate(noted):
+                result.note('ip_map', address, ('a', position, 0), name)
+            cleaner = self._cleaner(tempfile.mkdtemp(), start=True)
+            self.addCleanup(shutil.rmtree, os.path.dirname(cleaner.tmpdir))
+            cleaner.rounds.allocate(result)
+            added = cleaner.rounds.allocate_noted(result)
+            return {p.map_file_key: p.mapping
+                    for p in cleaner.parsers}['ip_map'], added
+
+        plain, _ = give(())
+        ips, added = give((('81.169.9.12', 'jumpbox'),
+                           ('81.169.9.13', 'libfoo.so'),
+                           ('10.20.30.6', 'jumpbox.example.com'),
+                           ('81.169.9.14', 'mail')))
+        for item in ('10.20.30.5', '10.20.30.0/24'):
+            self.assertEqual(ips.known(item), plain.known(item))
+        self.assertEqual(added, {'ip_map': {'81.169.9.12': ('a', 0, 0),
+                                            '10.20.30.6': ('a', 2, 0)}})
+        self.assertIn(ip_address(ips.known('10.20.30.6')),
+                      ip_network(ips.known('10.20.30.0/24')))
+        self.assertIsNone(ips.known('81.169.9.13'))
+        self.assertIsNone(ips.known('81.169.9.14'))
+
+    def test_no_value_is_one_that_may_be_an_item_after_the_round(self):
+        result = ScanResult()
+        result.add('ip_map', '81.169.9.30', ('b', 1, 0))
+        result.add('ip_map', '81.169.9.31', ('c', 1, 0))
+        cleaner = self._cleaner(tempfile.mkdtemp(), start=True)
+        self.addCleanup(shutil.rmtree, os.path.dirname(cleaner.tmpdir))
+        cleaner.rounds.allocate(result)
+        ips = {p.map_file_key: p.mapping for p in cleaner.parsers}['ip_map']
+        first = ips.known('81.169.9.30')
+        # the value the round gave first, written after no host's name
+        noted = ScanResult()
+        noted.add('ip_map', '81.169.9.30', ('b', 1, 0))
+        noted.add('ip_map', '81.169.9.31', ('c', 1, 0))
+        noted.note('ip_map', first, ('a', 1, 0), 'libfoo.so')
+        cleaner = self._cleaner(tempfile.mkdtemp(), start=True)
+        self.addCleanup(shutil.rmtree, os.path.dirname(cleaner.tmpdir))
+        cleaner.rounds.allocate(noted)
+        cleaner.rounds.allocate_noted(noted)
+        ips = {p.map_file_key: p.mapping for p in cleaner.parsers}['ip_map']
+        self.assertNotIn(first, ips.dataset.values())
+        self.assertIsNone(ips.known(first))

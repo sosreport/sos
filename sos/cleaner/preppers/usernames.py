@@ -10,8 +10,8 @@
 
 import re
 
-from sos.cleaner.mappings.hostname_map import SoSHostnameMap
-from sos.cleaner.mappings.username_map import SoSUsernameMap, bare_name
+from sos.cleaner.mappings import COMMON_WORDS, PATH_WORDS
+from sos.cleaner.mappings.username_map import bare_name
 from sos.cleaner.preppers import (SoSPrepper, kernel_module_words,
                                   plugin_names)
 
@@ -107,11 +107,12 @@ class UsernamePrepper(SoSPrepper):
     # the output of last in reports of older sos, which cuts a name longer
     # than eight characters to its first eight, see _cut_names()
     cut_name_files = ('sos_commands/login/last', 'sos_commands/login/last_-F')
+    cut_width = 8
     # words such a cut name is no name of its own for being, as 'security'
     # of 'security01' is that of etc/security: those the hostname map
     # keeps as words, and the names of the report's plugins and the words
     # of its kernel modules' names, see _cut_names()
-    cut_word_guard = SoSHostnameMap.common_words | SoSHostnameMap.path_words
+    cut_word_guard = COMMON_WORDS | PATH_WORDS
     # the users of the host's domain, as winbind lists them, and the
     # members of its groups, as 'wheel:x:10:ELLINGSON\\dade': a domain's
     # user who never logged in to the host is named nowhere else, see
@@ -286,7 +287,7 @@ class UsernamePrepper(SoSPrepper):
                         else:
                             continue
                     if _file in self.cut_name_files and \
-                            len(user) == SoSUsernameMap.shown_width:
+                            len(user) == self.cut_width:
                         cut.add(user)
                     elif user and user not in self.skip_list:
                         items.add(user)

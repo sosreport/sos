@@ -45,7 +45,6 @@ from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.mappings.username_map import SoSUsernameMap
 from sos.cleaner.engine.context import RunContext, RunResults
 from sos.cleaner.engine.pipeline import ArchivePipeline, ArchiveRun
-from sos.cleaner.engine.prep import Prepping
 from sos.cleaner.engine.workers import WorkerPool
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _as_sos_clean,
@@ -215,6 +214,18 @@ class DryRunTests(_ArchiveFixture, unittest.TestCase):
         # a network is seen where the address that made it is
         self.assertEqual(
             addresses['10.0.0.0/24'], addresses['10.0.0.5/24'])
+
+    def test_an_address_after_a_host_name_is_proposed_where_seen(self):
+        workdir, root = self._fixture(dict(self.FILES, **{
+            'var/log/rsyslog.log':
+                'writing /var/log/remote/crash-override.81.169.9.12.log\n'}))
+        _, path = self._run(join(workdir, 'run'), root, dry=True)
+        proposal = self._load(path)
+        self.assertIn('81.169.9.12',
+                      proposal['maps']['ip_map']['entries'])
+        self.assertEqual(
+            proposal['dry_run']['ip_map']['first_seen']['81.169.9.12'],
+            'sosreport-fixture/var/log/rsyslog.log')
 
     def test_pass_one_starts_with_the_maps_as_they_are(self):
         # a domain another run commits as this one starts is in the map by
@@ -549,6 +560,63 @@ class CleanerLifetimeTests(unittest.TestCase):
             self.assertFalse(parsers['keyword_map'].mapping.section_discarded)
             self.assertEqual(parsers['keyword_map'].mapping.dataset,
                              words.dataset)
+            cleaner.finalize()
+
+    def test_a_section_giving_two_items_one_value_is_loaded_and_named(self):
+        sections = {}
+        for key, cls, items in (
+                ('ip_map', SoSIPMap, ('10.0.0.1', '10.0.0.2')),
+                ('keyword_map', SoSKeywordMap,
+                 ('ellingson', 'gibson', 'zero cool')),
+                ('mac_map', SoSMacMap, ('aa:bb:cc:dd:ee:01',)),
+                ('username_map', SoSUsernameMap, ('dade',)),
+                ('hostname_map', SoSHostnameMap, ('cereal.example.com',))):
+            mapping = cls()
+            if key == 'hostname_map':
+                mapping.add('example.com')
+            for item in items:
+                mapping.get(item)
+            sections[key] = mapping.export_section()
+        entries = {key: section['entries']
+                   for key, section in sections.items()}
+        # each of these two items is written alike
+        entries['ip_map']['10.0.0.2'] = entries['ip_map']['10.0.0.1']
+        entries['keyword_map']['gibson'] = entries['keyword_map']['ellingson']
+        # and each of these is a spelling of one item
+        entries['keyword_map']['zero_cool'] = \
+            entries['keyword_map']['zero cool']
+        entries['mac_map']['aa_bb_cc_dd_ee_01'] = \
+            entries['mac_map']['aa:bb:cc:dd:ee:01'].replace(':', '_')
+        entries['username_map']['ELLINGSON\\dade'] = \
+            entries['username_map']['dade']
+        hosts = entries['hostname_map']
+        hosts['CEREAL.example.com'] = \
+            hosts['cereal.example.com'].upper()
+        with tempfile.TemporaryDirectory() as workdir:
+            path = join(workdir, 'shared')
+            MapFile(path).write(sections)
+            with self.assertLogs('sos_ui', level='WARNING') as logs, \
+                    self.assertLogs('sos', level='INFO') as soslogs:
+                cleaner, parsers = self._cleaner(workdir, map_file=path)
+            warned = [line for line in logs.output if 'one value' in line]
+            logged = [line for line in soslogs.output if 'one value' in line]
+            self.assertEqual((len(warned), len(logged)), (1, 1))
+            # by its base name, as the console of a run in place ships
+            for line in warned + logged:
+                self.assertIn('Mapping file shared gives one value to more '
+                              'than one item', line)
+                self.assertTrue(line.endswith(
+                    ': ip_map: 1 value; keyword_map: 1 value'), line)
+            for line in warned + logged:
+                for text in ('10.0.0', 'ellingson', 'gibson',
+                             entries['ip_map']['10.0.0.1'],
+                             entries['keyword_map']['ellingson']):
+                    self.assertNotIn(text, line)
+            # loaded as they are, not backed up
+            for key, held in entries.items():
+                self.assertEqual(parsers[key].mapping.dataset, held, key)
+            self.assertEqual([f for f in os.listdir(workdir)
+                              if f.endswith('.bak')], [])
             cleaner.finalize()
 
     @staticmethod
@@ -1556,11 +1624,26 @@ class CountTests(unittest.TestCase):
                                  'or fewer are left as written wherever '
                                  'they stand alone')):
             with self.subTest(names=names):
-                prep = mock.Mock(parsers=[], short_names=set(names))
-                prep.context.options.quiet = True
-                Prepping.warn_of_short_names(prep, {})
-                self.assertIn(said,
-                              prep.context.ui_log.warning.call_args.args[0])
+                context = mock.Mock(parsers=[], results=RunResults())
+                context.results.short_names.update(names)
+                context.options.quiet = True
+                RunContext.warn_of_short_names(context)
+                self.assertIn(said, context.ui_log.warning.call_args.args[0])
+
+    def test_the_short_names_are_said_once_every_archive_is_scanned(self):
+        # by the last archive's round, which the collect's scan has done
+        # for one of its reports
+        pipeline = ArchivePipeline.__new__(ArchivePipeline)
+        first, second, node = (mock.Mock(found=None, stage=ArchiveRun.SCANNED)
+                               for _ in range(3))
+        node.found = {}
+        for run in (first, second):
+            run.allocate.return_value = False
+        pipeline.runs = [first, node, second]
+        ArchivePipeline._allocate(pipeline, first)
+        ArchivePipeline._allocate(pipeline, second)
+        first.allocate.assert_called_once_with(False)
+        second.allocate.assert_called_once_with(True)
 
     def test_the_workers_of_a_broken_pool(self):
         for count, workers, codes in ((1, '1 worker', 'exit code [3]'),

@@ -62,6 +62,52 @@ ADDRESS_ESCAPE = (r'(?<=[0-9a-fA-F])(?:(?<=(?<!\\)[#\\][0-7]{3})|'
 # of them would find an item: a login that is a person's name joined, as
 # 'astrid.nymoen', is written with the keyword map's value
 WORD_VALUE = re.compile(r'^obfuscated(?:user|word|domain)[0-9]+$')
+
+# Ordinary words that hosts are often named after. The short name of
+# a host is replaced wherever it stands alone, as in a log line or a
+# shell prompt, so a 'time.example.com' found in a file would have the
+# word 'time' replaced in every 'real-time' and 'time_t' of the report.
+# For a name on this list only the full name is replaced, unless the
+# preppers found it to be a host of the report itself, see
+# SoSHostnameMap.mark_known(): where the reporting host is called
+# 'mail', that word at the start of its log lines is its name. A word
+# missing here is replaced as any other short name is; one of three
+# characters or fewer is left alone already. The user name prepper
+# takes no cut name for one of these words or of PATH_WORDS.
+COMMON_WORDS = frozenset((
+    'admin', 'ansible', 'apps', 'auth', 'backup', 'build', 'cache',
+    'client', 'cluster', 'console', 'corp', 'data', 'database', 'demo',
+    'directory', 'docker', 'files', 'firewall', 'gateway', 'gitlab',
+    'grafana', 'home', 'host', 'imap', 'jenkins', 'kerberos', 'kernel',
+    'kibana', 'login', 'logs', 'mail', 'master', 'metadata', 'mirror',
+    'monitor', 'nagios', 'nexus', 'node', 'office', 'portal', 'print',
+    'printer', 'prod', 'proxy', 'puppet', 'registry', 'repo', 'router',
+    'satellite', 'server', 'services', 'share', 'smtp', 'stage',
+    'staging', 'storage', 'syslog', 'test', 'time', 'user', 'vault',
+    'wiki', 'zabbix',
+))
+
+# Words sos itself writes in the paths of common reports, as the
+# 'system' of usr/lib/systemd/system and the 'audit' of
+# var/log/audit/audit.log, that sites also name hosts by. One is kept
+# as a common word is: a single host called 'system' would otherwise
+# rename every file under usr/lib/systemd/system. A word goes here
+# when it is a whole word of the fixed paths sos writes for common
+# reports, plausible as a host's short name, longer than three
+# characters, and replacing it would rename paths. The words of the
+# names of the plugins that ran are kept the same way, see
+# SoSHostnameMap.leave_report_words().
+PATH_WORDS = frozenset((
+    'audit', 'boot', 'cloud', 'compute', 'config', 'controller', 'group',
+    'journal', 'linux', 'local', 'network', 'secure', 'security',
+    'shell', 'status', 'system', 'worker',
+    # of sos_commands/, sos_reports/ and sos_strings/, which a second
+    # run and support tools look for by name
+    'commands', 'reports', 'strings',
+    # systemd's unit types, as of basic.target.wants
+    'automount', 'device', 'mount', 'path', 'scope', 'service', 'slice',
+    'socket', 'swap', 'target', 'timer',
+))
 # what a '-' of an item is written as: itself, doubled in a device mapper
 # name, as 'fedora_osl--db07-root' for a volume group named after the host
 # 'osl-db07', or as systemd escapes one or both
@@ -70,10 +116,8 @@ _HYPHEN = r'(?:--?|(?:\\x2d){1,2})'
 
 class LineTokens():
     """The tokens of one line as it was read, split once per splitter and
-    shared by every token-lookup map that cleans the line. Earlier parsers
-    only ever replace keys in the line, so these tokens hold every token
-    the line still has when a later map looks, apart from tokens of the
-    fake values just written, which no map should find.
+    shared by every token-lookup map that cleans the line, as every parser
+    reads the line as read, see ``LineClaims``.
 
     :param line:    The line as read
     :type line:     ``str``
@@ -88,24 +132,51 @@ class LineTokens():
         try:
             return self._sets[splitter]
         except KeyError:
-            if splitter is BASIC_SPLIT:
-                # the same tokens as the regex gives, in less than half
-                # the time
-                tokens = set(
-                    self.lower.encode('utf-8', 'surrogatepass')
-                    .translate(_SPLIT_TABLE).decode('ascii').split())
-            else:
-                tokens = set(splitter.split(self.lower))
-                tokens.discard('')
+            tokens = set()
+            for piece in _pieces(self.lower):
+                if splitter is BASIC_SPLIT:
+                    # the same tokens as the regex gives, in less than
+                    # half the time
+                    tokens.update(
+                        piece.encode('utf-8', 'surrogatepass')
+                        .translate(_SPLIT_TABLE).decode('ascii').split())
+                else:
+                    tokens.update(splitter.split(piece))
+            tokens.discard('')
             if '\\' in self.lower:
                 # the word after an escape, 'gibson' in '\ngibson', as well
                 # as the word with the escape's letter, which may be one
                 # too, as 'nikon' in 'ELLINGSON\nikon'
-                tokens.update(_ESCAPED_WORD.findall(self.lower))
+                tokens.update(match.group(1) for match
+                              in _ESCAPED_WORD.finditer(self.lower))
             if '[' in self.lower:
-                tokens.update(_COLORED_WORD.findall(self.lower))
+                tokens.update(match.group(1) for match
+                              in _COLORED_WORD.finditer(self.lower))
             self._sets[splitter] = tokens
             return tokens
+
+
+# the length of the pieces a long line's tokens are split from, so that
+# they are never all in one list; and where one may end: right after a
+# character that every splitter splits at, and that no escape a strict
+# one takes whole holds
+_PIECE = 1 << 16
+_PIECE_END = re.compile(r'[ ,"\t]')
+
+
+def _pieces(text):
+    """``text`` in pieces of about ``_PIECE`` characters or more, each
+    ending where ``_PIECE_END`` matches, or at the end: no token spans two.
+    """
+    start = 0
+    while len(text) - start > _PIECE:
+        seek_us = _PIECE_END.search(text, start + _PIECE)
+        if seek_us is None:
+            break
+        end = seek_us.end()
+        yield text[start:end]
+        start = end
+    yield text[start:] if start else text
 
 
 def item_pattern(item):
@@ -329,7 +400,138 @@ def network_overlap(held, item, value, version):
     return None
 
 
-class SoSMap():
+class Pass():
+    """The step of a run that the run's maps are in, which the engine sets
+    once for all of them and each map reads: pass one, an allocation
+    round, pass two and the renames after it. The maps of a run share
+    one, see ``shared_pass()``, which reaches the workers with them; a
+    map made alone has one of its own.
+    """
+
+    def __init__(self):
+        # the one process that gives the run's values, see
+        # SoSMap._check_allocator(); None outside a run
+        self.allocator_pid = None
+        # called before a map gives a new item a value, so the run can
+        # open an allocation round first
+        self.before_allocate = None
+        # whether a text that is one of a map's values is a real item, as
+        # in an archive sos clean has not cleaned, see
+        # SoSMap.taken_as_fake(). Each pass says, from its archive; until
+        # one does, None, it is
+        self.values_real = None
+        # set by freeze(): a map's add() records what it would allocate
+        # as a miss, under miss_context, the path being cleaned, instead
+        self.frozen = False
+        self.miss_context = ''
+        # what the engine returns of the step: the misses, {map: {item:
+        # miss_context}}; every miss_context one was recorded under since
+        # freeze(); how many were recorded, which a cache of answers or of
+        # lines asks about, keeping none that noted a miss; and per map,
+        # the texts taken for values by their shape alone since
+        # take_shaped()
+        self.misses = {}
+        self.missed_in = set()
+        self.misses_noted = 0
+        self.shaped = {}
+
+    def freeze(self):
+        """Stop allocating, for pass two and the renames after it, which
+        only substitute what the allocation round gave out. A map's
+        ``add()`` then records an item it would allocate as a miss, with
+        ``miss_context``, and returns the item unchanged.
+
+        :raises CleanerFatalError: if the maps are frozen already: the
+                                   inner ``thaw()`` would end the outer
+                                   freeze, and drop its misses
+        """
+        if self.frozen:
+            raise CleanerFatalError("the maps are frozen already")
+        self.frozen = True
+        self.missed_in = set()
+
+    def thaw(self):
+        """Allocate again.
+
+        :returns:   The misses recorded while frozen, ``{map: {item:
+                    context}}``
+        :rtype:     ``dict``
+        """
+        self.frozen = False
+        misses, self.misses = self.misses, {}
+        return misses
+
+    @contextlib.contextmanager
+    def looking_up(self):
+        """Have the maps, within this, only replace what they hold: they
+        are frozen, and what they would allocate is not kept."""
+        self.freeze()
+        try:
+            yield
+        finally:
+            self.thaw()
+
+    def note_miss(self, mapping, item):
+        """Record ``item``, which the frozen ``mapping`` does not hold."""
+        self.misses.setdefault(mapping, {}).setdefault(item,
+                                                       self.miss_context)
+        self.missed_in.add(self.miss_context)
+        self.misses_noted += 1
+
+    def take_shaped(self):
+        """The texts each map took for its values by their shape alone,
+        see ``SoSMap.taken_as_fake()``, since this last gave them: values
+        that an archive cleaned before holds and the map does not, none of
+        which a new item may be given, see ``SoSMap.reserve()``.
+
+        :returns:   ``{map: set}``
+        :rtype:     ``dict``
+        """
+        shaped, self.shaped = self.shaped, {}
+        return shaped
+
+    @contextlib.contextmanager
+    def values_as_real(self, real=True):
+        """Set ``values_real`` to ``real`` while in this context."""
+        was, self.values_real = self.values_real, real
+        try:
+            yield
+        finally:
+            self.values_real = was
+
+
+def shared_pass(maps):
+    """Give ``maps``, the maps of one run, one ``Pass``, the first one's,
+    for the engine to set: as the maps of a run are gathered, for its
+    allocation rounds, its context and the engine of each archive.
+
+    :returns:   That ``Pass``
+    :rtype:     ``Pass``
+    """
+    maps = list(maps)
+    if not maps:
+        return Pass()
+    run_pass = maps[0].run_pass
+    for mapping in maps[1:]:
+        mapping.run_pass = run_pass
+    return run_pass
+
+
+class _MadeWhole(type):
+    """The type of every map. It makes the map with ``__init__()``, in
+    which each of the map's classes sets state only, and then has the map
+    load its section of the mapping file through its hooks, see
+    ``SoSMap.made_whole()``: no class sets its state before another
+    loads, and none has to.
+    """
+
+    def __call__(cls, *args, **kwargs):
+        mapping = super().__call__(*args, **kwargs)
+        mapping.made_whole()
+        return mapping
+
+
+class SoSMap(metaclass=_MadeWhole):
     """Standardized way to store items with their obfuscated counterparts.
 
     Each type of sanitization that SoSCleaner supports should have a
@@ -349,13 +551,14 @@ class SoSMap():
       map's ``candidate()`` to what its ``get()`` allocates.
     - The order values are given in: ``allocation_steps``, ``reserve()``,
       ``keep()`` and ``mark_known()``.
-    - The mapping file: ``load_config()``, which carries a count of values
-      on past those the file holds, ``export_entries()``,
-      ``export_section()``, ``merge_entry()``, ``new_entries()``, and
-      ``version`` with ``upgrade()``.
-    - Lookups by compiled regex or by token: ``compile_regexes``,
-      ``match_full_words_only``, ``use_token_lookup``, ``skip_keys``,
-      ``add_regex_item()`` and ``get_regex_fullword()``.
+    - The mapping file, its section given as ``config`` when the map is
+      made and loaded once the map is whole: ``load_config()``, which
+      carries a count of values on past those the file holds,
+      ``export_entries()``, ``export_section()``, ``merge_entry()``,
+      ``new_entries()``, and ``version`` with ``upgrade()``.
+    - Lookups of the items' compiled regexes by token: ``compile_regexes``,
+      ``match_full_words_only``, ``use_token_lookup``, ``skip_keys`` and
+      ``add_regex_item()``.
     """
     # used for regex skips in parser.parse_line()
     ignore_matches = []
@@ -368,9 +571,10 @@ class SoSMap():
     given_items = frozenset()
     # items, in lower case, given no value and kept as written, see keep()
     kept_names = frozenset()
-    # how many misses the maps of this process have noted: a cache asks
-    # whether this moved while it worked out an answer
-    misses_noted = 0
+    # whether every item of the map is a word obfuscated wherever it
+    # stands, as a keyword is: a map that keeps such a word as written
+    # replaces it everywhere too, see heed_whole_words()
+    obfuscated_everywhere = False
     # the steps in which an allocation round takes the map's candidates,
     # as (rank, test, order), see scan.allocation_order(): every map's are
     # taken by rank, each candidate passing the test, which is given the
@@ -389,9 +593,9 @@ class SoSMap():
     # whatever the map holds, and whose values hold only as one round
     # places them, see Prepping.prepare_archive()
     prep_in_pass_one = False
-    # When True, use set-based token lookup instead of compiled_search regex
-    # for the pre-filter in _parse_line_with_compiled_regexes.
-    # Suitable for parsers with simple word items (username, keyword).
+    # whether the compiled regexes of the items a line holds are found by
+    # the line's tokens, see get_matched_items(): a map that compiles them
+    # without it finds none, and a parser refuses it
     use_token_lookup = False
     _token_split_re = BASIC_SPLIT
     # Strict version treats complete escape sequences as delimiters
@@ -423,18 +627,13 @@ class SoSMap():
     # to the file around the sections
     version = 1
 
-    # the process that gives the run's values, see AllocationRounds; None
-    # for a map made outside a run
-    allocator_pid = None
-
     def __init__(self, _static_regex=re.compile(r'(?!)'),
                  strict_tokenisation=False, config=None):
         # Set strict_tokenisation as instance attribute BEFORE any logic that
         # uses it (e.g., token splitter selection below)
         self.strict_tokenisation = strict_tokenisation
-        # called before this map gives a new item a value, so the cleaner
-        # can open an allocation round first
-        self.before_allocate = None
+        # the step of the run the map is in, see Pass
+        self.run_pass = Pass()
         # the keys inserted by the add() in progress, see _allocate()
         self._added = None
         self.initializing = True
@@ -450,22 +649,6 @@ class SoSMap():
         self.unallocated = {}
         # real items about to be given values, see reserve()
         self._reserved = set()
-        # whether a text that is one of the map's values is a real item,
-        # as in an archive sos clean has not cleaned, see taken_as_fake().
-        # Each pass says, from its archive; until one does, None, it is
-        self.values_real = None
-        # the texts taken for values by their shape alone since
-        # take_shaped() last gave them, see taken_as_fake()
-        self._shaped = set()
-        # set by freeze(): add() records what it would allocate in misses,
-        # under miss_context, the path being cleaned, instead
-        self._frozen = False
-        self.misses = {}
-        self.miss_context = ''
-        # every miss_context a miss was recorded under since the map was
-        # last frozen: misses keeps one for each item. A cache of answers or
-        # of lines keeps none that noted a miss, see misses_noted
-        self.missed_in = set()
         # cleared where an item a frozen map does not hold is no miss, see
         # SoSCleanerParser.looking_up_only()
         self.counting_misses = True
@@ -474,8 +657,6 @@ class SoSMap():
         self._regexes_made = set()
         # the item each compiled regex, keyed in lower case, was made from
         self._regex_source = {}
-        self.compiled_regexes = []
-        self.compiled_search = re.compile('(?!)')  # no match
         self._simple_tokens = set()
         self._complex_items = []
         # whether one of them holds a '-', see _HYPHEN
@@ -511,6 +692,19 @@ class SoSMap():
         self.section_discarded = False
         self.section_newer = False
         self.section_error = None
+        # how many values the section loaded gives two items or more, see
+        # shared_values()
+        self.section_shared = 0
+        # this map's section of the mapping file, loaded by made_whole()
+        self._config = config
+
+    def made_whole(self):
+        """Load the section of the mapping file the map was given as
+        ``config``, if any, see ``load_section()``, and make the map ready
+        for lines. The map's type calls it once ``__init__()`` has set the
+        state of every class of the map.
+        """
+        config, self._config = self._config, None
         if config is not None:
             self.load_section(config)
         self.initializing = False
@@ -524,7 +718,9 @@ class SoSMap():
         ``section_discarded`` and ``section_error`` tell the cleaner to
         back the file up and say so. One of a newer version, see
         ``newer_section()``, is neither loaded nor discarded:
-        ``section_newer`` tells the cleaner to say so.
+        ``section_newer`` tells the cleaner to say so. A loaded section
+        that gives one value to more than one item is loaded as it is, and
+        ``section_shared`` counts those values for the cleaner to say so.
 
         :param section:     ``{'version': N, 'entries': {...}}`` plus any
                             container-level keys the map defines
@@ -562,6 +758,8 @@ class SoSMap():
             # real item, and the logs may ship in the archive
             self._discard_section(
                 f"unreadable entry ({type(err).__name__})")
+            return
+        self.section_shared = self.shared_values()
 
     def _own_entries(self, entries):
         """``entries`` without those that give an item itself, which are
@@ -685,28 +883,83 @@ class SoSMap():
         find. The base map keeps nothing for it.
         """
 
-    def leave_module_words(self, words):  # pylint: disable=unused-argument
+    # pylint: disable-next=unused-argument
+    def leave_report_words(self, plugins, modules):
         """Of the items replaced as a word wherever they stand, stop
-        replacing so those that are words of ``words``, the names of the
-        kernel modules of the report, split at '_' and '-', where the map
-        holds them as no name's. The base map leaves none.
-        """
-
-    def leave_plugin_words(self, plugins):  # pylint: disable=unused-argument
-        """Of the items replaced as a word wherever they stand, stop
-        replacing so those that are words of the names of ``plugins``, the
-        plugins that ran for the report: their files and commands put those
-        words in the report's paths. Such an item is then only replaced in
-        the forms that hold more than the word. The base map leaves none.
+        replacing so those that are words a report writes for itself: of
+        the names of ``plugins``, the plugins that ran for the report, whose
+        files and commands put those words in its paths, and of
+        ``modules``, the words of the names of its kernel modules, split at
+        '_' and '-', where the map holds them as no name's. Such an item is
+        then only replaced in the forms that hold more than the word. The
+        base map leaves none.
 
         :param plugins: The names of the plugins that ran for the archive,
                         or for every report of a collect
         :type plugins:  iterable
 
-        :returns:   Every item left so
+        :param modules: The words of its kernel modules' names
+        :type modules:  ``set``
+
+        :returns:   Every item the map leaves so, of a name, to name to the
+                    user
         :rtype:     ``set``
         """
         return set()
+
+    def names_host(self, name):  # pylint: disable=unused-argument
+        """Whether ``name``, a name written right before a dot and what
+        follows it, as rsyslog's remote/<host>.<address>.log writes one,
+        ends in a host's name or domain that the map replaces: what
+        follows it is then the host's, see
+        ``Rounds.allocate_noted()``. Maps of hosts' names override this.
+
+        :param name:    The name as written, in lower case
+        :type name:     ``str``
+
+        :rtype: ``bool``
+        """
+        return False
+
+    def prep_opens(self):
+        """Called as the preppers' round opens, with what other runs
+        committed to the mapping file folded in, for ``prep_notices()``.
+        The base map notes nothing.
+        """
+
+    # pylint: disable-next=unused-argument
+    def prep_notices(self, given, whole):
+        """What the map has to tell the user of what it holds once the
+        preppers fed it.
+
+        :param given:   What the preppers gave the map, ``(item, kind)``
+        :type given:    ``set``
+
+        :param whole:   The items, in lower case, that maps of whole words
+                        replace, see ``whole_items()``
+        :type whole:    ``set``
+
+        :returns:   ``(warning, listing)`` for each notice: a warning for
+                    the console and the sos log, and a line for the console
+                    alone, which a quiet run leaves out, either None
+        :rtype:     ``list``
+        """
+        return []
+
+    @classmethod
+    def review_options(cls, opts):  # pylint: disable=unused-argument
+        """Check and settle the values of the run's options that are this
+        map's, before any map is made.
+
+        :param opts:    The run's options, which this may change
+        :type opts:     ``SoSOptions``
+
+        :returns:   Lines for the console, which a quiet run leaves out
+        :rtype:     ``list``
+
+        :raises Exception: for a value the map cannot take
+        """
+        return []
 
     def implied_items(self, item):  # pylint: disable=unused-argument
         """The items that giving ``item`` its value gives a value as well,
@@ -770,35 +1023,15 @@ class SoSMap():
 
     @property
     def frozen(self):
-        """Whether the map is frozen, see ``freeze()``: it then gives the
-        same answer for an item every time it is asked."""
-        return self._frozen
+        """Whether the map is frozen, see ``Pass.freeze()``: it then gives
+        the same answer for an item every time it is asked."""
+        return self.run_pass.frozen
 
-    def freeze(self):
-        """Stop allocating, for the second pass and the renames after it,
-        which only substitute what the allocation round gave out. ``add()``
-        then records an item it would allocate as a miss, with
-        ``miss_context``, and returns the item unchanged.
-
-        :raises CleanerFatalError: if the map is frozen already: the
-                                   inner ``thaw()`` would end the outer
-                                   freeze, and drop its misses
-        """
-        if self._frozen:
-            raise CleanerFatalError(
-                f"{type(self).__name__} is frozen already")
-        self._frozen = True
-        self.missed_in = set()
-
-    def thaw(self):
-        """Allocate again.
-
-        :returns:   The misses recorded while frozen, ``{item: context}``
-        :rtype:     ``dict``
-        """
-        self._frozen = False
-        misses, self.misses = self.misses, {}
-        return misses
+    @property
+    def misses(self):
+        """What the map recorded while frozen, ``{item: context}``, see
+        ``Pass.note_miss()``."""
+        return self.run_pass.misses.get(self, {})
 
     def _miss(self, item):
         """``add()`` on a frozen map: an item pass one did not find. One
@@ -810,9 +1043,7 @@ class SoSMap():
             value = self.known(item)
             return item if value is None else value
         if self.validate_item(item):
-            self.misses.setdefault(item, self.miss_context)
-            self.missed_in.add(self.miss_context)
-            SoSMap.misses_noted += 1
+            self.run_pass.note_miss(self, item)
         else:
             self._bad_items.add(item)
         return item
@@ -917,6 +1148,38 @@ class SoSMap():
         """
         return value
 
+    def form_key(self, text):
+        """The form that every spelling of ``text``, an item or a value,
+        has, see ``shared_values()``: as ``value_key()`` gives it, in lower
+        case. Maps whose items are written in more ways override this.
+
+        :rtype:         ``str``
+        """
+        return self.value_key(text).lower()
+
+    def shared_values(self):
+        """How many of the values the map holds are each held by two items
+        or more, as a mapping file edited by hand may give them: those
+        items are written alike. Two spellings of one item, see
+        ``form_key()``, hold a value as one item, and the items of a value
+        the map gives out shared, see ``shared_value()``, hold it so by
+        design.
+
+        :rtype:         ``int``
+        """
+        # the first item of each value: no other is read twice
+        holders = {}
+        shared = set()
+        for item, value in self.dataset.items():
+            if not isinstance(value, str) or self.shared_value(value):
+                continue
+            held = self.form_key(value)
+            first = holders.setdefault(held, item)
+            if first is not item and held not in shared and \
+                    self.form_key(first) != self.form_key(item):
+                shared.add(held)
+        return len(shared)
+
     def reserve(self, items):
         """Note real items that are about to be given values, so that no
         value given from here on is one of them. Where a real host is
@@ -958,6 +1221,14 @@ class SoSMap():
         """
         return {item.lower() for item in self.dataset}
 
+    def heed_keywords(self, keywords):
+        """Take ``keywords``, the items given as keywords, in lower case,
+        into account where they decide which of the map's items it keeps
+        as words, before the round's last step, see
+        ``Rounds.allocate_noted()``, as ``heed_whole_words()`` does again
+        before pass two. Maps that keep items as words override this.
+        """
+
     def heed_whole_words(self, words, keywords=frozenset()):
         """Take ``words``, the items of the maps that replace them whole,
         see ``SoSCleanerParser.heed_whole_words()``, into account before
@@ -985,26 +1256,47 @@ class SoSMap():
         self._left_whole = {holder: held for holder, held in words.items()
                             if held}
 
-    def outside_whole_words(self, line, spans):
+    def outside_whole_words(self, line, spans, tokens=None):
         """``spans``, ``(start, end, value)`` of what the map is to replace
         in ``line``, without those inside a longer word of
         ``leave_whole()``, where the map that holds the word finds it: in
         the other forms it may be written in, and places it may stand in,
-        nothing else would replace them.
+        nothing else would replace them. The words are looked for only
+        where there is a span.
+
+        :param tokens:  The tokens of ``line``, see ``get_matched_items()``
+        :type tokens:   ``LineTokens``
+
+        :rtype: iterable
         """
-        if not spans or not self._left_whole:
+        if not self._left_whole:
             return spans
-        kept = [match.span()
-                for holder, words in self._left_whole.items()
-                for item, reg in holder.get_matched_items(line)
-                if item in words
-                for match in reg.finditer(line)]
+        spans = iter(spans)
+        first = next(spans, None)
+        if first is None:
+            return ()
+        spans = itertools.chain((first,), spans)
+        kept = sorted(match.span()
+                      for holder, words in self._left_whole.items()
+                      for item, reg in holder.get_matched_items(line, tokens)
+                      if item in words
+                      for match in reg.finditer(line))
         if not kept:
             return spans
-        return [span for span in spans
-                if not any(start <= span[0] and span[1] <= end
-                           and span[1] - span[0] < end - start
-                           for start, end in kept)]
+        starts = [start for start, _ in kept]
+        # the furthest any of the words that start before each reaches
+        spandex = list(itertools.accumulate((end for _, end in kept), max))
+
+        def outside(span):
+            start, end = span[0], span[1]
+            i = bisect.bisect_left(starts, start)
+            if i and spandex[i - 1] >= end:
+                return False
+            # of those that start where it does, the last ends furthest
+            last = bisect.bisect_right(starts, start, i) - 1
+            return last < i or kept[last][1] <= end
+
+        return (span for span in spans if outside(span))
 
     def taken_as_fake(self, item):
         """Whether ``item``, found in an archive, is taken for one of the
@@ -1017,15 +1309,15 @@ class SoSMap():
         as when the archive was cleaned with another mapping file. A
         parser never takes the values it writes itself for items, as it
         does not look again where it wrote one. A map no pass has told
-        which, see ``values_as_real()``, takes nothing for a value.
+        which, see ``Pass.values_real``, takes nothing for a value.
         """
-        if self.values_real is not False:
+        if self.run_pass.values_real is not False:
             return False
         if self.value_known(item):
             return True
         if not self.value_shaped(item):
             return False
-        self._shaped.add(item)
+        self.run_pass.shaped.setdefault(self, set()).add(item)
         return True
 
     def value_shaped(self, item):
@@ -1039,26 +1331,6 @@ class SoSMap():
             return True
         return self._value_re is not None and \
             self._value_re.match(lowered) is not None
-
-    def take_shaped(self):
-        """The texts ``taken_as_fake()`` took for values by their shape
-        alone since this last gave them: values that an archive cleaned
-        before holds and the map does not, none of which a new item may
-        be given, see ``reserve()``.
-
-        :rtype:     ``set``
-        """
-        shaped, self._shaped = self._shaped, set()
-        return shaped
-
-    @contextlib.contextmanager
-    def values_as_real(self, real=True):
-        """Set ``values_real`` to ``real`` while in this context."""
-        was, self.values_real = self.values_real, real
-        try:
-            yield
-        finally:
-            self.values_real = was
 
     def value_known(self, item):
         """Whether ``item`` is an obfuscated value this map has produced or
@@ -1170,7 +1442,7 @@ class SoSMap():
 
     def add(self, item):
         """Add a particular item to the map, generating an obfuscated pair
-        for it. ``before_allocate``, if set, is called first.
+        for it. The pass's ``before_allocate``, if set, is called first.
 
         Positional arguments:
 
@@ -1180,7 +1452,7 @@ class SoSMap():
             return item
         if item in self.dataset:
             return self.dataset[item]
-        if self._frozen:
+        if self.run_pass.frozen:
             return self._miss(item)
         if not self.validate_item(item):
             self._bad_items.add(item)
@@ -1189,8 +1461,8 @@ class SoSMap():
             return item
         # before the round, which would take the mapping file's lock
         self._check_allocator()
-        if self.before_allocate is not None:
-            self.before_allocate()
+        if self.run_pass.before_allocate is not None:
+            self.run_pass.before_allocate()
             # the round it opened may have taken in another run's
             # entries: the item, or a value that is this very string
             if self.ignore_item(item):
@@ -1203,7 +1475,7 @@ class SoSMap():
         """Raise ``CleanerFatalError`` in a process other than the one
         that gives the run's values, as a worker of pass one, which only
         finds items."""
-        if self.allocator_pid not in (None, os.getpid()):
+        if self.run_pass.allocator_pid not in (None, os.getpid()):
             raise CleanerFatalError(
                 f"{self.cname} was asked to give a value in a worker "
                 f"process, where items are only found")
@@ -1228,8 +1500,9 @@ class SoSMap():
                 self.add_regex_item(key)
 
     def add_regex_item(self, item):
-        """Add an item to the regexes dict and then re-sort the list that the
-        parsers will use during parse_line()
+        """Add an item to those the map has regexes for, and file it for
+        the token lookup the parsers find them by, see
+        ``get_matched_items()``.
 
         :param item:    The unobfuscated item to generate a regex for
         :type item:     ``str``
@@ -1237,7 +1510,7 @@ class SoSMap():
         # a key equal to a value is looked for in every archive: where the
         # archive takes it for the value, see taken_as_fake(), the parser
         # leaves it as written
-        with self.values_as_real():
+        with self.run_pass.values_as_real():
             if self.ignore_item(item):
                 return
         # skip items already in the _regexes_made set and items detected by
@@ -1247,55 +1520,31 @@ class SoSMap():
             # we do re.I everywhere, so unify the item
             self._regex_source.setdefault(item.lower(), item)
             item = item.lower()
-            # save the item in a set to avoid clobbering existing regexes,
-            # as searching this set is significantly faster than searching
-            # through the actual compiled_regexes list, especially for very
-            # large collections of entries
             self._regexes_made.add(item)
-            # don't iteratively build compiled_regexes and compiled_search
-            # during initialisation, that is redundant;
-            # generate_compiled_regexes is called at the end of init
+            # during initialisation, generate_compiled_regexes() files them
+            # all at the end
             if self.initializing:
                 return
-            # add the item, Pattern tuple directly to the compiled_regexes list
-            # and then sort the existing list, rather than rebuild the list
-            # from scratch every time we add something like we would do if we
-            # tracked/saved the item and the Pattern() object in a dict or in
-            # the set above
             if self.use_token_lookup:
                 # its regex is compiled when a line first holds it
                 self._file_token_item(item)
-            else:
-                _reg = self.get_regex_result(item)
-                self.compiled_regexes.append((item, _reg))
-                self.compiled_regexes.sort(
-                    key=lambda x: len(x[0]), reverse=True)
-                self.generate_compiled_regexes(only_search=True)
 
-    def generate_compiled_regexes(self, only_search=False):
-        keys = sorted(self._regexes_made, key=len, reverse=True)
-        if self.use_token_lookup:
-            if not only_search:
-                self._regex_dict = _ItemRegexes(self._regexes_made,
-                                                self.get_regex_result)
-            self._simple_tokens = set()
-            self._complex_items = []
-            self._hyphenated = False
-            self._complex_index = {}
-            self._complex_sizes = {}
-            self._complex_always = []
-            for item in self._regexes_made:
-                self._file_token_item(item)
-        else:
-            if not only_search:
-                self.compiled_regexes = [
-                    (item, self.get_regex_result(item)) for item in keys
-                ]
-            pattern = "|".join([f'{self.get_regex_escape(k)}' for k in keys])
-            self.compiled_search = re.compile(
-                self.get_regex_fullword(pattern),
-                flags=re.I
-            )
+    def generate_compiled_regexes(self):
+        """File every item the map has a regex for, for the token lookup,
+        each regex compiled when a line first holds its item. A map that
+        does not look items up by token files none."""
+        if not self.use_token_lookup:
+            return
+        self._regex_dict = _ItemRegexes(self._regexes_made,
+                                        self.get_regex_result)
+        self._simple_tokens = set()
+        self._complex_items = []
+        self._hyphenated = False
+        self._complex_index = {}
+        self._complex_sizes = {}
+        self._complex_always = []
+        for item in self._regexes_made:
+            self._file_token_item(item)
 
     def _is_simple_token(self, item):
         """Whether ``item`` is one token of a line, found by looking it up
@@ -1375,21 +1624,17 @@ class SoSMap():
         return [item for item in self._complex_items if item in line_lower]
 
     def get_matched_items(self, line, tokens=None):
-        """Return (item, regex) pairs for items that match in the line.
+        """The ``(item, regex)`` pairs of the items the line holds, the
+        longest first: those of one token found among the line's tokens,
+        and the others as a substring, through their first token. A map
+        that does not look items up by token finds none.
 
-        For token-lookup maps, returns only the specific items found via
-        set intersection / substring matching, rather than the full
-        compiled_regexes list.
-
-        For regex-based maps, falls back to returning all compiled_regexes
-        when compiled_search matches (original behavior).
-
-        :param tokens:  The tokens of the line as read, shared with the
-                        other maps; split from ``line`` when not given
+        :param tokens:  The tokens of ``line`` as read, shared with the
+                        other maps; split from it when not given
         :type tokens:   ``LineTokens``
         """
         if self.use_token_lookup:
-            line_lower = line.lower()
+            line_lower = line.lower() if tokens is None else tokens.lower
             if self._hyphenated and \
                     ('--' in line_lower or '\\x2d' in line_lower):
                 # looked at as written too, see _HYPHEN
@@ -1430,8 +1675,6 @@ class SoSMap():
             if len(result) > 1:
                 result.sort(key=lambda x: len(x[0]), reverse=True)
             return result
-        if self.compiled_search.search(line):
-            return self.compiled_regexes
         return []
 
     def get_known(self, key):
@@ -1473,10 +1716,6 @@ class SoSMap():
         if self.strict_tokenisation:
             return rf'(?={item}){STRICT_BEFORE}{item}{STRICT_AFTER}'
         return rf'(?={item}){WORD_BEFORE}{item}{WORD_AFTER}'
-
-    def get_regex_fullword(self, item):
-        item = rf'(?:{item})'
-        return self._apply_word_boundaries(item)
 
     def get_regex_result(self, item):
         """Generate the object/value that is used by the parser when iterating

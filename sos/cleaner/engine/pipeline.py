@@ -13,21 +13,25 @@ steps the parent takes for it, driven by an ``ArchivePipeline`` that runs
 its extraction, its two passes and its repack in child processes.
 """
 
+import contextlib
 import os
 import re
+import shutil
 import sys
+import tempfile
 
 from datetime import datetime
 from multiprocessing import connection
 
 from sos.cleaner.archives import extract_archive
 from sos.cleaner.engine.context import ArchiveCounts
-from sos.cleaner.engine import FilePart
+from sos.cleaner.engine import FilePart, free_path
 from sos.cleaner.exceptions import (CleanerFatalError, error_text,
                                     system_failure)
-from sos.cleaner.engine.scan import (REMOVE, ScanResult, manifest_plugins,
-                                     skipped_by_all)
-from sos.cleaner.engine.workers import Step, WorkerFailed, WorkerPool
+from sos.cleaner.engine.scan import (CERTIFICATE, REMOVE, ScanResult,
+                                     manifest_plugins, skipped_by_all)
+from sos.cleaner.engine.workers import (FileProgress, Step, WorkerFailed,
+                                        WorkerPool)
 from sos.utilities import ProgressBar, get_human_readable
 
 # the names of compressed files, as logrotate's rotated logs, which are
@@ -124,18 +128,6 @@ def unrenamed_text(count):
             f"keep names that were to be obfuscated")
 
 
-def free_path(dirpath, name):
-    """``name`` in ``dirpath``, or where something has that name already,
-    the first of ``name``-1, ``name``-2 and so on that nothing has.
-    """
-    path = os.path.join(dirpath, name)
-    taken = 0
-    while os.path.lexists(path):
-        taken += 1
-        path = os.path.join(dirpath, f"{name}-{taken}")
-    return path
-
-
 def archive_worker(pool):
     """Body of one worker process of ``pool``, a ``WorkerPool``: take the
     pool's files, or parts of files, one after another until none is
@@ -145,33 +137,34 @@ def archive_worker(pool):
     sends back the archive's counts, the misses, ``{map key: {item:
     path}}``, the names of the files it removed because they could not be
     cleaned, the renames it made, see ``note_rename()``, what it made of
-    each part, see ``FileEngine.join_parts()``, and every path it left an
-    item in.
+    each part, see ``FileEngine.join_parts()``, every path it left an
+    item in, and the names it gave the files it cleaned, which the parent
+    gives them, see ``FileEngine.rename_files()``.
     """
     arc = pool.archive
     engine = arc.engine
+    if pool.root is not None:
+        arc.extracted_path = pool.root
     result = ScanResult() if pool.task == 'scan' else None
     written = []
     try:
         if pool.task == 'obfuscate':
             arc.renames = []
-            for parser in engine.parsers:
-                parser.mapping.freeze()
+            engine.renaming = []
+            engine.run_pass.freeze()
         # no map changes in this process from here on
+        engine.run_pass.values_real = not arc.cleaned_before
         for parser in engine.parsers:
-            parser.mapping.values_real = not arc.cleaned_before
             parser.remember()
         while True:
             item = pool.next_file()
             if item is None:
                 if result is None:
+                    found, left = engine.pass_misses()
                     result = (arc.files_obfuscated_count,
                               arc.total_sub_count, arc.removed_file_count,
-                              {p.map_file_key: p.mapping.misses
-                               for p in engine.parsers if p.mapping.misses},
-                              engine.failed_files, arc.renames, written,
-                              set().union(*(p.mapping.missed_in
-                                            for p in engine.parsers)))
+                              found, engine.failed_files, arc.renames,
+                              written, left, engine.renaming)
                 try:
                     pool.send(result)
                 except OSError as e:
@@ -181,6 +174,7 @@ def archive_worker(pool):
                     )
                 break
             file, size = item
+            engine.progress = FileProgress(pool, size)
             if pool.task == 'scan':
                 if isinstance(file, FilePart):
                     engine.scan_part(file, result)
@@ -190,7 +184,7 @@ def archive_worker(pool):
                 written.append(engine.obfuscate_part(file))
             else:
                 engine.obfuscate_arc_file(file)
-            pool.file_done(size)
+            engine.progress.done()
     except KeyboardInterrupt:
         # catch user's interruption cleanly in the child process
         engine.drop_parts(written)
@@ -203,6 +197,16 @@ def archive_worker(pool):
     except Exception as err:
         pool.send_failure(repr(err))
         raise
+
+
+def add_summary(summary, more):
+    """Fold ``more``, what an allocation round's step added, ``{map key:
+    {item: position}}``, into ``summary``, what the steps before it added.
+    """
+    for key, added in more.items():
+        found = summary.setdefault(key, {})
+        for item, position in added.items():
+            found.setdefault(item, position)
 
 
 def add_misses(misses, found):
@@ -265,12 +269,19 @@ class ArchiveRun():
         self.pool = None
         # what pass one found, until the allocation round has used it
         self.result = None
+        # where a dry run of a directory target unpacks its '--pack-dir'
+        # tarballs, and what pass one found in the target itself while
+        # their files are scanned, see shadow_packed()
+        self.shadow = None
+        self.held = []
         # the classification of its files the collect's scan gave, which
         # takes the place of pass one and the round
         self.found = None
         self.md = None
         # the compressed files pass two removes
         self.compressed = []
+        # the certificates pass two writes as text, by their paths as found
+        self.certificates = set()
         self.started = None
         # what end_pass_two() counted, for complete()
         self.counts = None
@@ -346,12 +357,62 @@ class ArchiveRun():
         :type parts:    iterable of ``ScanResult``
         """
         result = ScanResult()
-        for part in parts:
+        held, self.held = self.held, []
+        for part in held + list(parts):
             result.merge(part)
         result.join_parts()
         with self.context.rounds.values_as_found(self.archive):
+            if self.shadow is not None:
+                try:
+                    with self.in_shadow():
+                        self.scan_names(result)
+                finally:
+                    self.remove_shadow()
             self.scan_names(result)
         self.result = result
+
+    def shadow_packed(self):
+        """Unpack the '--pack-dir' tarballs of a directory target in a dry
+        run, which leaves the target as it is, into a scratch directory of
+        the tmp dir instead, each as its directory of the archive, see
+        ``unpack_dirs()``, so that pass one goes on over their files there
+        as a real run's scans them in the target, see ``in_shadow()``.
+
+        :returns:   Whether any was unpacked
+        :rtype:     ``bool``
+        """
+        archive = self.archive
+        if archive.is_extracted or not archive.read_only or \
+                not archive.packed_dirs:
+            return False
+        base = os.path.join(archive.tmpdir, 'cleaner')
+        os.makedirs(base, exist_ok=True)
+        self.shadow = tempfile.mkdtemp(prefix='packed-', dir=base)
+        try:
+            if archive.unpack_dirs(into=self.shadow):
+                return True
+        except BaseException:
+            self.remove_shadow()
+            raise
+        self.remove_shadow()
+        return False
+
+    @contextlib.contextmanager
+    def in_shadow(self):
+        """Within this, the archive's files are those ``shadow_packed()``
+        unpacked, at their paths in the archive."""
+        archive = self.archive
+        was, archive.extracted_path = archive.extracted_path, self.shadow
+        try:
+            yield
+        finally:
+            archive.extracted_path = was
+
+    def remove_shadow(self):
+        """Remove what ``shadow_packed()`` unpacked, if anything."""
+        shadow, self.shadow = self.shadow, None
+        if shadow is not None:
+            shutil.rmtree(shadow, ignore_errors=True)
 
     def scan_names(self, result):
         """Pass one over the names the parent renames after the workers,
@@ -362,12 +423,17 @@ class ArchiveRun():
         """
         scan_names(self.archive, self.context.parsers, result)
 
-    def allocate(self):
+    def allocate(self, last=True):
         """The allocation round for what pass one found. It readies the
         archive for pass two, or for a dry run ends with it: what the round
         gave new values is proposed, see ``RunResults.propose()``, with
         where it was first seen as a path that starts with the archive's
         name, and the archive's extraction is removed.
+
+        :param last:    Whether it is the last pass one of the run, after
+                        which the short names left as written are said,
+                        see ``RunContext.warn_of_short_names()``
+        :type last:     ``bool``
 
         :returns:   Whether pass two follows
         :rtype:     ``bool``
@@ -376,10 +442,16 @@ class ArchiveRun():
         result, self.result = self.result, None
         with rounds.locked(), rounds.values_as_found(self.archive):
             summary = rounds.allocate(result)
-        # and those of the manifest sos report --clean writes once cleaned
-        plugins = result.plugins | manifest_plugins(
-            self.archive.latest_manifest())
-        self.context.leave_plugin_words(plugins, result.files)
+            # and those of the manifest sos report --clean writes once
+            # cleaned
+            plugins = result.plugins | manifest_plugins(
+                self.archive.latest_manifest())
+            self.context.leave_plugin_words(plugins, result.files)
+            self.context.heed_keywords()
+            add_summary(summary, rounds.allocate_noted(result))
+        self.context.add_short_names(summary)
+        if last:
+            self.context.warn_of_short_names()
         if self.dry:
             for key, booty in summary.items():
                 for item, position in booty.items():
@@ -400,6 +472,8 @@ class ArchiveRun():
         self.compressed = sorted(
             name for name, action in (files or {}).items()
             if action.action == REMOVE and COMPRESSED.search(name))
+        self.certificates = {name for name, action in (files or {}).items()
+                             if action.action == CERTIFICATE}
         if not self.archive.is_tarfile:
             # cleaned where it is, not in an extraction of ours
             self.context.results.changed_in_place = True
@@ -428,8 +502,10 @@ class ArchiveRun():
         misses = {}
         failed = []
         written = []
+        renaming = []
         self.missed_in = set()
-        for foc, tsc, rfc, found, dropped, renamed, made, left in parts:
+        for foc, tsc, rfc, found, dropped, renamed, made, left, named in \
+                parts:
             files_obfuscated_count += foc
             total_sub_count += tsc
             removed_file_count += rfc
@@ -437,13 +513,14 @@ class ArchiveRun():
             self.missed_in.update(left)
             failed.extend(dropped)
             written.extend(made)
+            renaming.extend(named)
             # before the parent's own renames, which these parents predate
             for parent, new_name, old_name, current in renamed:
                 archive.ledger.note_rename(parent, new_name, old_name,
                                            current=current)
         unrenamed = []
         with context.rounds.values_as_found(archive):
-            joined = self.rename(misses, unrenamed, written)
+            joined = self.rename(misses, unrenamed, written, renaming)
             top_name = joined[0]
             files_obfuscated_count += joined[1]
             total_sub_count += joined[2]
@@ -459,13 +536,13 @@ class ArchiveRun():
             self.report_missed_in())
         return top_name, self.counts
 
-    def rename(self, misses, unrenamed, written=()):
+    def rename(self, misses, unrenamed, written=(), renaming=()):
         """What pass two leaves to the parent: the files the workers
-        cleaned in parts, put together and renamed, see
-        ``FileEngine.join_parts()``; directory names and symlinks; and the
-        name the archive is repacked under. They run with the maps frozen,
-        as the workers' renames did, so a name pass one did not see is
-        added to ``misses`` rather than given a value.
+        cleaned in parts, put together; the names of the files the workers
+        cleaned, see ``FileEngine.rename_files()``; directory names and
+        symlinks; and the name the archive is repacked under. They run
+        with the maps frozen, as the workers did, so a name pass one did
+        not see is added to ``misses`` rather than given a value.
 
         :param misses:      The workers' misses, ``{key: {item: path}}``
         :type misses:       ``dict``
@@ -477,18 +554,26 @@ class ArchiveRun():
         :param written:     What the workers made of each part
         :type written:      ``list`` of ``PartWritten``
 
+        :param renaming:    The names the workers gave the files they
+                            cleaned, see ``FileEngine.obfuscate_filename()``
+        :type renaming:     ``list``
+
         :returns:   The archive's obfuscated name, and how many of the
                     files put together had matches, and how many
         :rtype:     ``tuple``, ``(str, int, int)``
 
         :raises CleanerFatalError: if the archive's name cannot be cleaned
         """
-        frozen = []
+        run_pass = self.context.run_pass
+        run_pass.freeze()
+        engine = self.archive.engine
         try:
-            for parser in self.context.parsers:
-                parser.mapping.freeze()
-                frozen.append(parser)
-            joined = self.archive.engine.join_parts(written)
+            engine.renaming = list(renaming)
+            try:
+                joined = engine.join_parts(written)
+                engine.rename_files(engine.renaming)
+            finally:
+                engine.renaming = None
             unrenamed.extend(self.rename_directories())
             unrenamed.extend(self.rename_symlinks())
             self.archive.engine.set_miss_context('')
@@ -502,10 +587,10 @@ class ArchiveRun():
                 name = name.removesuffix('-obfuscated')
             return (self.context.obfuscate_string(name),) + joined
         finally:
-            for parser in frozen:
-                self.missed_in.update(parser.mapping.missed_in)
-            add_misses(misses, {p.map_file_key: p.mapping.thaw()
-                                for p in frozen})
+            self.missed_in.update(run_pass.missed_in)
+            thawed = run_pass.thaw()
+            add_misses(misses, {p.map_file_key: thawed.get(p.mapping, {})
+                                for p in self.context.parsers})
 
     def rename_symlinks(self):
         """Iterate over symlinks in the archive and obfuscate their names.
@@ -558,7 +643,8 @@ class ArchiveRun():
         dirpath, name = os.path.split(symlink)
         target = os.readlink(symlink)
         new_name = archive.fit_name_max(obfuscate(name))
-        new_target = archive.fit_path_name_max(obfuscate(target), target)
+        new_target = self._text_target(rel_path, target) or \
+            archive.fit_path_name_max(obfuscate(target), target)
         if new_name == name:
             if new_target != target:
                 # replaced where it is, in one step
@@ -576,6 +662,34 @@ class ArchiveRun():
         # where the directory renames have left it
         archive.note_rename(os.path.dirname(rel_path),
                             os.path.basename(new_path), name, current=True)
+
+    def _text_target(self, rel_path, target):
+        """Where the link at ``rel_path`` in the archive, to ``target``,
+        is to point once its target, a certificate, is written as text
+        under another name, see ``FileEngine.certificate_to_text()``: at
+        that, by the path the renames gave it, as it named the certificate,
+        from its own directory or from the archive's root. None for a link
+        to anything else.
+        """
+        ledger = self.archive.ledger
+        if not self.certificates or ledger is None:
+            return None
+        link_was = ledger.original(rel_path)
+        if os.path.isabs(target):
+            found = os.path.normpath(target.lstrip('/'))
+        else:
+            found = os.path.normpath(
+                os.path.join(os.path.dirname(link_was), target))
+        if found not in self.certificates:
+            return None
+        text = ledger.current(found)
+        top = self.archive.extracted_path
+        if not os.path.isfile(os.path.join(top, text)):
+            return None
+        if os.path.isabs(target):
+            return f"/{text}"
+        return os.path.relpath(os.path.join(top, text),
+                               os.path.join(top, os.path.dirname(rel_path)))
 
     def rename_directories(self):
         """For all directories that exist within the archive, obfuscate the
@@ -755,6 +869,8 @@ class ArchiveRun():
             results.unscanned.append(name)
         self.archive.engine.file_actions = None
         self.pool = self.step = self.result = None
+        self.held = []
+        self.remove_shadow()
         self.remove_extraction()
         self.stage = self.FAILED
 
@@ -861,6 +977,10 @@ class ArchivePipeline():
             self.children.stop()
             self._hide_bar()
             raise
+        # where the last archive to scan was given up instead
+        if not self.context.results.short_names_said:
+            self._hide_bar()
+            self.context.warn_of_short_names()
         self.results.completed_reports.extend(
             run.archive for run in self.runs if run.cleaned)
         if len(self.runs) > 1:
@@ -999,7 +1119,9 @@ class ArchivePipeline():
                           (run.index, task))
 
     def _allocate(self, run):
-        if not run.allocate():
+        last = all(other is run or other.found is not None or
+                   other.stage > ArchiveRun.SCANNED for other in self.runs)
+        if not run.allocate(last):
             run.stage = ArchiveRun.DONE
             return
         self._start_rewrite(run)
@@ -1122,6 +1244,14 @@ class ArchivePipeline():
             f"{run.pool.why_broken()}; some files were not obfuscated")
 
     def _scanned(self, run, parts):
+        if run.shadow is None and not run.held and run.shadow_packed():
+            # pass one goes on over the files of the tarballs, unpacked
+            # elsewhere, and the archive stays where it is for the rest
+            run.held = list(parts)
+            with run.in_shadow():
+                run.pool = self._pool(run, 'scan')
+            run.pool.root = run.shadow
+            return
         run.end_pass_one(parts)
         run.stage = ArchiveRun.SCANNED
 
