@@ -1,6 +1,6 @@
 [![Main Pipeline](https://github.com/sosreport/sos/actions/workflows/main-pipeline.yaml/badge.svg)](https://github.com/sosreport/sos/actions/workflows/main-pipeline.yaml)
 [![Documentation Status](https://app.readthedocs.org/projects/sos/badge/?version=main)](https://sos.readthedocs.io/en/main/)
-[![](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
+[![](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
 [![sosreport](https://snapcraft.io/sosreport/badge.svg)](https://snapcraft.io/sosreport)
 [![Fedora package](https://img.shields.io/fedora/v/sos?color=darkgreen)](https://packages.fedoraproject.org/pkgs/sos/sos/)
 [![Ubuntu Package Version](https://img.shields.io/ubuntu/v/sos?color=darkgreen)](https://launchpad.net/ubuntu/+source/sos)
