@@ -32,3 +32,14 @@ debian/debhelper-build-stamp
 
 # tox
 .tox
+
+# Agents and the like
+.claude/
+.cursor/
+.cursor-chat-history
+.codex/
+.windsurf/
+.devin/
+.openclaw/
+*.local.json
+prompts/
