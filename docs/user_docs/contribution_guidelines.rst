@@ -4,7 +4,7 @@ Contribution Guidelines
 Code Requirements and Style Guidelines
 --------------------------------------
 
--  **python-3.8** is the minimum python version target for sos. All code
+-  **python-3.9** is the minimum python version target for sos. All code
    contributions **must** function on this version.
 
    -  This is due to downstream requirements for distributions that ship
