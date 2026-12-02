@@ -503,6 +503,24 @@ class MapFileTests(unittest.TestCase):
             self.assertEqual(log_text(text, '/map.json'), text)
 
 
+def _made_by_another_user(link):
+    """An ``os.lstat()`` that says ``link`` belongs to a user other than
+    root and the one running the tests, which a test cannot make it as
+    root: patched in for the ``os`` module, it reads every other path as
+    it is.
+    """
+    real_lstat = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        found = real_lstat(path, *args, **kwargs)
+        if os.fspath(path) != link:
+            return found
+        fields = list(found)
+        fields[stat.ST_UID] = max(os.geteuid(), 1000) + 1
+        return os.stat_result(fields)
+    return lstat
+
+
 class MapFileCommitTests(unittest.TestCase):
     """Every commit merges into the file as it is on disk, under a lock on a
     sidecar file, and never overwrites a key already there"""
@@ -603,9 +621,20 @@ class MapFileCommitTests(unittest.TestCase):
                 {'10.0.0.1': '98.0.0.1'})})
             # a new file is its owner's alone
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
-            groups = [gid for gid in os.getgroups() if gid != os.getgid()]
-            if groups:
-                os.chown(path, -1, groups[0])
+            groups = []
+            for gid in os.getgroups():
+                if gid == os.getgid():
+                    continue
+                try:
+                    os.chown(path, -1, gid)
+                except OSError as err:
+                    # a group a rootless container shows as the overflow
+                    # gid is one no file may be given
+                    if err.errno not in (errno.EINVAL, errno.EPERM):
+                        raise
+                    continue
+                groups.append(gid)
+                break
             os.chmod(path, 0o660)
             _commit(MapFile(path), {'ip_map': self._section(
                 {'10.0.0.2': '98.0.0.2'})})
@@ -664,7 +693,7 @@ class MapFileCommitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as workdir:
             for shared in (False, True):
                 where = join(workdir, f'shared{shared}')
-                os.mkdir(where)
+                os.mkdir(where, 0o700)
                 path = join(where, 'mapping')
                 _commit(MapFile(path), {'ip_map': self._section(
                     {'10.0.0.1': '98.0.0.1'})})
@@ -694,7 +723,8 @@ class MapFileCommitTests(unittest.TestCase):
                 own, where = (join(workdir, f'{name}{shared}')
                               for name in ('own', 'shared'))
                 for directory in (own, where):
-                    os.mkdir(directory)
+                    # whatever the umask, only this user may write there
+                    os.mkdir(directory, 0o700)
                 their_map = join(own, 'mapping')
                 with open(their_map, 'w', encoding='utf-8') as theirs:
                     theirs.write('gibson')
@@ -705,8 +735,8 @@ class MapFileCommitTests(unittest.TestCase):
                 # this user's own link, where only they may write
                 if not shared:
                     check_kind(path)
-                with mock.patch('sos.cleaner.mapfile.os.geteuid',
-                                return_value=os.geteuid() + 1):
+                with mock.patch('sos.cleaner.mapfile.os.lstat',
+                                _made_by_another_user(path)):
                     with self.assertRaises(OSError) as err:
                         check_kind(path)
                 self.assertIn('another user', str(err.exception))
