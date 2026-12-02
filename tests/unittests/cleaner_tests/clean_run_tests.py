@@ -929,9 +929,10 @@ class CleanerLifetimeTests(unittest.TestCase):
             # pylint: disable-next=unused-argument
             def gone(pipeline):
                 # as a progress bar writing to a pipe whose reader is gone,
-                # once the file was made writable to be cleaned
+                # once the file was made writable to be cleaned; root,
+                # who needs no owner bits to write, is never given them
                 modes.append(stat.S_IMODE(os.stat(hosts).st_mode))
-                if modes[-1] != 0o400:
+                if modes[-1] != 0o400 or os.geteuid() == 0:
                     raise BrokenPipeError(32, 'Broken pipe')
 
             with mock.patch.object(ArchivePipeline, '_show_progress', gone):

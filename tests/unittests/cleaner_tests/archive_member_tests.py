@@ -844,7 +844,14 @@ def _craft_tree(root, members, when):
     for name, kind, mode, uid, _, _ in reversed(members):
         path = join(root, name)
         if os.geteuid() == 0:
-            os.lchown(path, uid, uid)
+            try:
+                os.lchown(path, uid, uid)
+            except OSError as err:
+                # root in a user namespace, as a rootless container, has
+                # no such ids to give
+                if err.errno != errno.EINVAL:
+                    raise
+                raise unittest.SkipTest(f"uid {uid} is not mapped here")
         if kind != tarfile.SYMTYPE:
             os.chmod(path, mode)
         os.utime(path, (when, when), follow_symlinks=False)
