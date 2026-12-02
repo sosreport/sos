@@ -12,6 +12,7 @@
 import json
 import logging
 import os
+import re
 import tempfile
 import sys
 import time
@@ -70,14 +71,26 @@ class SoSComponent():
         "verbosity": 0
     }
 
-    # files in collected archive that might contain upload password
-    files_with_upload_passwd = [
+    # files in the collected archive that may capture the sos command
+    # line, and with it secret option values
+    files_with_cmdline_secrets = [
         "sos_logs/sos.log",
         "sos_reports/manifest.json",
         "sos_commands/process/ps_*",
         "sos_commands/selinux/ps_*",
         "sos_commands/systemd/systemctl_status_--all",
     ]
+
+    # CLI options whose value isa secret and must be redacted
+    # wherever an sos command line is captured (i.e. sos.log,
+    # or manifest cmdline).
+    cmdline_secret_opts = (
+        'upload-pass',
+        'upload-s3-access-key',
+        'upload-s3-secret-key',
+        'encrypt-pass',
+        'registry-password',
+    )
 
     def __init__(self, parser, parsed_args, cmdline_args):
         self.parser = parser
@@ -388,22 +401,29 @@ class SoSComponent():
 
         self.archive.set_debug(self.opts.verbosity > 2)
 
-    def _obfuscate_upload_passwords(self):
-        # obfuscate strings like:
-        # --upload-pass=PASSWORD
-        # --upload-pass PASSWORD
+    @classmethod
+    def _cmdline_secret_regexes(cls):
+        # Lets capture both --opt VALUE and --opt=VALUE
+        opt_re = (r"(--(?:"
+                  + "|".join(re.escape(opt) for opt in cls.cmdline_secret_opts)
+                  + r")[\s=]+)((?:(?!\s--).)+)")
+        # embedded creds in the upload subsystem
+        url_re = r"(--upload-url[\s=]+\S+://.*:)([^@]*)"
+        return opt_re, url_re
+
+    def _obfuscate_cmdline_secrets(self):
+        # Here's where we redact secret option values from every
+        # archived file that may have captured an sos command line, i.e.:
+        # --encrypt-pass=PASSWORD
         # --upload-url https://user:PASSWORD@some.url
-        # in both sos_logs/sos.log and in sos_reports/manifest.json
-        # and several sos_commands/* places from plugins's collected data
         _arc_path = self.archive.get_archive_path()
-        for path in self.files_with_upload_passwd:
+        opt_re, url_re = self._cmdline_secret_regexes()
+        for path in self.files_with_cmdline_secrets:
             for f in Path(_arc_path).glob(path):
                 # get just the relative path that archive works with
                 f = os.path.relpath(f, _arc_path)
-                for re in [r"(--upload-pass[\s=]+)\S+",
-                           r"(--upload-url[\s=]+\S+://.*:)([^@]*)",
-                           r"(--upload-s3-secret-key[\s=]+)\S+"]:
-                    self.archive.do_file_sub(f, re, r"\1********")
+                self.archive.do_file_sub(f, opt_re, r"\1********")
+                self.archive.do_file_sub(f, url_re, r"\1********")
 
     def add_ui_log_to_stdout(self):
         ui_console = logging.StreamHandler(sys.stdout)
