@@ -52,11 +52,9 @@ class HostnamePrepper(SoSPrepper):
     audit_logs_re = r'\shostname=(' + hostname_re.pattern + r')'
     audit_kind = 'audit'
 
-    local_hostnames = []
     # one label, as resolv.conf may name a domain: elsewhere, as in sssd's
     # 'domains = default', such a word names no domain
     label_re = re.compile(r'[a-zA-Z][a-zA-Z0-9-]*')
-    single_labels = set()
 
     # the sssd settings that name domains and realms, and those that name
     # hosts, the servers
@@ -78,6 +76,12 @@ class HostnamePrepper(SoSPrepper):
         'ldap_backup_uri',
         'dyndns_server'
     }
+
+    def __init__(self, options):
+        super().__init__(options)
+        # of each archive in turn, see _get_items_for_hostname()
+        self.local_hostnames = []
+        self.single_labels = set()
 
     def _sssd_value_to_name(self, value):
         """Reduce one sssd configuration value to the DNS name it holds.

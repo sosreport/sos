@@ -37,7 +37,7 @@ NOT_AFTER_PAIR = r'(?<!(?<![0-9]\.)(?<![0-9]\.[0-9])[0-9a-fA-F]{2}:)'
 IPV6_REG_8HEX = (
     rf'({NOT_AFTER_PAIR}(?<!::)(?:[^:|0-9a-fA-F-])?' + RUN_START +
     r'(?:[0-9a-fA-F]{2}(?::|-)){7}'
-    r'[0-9a-fA-F]{2}(?:\'|\")?(?:\/|\,|\-|\.|\s|$))'
+    r'[0-9a-fA-F]{2}(?![0-9a-fA-F]|[:\-_][0-9a-fA-F]))'
 )
 # aabb:ccee:ddee:ffaa
 # - but disallow "substrings"
@@ -186,10 +186,6 @@ class SoSMacParser(SoSCleanerParser):
     LEAD = 4
     regex_pattern = re.compile(
         rf'(({IPV6_REG_8HEX})|({IPV6_REG_4HEX})|({IPV4_REG}))'
-    )
-    obfuscated_patterns = (
-        '53:4f:53',
-        '534f:53'
     )
     parser_skip_files = [
         'sos_commands/.*/modinfo.*'
@@ -364,8 +360,6 @@ class SoSMacParser(SoSCleanerParser):
     def _scan_pattern(self, line):
         found = []
         for text, start in self._pattern_texts(line):
-            if self._taken_as_fake(text):
-                continue
             item = self.mapping.candidate(self._key(text)[0])
             if item is not None:
                 found.append((item, start))
@@ -379,8 +373,6 @@ class SoSMacParser(SoSCleanerParser):
             if self._claimed(start, end):
                 continue
             count += 1
-            if self._taken_as_fake(text):
-                continue
             key, sep = self._key(text)
             new_match = self.mapping.get(key)
             # an item the map has no value for comes back as the map
@@ -397,10 +389,3 @@ class SoSMacParser(SoSCleanerParser):
                 found.append(iaid)
         self._claim(found)
         return count
-
-    def _taken_as_fake(self, text):
-        """Whether the MAC ``text`` is taken for a value: in an archive
-        sos clean has cleaned before, every address that starts as the
-        values do, see ``SoSMap.taken_as_fake()``."""
-        return self.mapping.run_pass.values_real is False and \
-            text.startswith(self.obfuscated_patterns)

@@ -15,7 +15,8 @@ import math
 
 from sos.cleaner.mappings import (HeldNetworks, OccupiedRanges, SoSMap,
                                   block_at, has_prefix_length,
-                                  network_overlap, no_prefix_length)
+                                  known_interface, network_overlap,
+                                  no_prefix_length)
 
 # every fake global address lies under 534f::/16 and every fake unique local
 # (fc00::/7) address under fd53::/16. 534f::/16 is unassigned, so a real
@@ -342,12 +343,15 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
         value = self.dataset.get(item)
         if value is None:
             value = self.dataset.get(item.lower())
-        if value is None and '/' not in item:
-            try:
-                value = self._known_host(ipaddress.IPv6Address(item))
-            except ValueError:
-                return None
-        return value
+        if value is not None:
+            return value
+        try:
+            iface = ipaddress.IPv6Interface(item)
+        except ValueError:
+            return None
+        if '/' not in item:
+            return self._known_host(iface.ip)
+        return known_interface(self, iface, iface.network.compressed)
 
     def real_forms(self, item):
         # the address as found, and as an allocated address is spelled

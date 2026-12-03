@@ -117,6 +117,8 @@ class SoSHostnameParser(SoSCleanerParser):
         top-level domain, as an open tail, see ``LineClaims``: a later
         parser replaces what it finds there, as the keyword parser does
         such a label given as a keyword, and the value stands elsewhere.
+        A first label the value writes as it is, as the common word
+        'vault' of 'vault.myhost.example.com', is not claimed at all.
         """
         return super()._claim(self._opened(found), ordered)
 
@@ -125,6 +127,10 @@ class SoSHostnameParser(SoSCleanerParser):
         line = self._claims.line
         for start, end, value in found:
             text = line[start:end]
+            head = text.split('.', 1)[0]
+            if head != text and value.startswith(f"{head}."):
+                start += len(head) + 1
+                text, value = text[len(head) + 1:], value[len(head) + 1:]
             text_end, value_end = len(text), len(value)
             while True:
                 cut = self._last_label.search(text, 0, text_end)
@@ -249,7 +255,10 @@ class SoSHostnameParser(SoSCleanerParser):
             self.parse_string_for_keys(word) != word
 
     def scan_name(self, name):
-        return list(self._scan_matches(name, self.mapping.candidate_in_name))
+        # with the finders that run in a name, as the other name paths
+        with self._naming():
+            return list(self._scan_matches(name,
+                                           self.mapping.candidate_in_name))
 
     def scan_items(self, line):
         """A line that names the client of a login, see _LOGIN, is scanned

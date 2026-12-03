@@ -19,8 +19,9 @@ from sos.cleaner.finders.ntpq_peers import NTPQ_PEERS
 # remote address with nothing between them, as in '-2001:db8:77:80::3'
 _PEER = re.compile(r'[*+#ox.\-]([0-9a-fA-F]*:[0-9a-fA-F:]*)(?=\s)')
 # such a row as ntpq writes it without -w, which cuts the remote column to
-# 15 characters: '+2001:470:1:258: '
-_CUT_PEER = re.compile(r'[*+#ox.\-]([0-9a-fA-F:]{15})(?=\s)')
+# 15 characters: '+2001:470:1:258: ', or ' 2001:470:1:258: ' for a peer
+# not taken
+_CUT_PEER = re.compile(r'[ *+#ox.\-]([0-9a-fA-F:]{15})(?=\s)')
 
 
 class NtpqPeersIPv6(Finder):
@@ -58,7 +59,7 @@ class CutNtpqPeersIPv6(CutLastIPv6):
     files = NTPQ_PEERS
 
     def find(self, line):
-        if not line or line[0] not in '*+#ox.-':
+        if not line or line[0] not in ' *+#ox.-':
             return []
         peer = _CUT_PEER.match(line)
         if peer is None or peer.group(1).count(':') < 2:

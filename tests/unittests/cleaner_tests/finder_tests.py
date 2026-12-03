@@ -370,8 +370,17 @@ class FinderTests(unittest.TestCase):
                                 for _, line in cls_lines), finder)
                     for rel_name, line in cls_lines:
                         with parser.in_file(rel_name):
-                            self.assertNotEqual(parser.parse_line(line)[0],
-                                                line)
+                            cleaned = parser.parse_line(line)[0]
+                        self.assertNotEqual(cleaned, line)
+                        # each value is written in the form of its item
+                        for finder in giving:
+                            if not finder.runs_in(rel_name):
+                                continue
+                            found = {item[0] for item in finder.find(line)}
+                            if found:
+                                self.assertTrue(found & {
+                                    item[0] for item in finder.find(cleaned)},
+                                    (finder, line, cleaned))
 
     def test_every_finder_is_run_by_its_parser_and_none_tie(self):
         # every finder is a parser's, which runs it, and no two of a map tie
@@ -388,8 +397,12 @@ class FinderTests(unittest.TestCase):
             self.assertTrue(cls.find is not Finder.find or
                             not cls.gives_values and
                             cls.resolve is not Finder.resolve, cls)
-        ranks = [(cls.map_file_key, cls.priority) for cls in finder_classes()]
-        self.assertEqual(len(ranks), len(set(ranks)))
+        ranks = {}
+        for cls in finder_classes():
+            ranks.setdefault((cls.map_file_key, cls.priority),
+                             []).append(cls.__name__)
+        self.assertEqual({rank: names for rank, names in ranks.items()
+                          if len(names) > 1}, {})
 
     def test_a_finder_of_a_stage_its_parser_does_not_run_stops_it(self):
         # of stage 'pattern', one with no pattern() to call
@@ -704,12 +717,15 @@ class FinderFormTests(_ArchiveFixture, unittest.TestCase):
         for cut, value in (('2001:470:1:258:', server),
                            ('2610:20:6f15:15', net),
                            ('2620:fe:7:1:250', None)):
-            line = f"*{cut}{rest}"
-            with self.subTest(cut=cut):
-                found, written = self._in(parser, ntpq, line)
-                self.assertEqual(found, [])
-                self.assertEqual(written, line if value is None else
-                                 f"*{value[:15].ljust(15)}{rest}")
+            # a space for the tally of a peer not taken
+            for tally in '* ':
+                line = f"{tally}{cut}{rest}"
+                with self.subTest(cut=cut, tally=tally):
+                    found, written = self._in(parser, ntpq, line)
+                    self.assertEqual(found, [])
+                    self.assertEqual(
+                        written, line if value is None else
+                        f"{tally}{value[:15].ljust(15)}{rest}")
         # a whole address is given a value, as NtpqPeersIPv6 gives one
         line = f"+2001:db8::1:2:3{rest}"
         self.assertIn(('2001:db8::1:2:3', 1), self._in(parser, ntpq, line)[0])
@@ -948,6 +964,27 @@ class FinderFormTests(_ArchiveFixture, unittest.TestCase):
                 'still logged in')
         self.assertEqual(self._in(parser, 'sos_commands/login/last', line)[0],
                          [('cereal.ellingson.com', 22)])
+
+    def test_an_ntpq_peer_name_cut_short_is_one_in_its_domain(self):
+        parser = SoSHostnameParser(config={})
+        parser.mapping.add_domain('ellingson.com')
+        parser.generate_item_regexes()
+        ntpq = 'sos_commands/ntp/ntpq_-p'
+        rest = ' 10.0.0.1         2 u   33   64  377    0.123    0.010   0.002'
+        for tally, cut in (('*', 'cereal.ellingso'), (' ', 'cereal.ellingso'),
+                           ('-', 'razor.ellingson')):
+            line = f"{tally}{cut}{rest}"
+            with self.subTest(tally=tally, cut=cut):
+                written = self._in(parser, ntpq, line)[1]
+                name = f"{cut.split('.', maxsplit=1)[0]}.ellingson.com"
+                self.assertEqual(
+                    written,
+                    f"{tally}{parser.mapping.get(name)[:15].ljust(15)}{rest}")
+        # a name not cut, and one in no loaded domain
+        for field in ('gibson.local', 'ntp1.example.co'):
+            line = f"*{field.ljust(15)}{rest}"
+            with self.subTest(field=field):
+                self.assertEqual(self._in(parser, ntpq, line)[0], [])
 
     def test_a_host_name_last_cut_short_is_one_in_its_domain(self):
         parser = SoSHostnameParser(config={})
@@ -1508,11 +1545,21 @@ class KnownFormTests(unittest.TestCase):
         ))
 
     def test_an_ipv4_mapped_address_written_in_hex(self):
-        ip = _frozen(self, SoSIPParser(config={}), 'peer 10.44.17.24 up')
+        # pass one gives it a value, as the IPv4 address in it, and one
+        # with a prefix length the address in its IPv4 network
+        self.assertEqual(
+            SoSIPParser(config={}).scan_line(
+                'from ::ffff:a2c:1119 port 22 net ::ffff:a2c:1100/120 '
+                'host ::ffff:a2c:1118/128'),
+            [('10.44.17.25', 12), ('10.44.17.0/24', 40),
+             ('10.44.17.24', 65)])
+        ip = _frozen(self, SoSIPParser(config={}), 'peer 10.44.17.24 up',
+                     'net 10.44.17.0/24')
         fake = int(ipaddress.IPv4Address(ip.mapping.known('10.44.17.24')))
         high, low = fake >> 16, fake & 0xffff
+        net = int(ipaddress.IPv4Network(
+            ip.mapping.known('10.44.17.0/24')).network_address)
         gid = 'GID[  3]:  0000:0000:0000:0000:0000:ffff:{}, RoCE v2'
-        self.assertEqual(ip.scan_line('from ::ffff:a2c:1119 port 22'), [])
         self._assert_cleaned(ip, (
             (gid.format('0a2c:1118'), gid.format(f"{high:04x}:{low:04x}")),
             ('from ::ffff:a2c:1118 port 22',
@@ -1520,31 +1567,27 @@ class KnownFormTests(unittest.TestCase):
             ('to 0:0:0:0:0:ffff:a2c:1118',
              f"to 0:0:0:0:0:ffff:{high:x}:{low:x}"),
             ('to ::FFFF:0A2C:1118.', f"to ::FFFF:{high:04X}:{low:04X}."),
-            # one the map does not know, and addresses that are not mapped
-            ('from ::ffff:a2c:1119 port 22', 'from ::ffff:a2c:1119 port 22'),
+            ('host ::ffff:a2c:1118/128',
+             f"host ::ffff:{high:x}:{low:x}/128"),
+            ('net ::ffff:a2c:1100/120',
+             f"net ::ffff:{net >> 16:x}:{net & 0xffff:x}/120"),
+            # addresses that are not mapped
             ('via fe80::ffff:a2c:1118', 'via fe80::ffff:a2c:1118'),
             ('via 2001:db8::ffff:a2c:1118', 'via 2001:db8::ffff:a2c:1118'),
             ('via ::1:ffff:a2c:1118', 'via ::1:ffff:a2c:1118'),
             ('via ::ffff:a2c:1118:1', 'via ::ffff:a2c:1118:1'),
-            ('net ::ffff:a2c:1100/120', 'net ::ffff:a2c:1100/120'),
+            ('net ::ffff:a2c:1100/64', 'net ::ffff:a2c:1100/64'),
         ))
-        # where the IPv4 address is known, the IPv6 parser, which cleans a
-        # line after the IPv4 parser, leaves the address in full alone, and
-        # gives it its own value only where the IPv4 address is unknown
+        # the IPv6 parser, which cleans a line after the IPv4 parser,
+        # leaves the address in full alone
         v6 = SoSIPv6Parser(config={})
-        for line in (gid.format('0a2c:1118'), gid.format('0a2c:1119')):
-            for item, _ in v6.scan_line(line):
-                v6.mapping.get(item)
+        for item, _ in v6.scan_line(gid.format('0a2c:1118')):
+            v6.mapping.get(item)
         _frozen(self, v6)
         engine = FileEngine(mock.Mock(), False, 'obfuscate')
         engine.parsers = [ip, v6]
         self.assertEqual(engine.obfuscate_line(gid.format('0a2c:1118')),
                          (gid.format(f"{high:04x}:{low:04x}"), 1))
-        full = '0000:0000:0000:0000:0000:ffff:0a2c:1119'
-        self.assertEqual(
-            engine.obfuscate_line(gid.format('0a2c:1119')),
-            (gid.format('0a2c:1119').replace(full, v6.mapping.known(full)),
-             1))
 
     def test_a_mac_mask_and_an_oui_under_one_are_kept(self):
         mac = SoSMacParser(config={})
@@ -1777,6 +1820,45 @@ class AuditHexTests(unittest.TestCase):
         self.assertEqual(
             self._text(lines[8]),
             f"\x1b[Aping {maps['ip_map'].get('10.44.13.203')}\x7f")
+
+    def test_the_hex_of_every_field_auditd_writes_so_is_cleaned(self):
+        cleaner, _, cleaned = _clean_in_place(self, {
+            'var/log/audit/audit.log':
+                f"type=OBJ_PID {self.HEAD} opid=4242 oauid=1000 "
+                f"ocomm={_hex('ssh zerocool')}\n"
+                f"type=VIRT_RESOURCE {self.HEAD} msg='virt=kvm "
+                f"resrc=disk vm={_hex('db zerocool')} "
+                f"new-disk={_hex('/srv/zerocool.qcow2')} res=success'\n",
+            'sos_commands/login/lastlog_-u_1000-60000':
+                'Username Port From Latest\nzerocool pts/0 - Mon\n',
+            'sos_logs/sos.log': 'quiet\n'})
+        user = {p.map_file_key: p.mapping
+                for p in cleaner.parsers}['username_map'].get('zerocool')
+        lines = cleaned['var/log/audit/audit.log'].splitlines()
+        self.assertEqual(self._text(lines[0]), f"ssh {user}")
+        texts = [bytes.fromhex(hexed).decode() for hexed in
+                 re.findall(r'(?:vm|new-disk)=([0-9A-F]+)', lines[1])]
+        self.assertEqual(texts, [f"db {user}", f"/srv/{user}.qcow2"])
+
+    def test_hex_named_by_a_keyword_is_cleaned_all_the_same(self):
+        # the field names, as keywords, are replaced in the line: its
+        # hex is read first, as pass one reads it
+        cleaner, _, cleaned = _clean_in_place(self, {
+            'var/log/audit/audit.log':
+                f"type=USER_CMD {self.HEAD} msg='cwd=\"/root\" "
+                f"cmd={_hex('ssh admin@10.44.13.200')} res=success'\n"
+                f"type=TTY {self.HEAD} data={_hex('ping 10.44.13.201')}\n",
+            'sos_logs/sos.log': 'quiet\n'}, keywords=['data', 'cmd'])
+        ips = {p.map_file_key: p.mapping for p in cleaner.parsers}['ip_map']
+        lines = cleaned['var/log/audit/audit.log'].splitlines()
+        for line, text in zip(lines, (
+                f"ssh admin@{ips.get('10.44.13.200')}",
+                f"ping {ips.get('10.44.13.201')}")):
+            with self.subTest(text=text):
+                self.assertNotIn('cmd=', line)
+                self.assertNotIn('data=', line)
+                hexed = re.search(r'=([0-9A-F]{8,})', line).group(1)
+                self.assertEqual(bytes.fromhex(hexed).decode(), text)
 
     def test_audit_records_in_any_file_are_read_for_hex(self):
         # the kernel's, as it writes them when auditd does not take them

@@ -13,6 +13,7 @@ import time
 import unittest
 from os.path import join
 
+from sos.cleaner.finders.ipv6_reverse_dns import IPv6ReverseDNS
 from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.mac_parser import SoSMacParser
 from sos.cleaner.codecs.mac import eui64_mac, with_eui64
@@ -171,6 +172,25 @@ class AddressPatternTests(unittest.TestCase):
             self.assertNotIn(value, [again.dataset[item] for item in sixes])
             self.assertEqual(again.get('2001:db8:99::/96'),
                              mapping.get('2001:db8:99::/96'))
+
+    def test_a_known_address_before_a_port_in_a_name_is_replaced(self):
+        parser = SoSIPv6Parser(config={})
+        parser.parse_line('inet6 2001:db8::1/64 scope global')
+        fake = parser.mapping.known('2001:db8::1')
+        # as udev names an iSCSI disk under /dev/disk/by-path
+        name = 'ip-2001:db8::1:3260-iscsi-iqn.2001-04.com.example:lun-0'
+        self.assertEqual(parser.parse_string_for_keys(name),
+                         name.replace('2001:db8::1', fake))
+
+    def test_a_reverse_name_is_written_in_the_case_it_was(self):
+        finder = IPv6ReverseDNS(None)
+        # digits alone are no upper case
+        self.assertEqual(finder.write('534f:0:0:1::/32', '0.0.0.0.1.0.0.2'),
+                         '0.0.0.0.f.4.3.5')
+        self.assertEqual(finder.write('534f:0:0:1::/32', '8.B.D.0.1.0.0.2'),
+                         '0.0.0.0.F.4.3.5')
+        self.assertEqual(finder.write('534f:0:0:1::/32', '8.b.d.0.1.0.0.2'),
+                         '0.0.0.0.f.4.3.5')
 
     def test_names_for_reverse_dns(self):
         lines = ['inet 10.11.12.13/24 brd 10.11.12.255',
@@ -902,6 +922,31 @@ class MacLongRunTests(unittest.TestCase):
                 self.assertEqual(parser.scan_line(line), [])
         self.assertEqual(list(parser.mapping.dataset), [self.MAC])
 
+    def test_an_eui64_address_is_replaced_whole_whatever_follows(self):
+        parser = self._parser()
+        eui = '00:02:c9:03:00:11:22:33'
+        fake = parser.mapping.get(eui)
+        for sep in (':', '-'):
+            written = eui.replace(':', sep)
+            for before, after in (('', '}'), ('', ']'), ('(', ')'),
+                                  ('"', '";'), ('eui.', ';')):
+                line = f"guid {before}{written}{after} end"
+                with self.subTest(line=line):
+                    self.assertEqual(parser.parse_line(line)[0],
+                                     f"guid {before}{fake}{after} end")
+        # what the six-octet forms were, they are
+        get = parser.mapping.get
+        for line, cleaned in (
+                ('r=52:54:00:77:bb:00-52:54:00:77:bb:ff',
+                 f"r={get('52:54:00:77:bb:00')}-{get('52:54:00:77:bb:ff')}"),
+                (f'name {self.MAC}-eth0', f'name {self.FAKE}-eth0'),
+                (f'name {self.MAC}-5', f'name {self.FAKE}-5'),
+                ('host 52-54-00-77-38-44-10.77.1.99',
+                 f"host {get('52:54:00:77:38:44')}-10.77.1.99"),
+                ('pxe 01-52-54-00-c0-ff-ee', f'pxe 01-{self.FAKE}')):
+            with self.subTest(line=line):
+                self.assertEqual(parser.parse_line(line)[0], cleaned)
+
     def test_each_address_of_a_range_is_its_own(self):
         # as oVirt's engine-config writes its pools
         line = ('MacPoolRanges=00:1a:4a:16:01:51-00:1a:4a:16:01:e6,'
@@ -1163,6 +1208,28 @@ class LinkLocalMacTests(_ArchiveFixture, unittest.TestCase):
                 self.assertEqual(parser.scan_line(line), [])
                 self.assertEqual(parser.parse_line(line)[0], line)
         self.assertEqual(parser.mapping.dataset, {})
+
+    def test_a_link_local_name_for_reverse_dns_agrees_with_its_mac(self):
+        parser = SoSMacParser(config={})
+        fake = parser.parse_line(
+            'link/ether 52:54:00:12:34:56 brd ff:ff:ff:ff:ff:ff')[0].split()[1]
+        address = ipaddress.IPv6Address('fe80::5054:ff:fe12:3456')
+        written = ipaddress.IPv6Address(
+            parser.parse_line(f"ll {address} x")[0].split()[1])
+        self.assertIn(fake.replace(':', '')[6:], written.exploded.replace(
+            ':', ''))
+        for name in (address.reverse_pointer,
+                     address.reverse_pointer.upper()):
+            line = f"{name}. IN PTR host."
+            with self.subTest(name=name):
+                # found by pass one, as the address is
+                self.assertEqual(SoSMacParser(config={}).scan_line(line),
+                                 [('52:54:00:12:34:56', 0)])
+                cleaned = written.reverse_pointer
+                if name.isupper():
+                    cleaned = cleaned.upper()
+                self.assertEqual(parser.parse_line(line)[0],
+                                 f"{cleaned}. IN PTR host.")
 
     def test_both_passes_clean_a_mac_seen_only_in_an_address(self):
         workdir, root = self._fixture({

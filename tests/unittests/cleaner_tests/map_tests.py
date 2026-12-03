@@ -23,6 +23,7 @@ from sos.cleaner.parsers.mac_parser import SoSMacParser
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
 from sos.cleaner.parsers.keyword_parser import SoSKeywordParser
 from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser
+from sos.cleaner.parsers.username_parser import SoSUsernameParser
 from sos.cleaner.mappings.ip_map import SoSIPMap
 from sos.cleaner.mappings.mac_map import SoSMacMap
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
@@ -1324,6 +1325,31 @@ class MapHookTests(unittest.TestCase):
                     p.mapping for p in parsers))
                 self.assertEqual(RunContext.owner_name(context, 'davinci'),
                                  written)
+
+    def test_an_owner_with_a_domain_is_written_by_its_login(self):
+        users = SoSUsernameParser({})
+        for login in ('kate', 'plague', 'ellingson\\acidburn'):
+            users.mapping.add(login)
+        users.generate_item_regexes()
+        hosts = SoSHostnameParser({})
+        hosts.mapping.add_domain('ellingson.com')
+        parsers = [users, hosts]
+        context = mock.Mock(parsers=parsers, run_pass=shared_pass(
+            p.mapping for p in parsers))
+        get = users.mapping.get
+        for name, written in (
+                ('kate@ELLINGSON.COM', get('kate')),
+                ('ELLINGSON\\plague', get('plague')),
+                ('ELLINGSON+plague', get('plague')),
+                # known whole, as the maps write it
+                ('ELLINGSON\\acidburn', get('ellingson\\acidburn')),
+                # a login no map knows, which a person's id then leaves out
+                ('ELLINGSON\\joey', 'ELLINGSON\\joey')):
+            with self.subTest(name=name):
+                self.assertEqual(RunContext.owner_name(context, name),
+                                 written)
+                self.assertNotIn('ELLINGSON', written.upper()
+                                 if written != name else '')
 
     def test_a_map_takes_only_the_kinds_of_item_it_has(self):
         words = SoSKeywordMap()

@@ -21,10 +21,6 @@ _QUICK_CHECK = re.compile(r'[:\-_](?:[0-9a-fA-F]{2}[:\-_]){4}')
 # than one octet, as in 'fdb add:aa:bb:cc:dd:ee:ff' or 'vlan-1-aa-bb-...':
 # the pattern takes such a word for the start of a longer run and matches
 # nothing there, so only an address the map knows is replaced
-# a 48-bit address after a separator that ends a word of hex digits other
-# than one octet, as in 'fdb add:aa:bb:cc:dd:ee:ff' or 'vlan-1-aa-bb-...':
-# the pattern takes such a word for the start of a longer run and matches
-# nothing there, so only an address the map knows is replaced
 AFTER_HEX_WORD = re.compile(
     r'(?<![0-9a-fA-F])(?:[0-9a-fA-F]|[0-9a-fA-F]{3,})[:\-_]'
     r'((?:[0-9a-fA-F]{2}[:\-_]){5}[0-9a-fA-F]{2})'

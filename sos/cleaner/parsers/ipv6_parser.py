@@ -45,7 +45,7 @@ class SoSIPv6Parser(SoSCleanerParser):
     # '2001:db8::1.0.111'.
     _address = (
         r"((?:(([0-9a-fA-F]{1,4})(:[0-9a-fA-F]{1,4}){7})|"
-        r"(([0-9a-fA-F]{1,4}(:[0-9a-fA-F]{0,4}){0,5}))"
+        r"(([0-9a-fA-F]{1,4}(:[0-9a-fA-F]{0,4}){0,6}))"
         r"(?<=[0-9a-fA-F])::(([0-9a-fA-F]{1,4}"
         r"(:[0-9a-fA-F]{1,4}){0,5})?))"
         r"(\/(?:12[0-8]|1[01][0-9]|[1-9]?[0-9])(?!\d))?)"
@@ -209,7 +209,10 @@ class SoSIPv6Parser(SoSCleanerParser):
                 if value is not None:
                     found.append((match.start(1), match.end(), value))
                     continue
-            value = self.mapping.known(text)
-            if value is not None:
-                found.append((match.start(1), match.end(1), value))
+            for end in self._reading_ends(name, match.start(1),
+                                          match.end(1)):
+                known = self._known_reading(name, match.start(1), end)
+                if known is not None:
+                    found.append(known)
+                    break
         return self._claim_outside(name, found)

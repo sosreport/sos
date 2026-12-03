@@ -18,11 +18,6 @@ from sos.cleaner.finders import Finder
 # other hex by its shape, so either is only looked up. A match runs on to
 # the end of the hex digits it ends in, so one longer than either form is
 # inside a longer run; what comes before it is checked by bare_macs()
-# a 48-bit address written as 12 digits with no separators, or as Cisco
-# writes it, three groups of four joined by dots. Neither is told from
-# other hex by its shape, so either is only looked up. A match runs on to
-# the end of the hex digits it ends in, so one longer than either form is
-# inside a longer run; what comes before it is checked by bare_macs()
 BARE_MAC = re.compile(
     r'[0-9a-fA-F]{4}(?:[0-9a-fA-F]{8}|\.[0-9a-fA-F]{4}\.[0-9a-fA-F]{4})'
     r'[0-9a-fA-F]*'
@@ -32,12 +27,7 @@ HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
 # that may hold a 48-bit address, as NetworkManager writes one in a lease,
 # 'CLIENTID=010050569a3c1e': the hardware type of Ethernet then the
 # address, and each length of LONG_RUN_LAYOUTS that holds one
-# the lengths in digits of a client identifier or DUID written as bare hex
-# that may hold a 48-bit address, as NetworkManager writes one in a lease,
-# 'CLIENTID=010050569a3c1e': the hardware type of Ethernet then the
-# address, and each length of LONG_RUN_LAYOUTS that holds one
 BARE_ID_DIGITS = frozenset((14, 20, 28, 30, 38))
-# a GUID as 16 digits, after '0x' as ibstat writes one, or alone
 # a GUID as 16 digits, after '0x' as ibstat writes one, or alone
 GUID_DIGITS = re.compile(
     r'(?<![0-9a-zA-Z])(?:0x)?([0-9a-fA-F]{16})(?![0-9a-zA-Z])')

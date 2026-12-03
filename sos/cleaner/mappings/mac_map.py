@@ -83,8 +83,8 @@ class SoSMacMap(SoSMap):
     mac_template = '53:4f:53:%s:%s:%s'
     mac6_template = '53:4f:53:ff:fe:%s:%s:%s'
     mac6_quad_template = '534f:53ff:fe%s:%s%s'
-    # as the parser takes them, see SoSMacParser.obfuscated_patterns: the
-    # first octet, 0x53, has the group bit set, so no real host's starts so
+    # in any case and with any separator, as the map's keys are: the first
+    # octet, 0x53, has the group bit set, so no real host's starts so
     _value_re = re.compile(r'^(?:53:4f:53|534f:53)')
     compile_regexes = False
     # after the address and host maps, by where each was first seen

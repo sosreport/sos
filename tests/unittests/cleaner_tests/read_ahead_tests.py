@@ -219,6 +219,14 @@ class ReadAheadTests(unittest.TestCase):
                             tar.extractfile(member).read().decode()
         return found
 
+    def test_what_each_prepper_reads_is_listed_with_a_parser_disabled(self):
+        cleaner, _ = self._clean(disable_parsers=['username'])
+        with self.assertLogs('sos', level='DEBUG') as logs:
+            cleaner.execute()
+        cleaner.finalize()
+        self.assertFalse([line for line in logs.output
+                          if 'Could not list' in line], logs.output)
+
     def test_a_wildcard_in_one_node_makes_a_domain_of_a_name_in_another(self):
         self.NODES = {
             'acidburn': {'var/log/messages': 'domain: apps.ocp.example.com\n'},

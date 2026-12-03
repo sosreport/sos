@@ -1449,6 +1449,23 @@ class PrepSourceReadingTests(unittest.TestCase):
                 'Error looking up domain users\n'}))
         self.assertEqual(sorted(items), [])
 
+    def test_the_full_names_of_directory_ids_past_60000_are_keywords(self):
+        prepper = UsernamePrepper(SoSOptions(usernames=[]))
+        passwd = 'sos_commands/getent/getent_passwd'
+        items = prepper.get_items_for_map('keyword', _stub_report({
+            passwd: ''.join(f"{line}\n" for line in (
+                # as SSSD and systemd-homed give them
+                'kate:*:1234600005:1234600005:Kate Libby:/home/kate:/bin/zsh',
+                'dade:x:60010:60010:Dade Murphy:/home/dade:/bin/bash',
+                'eugene:x:1001:1001:Eugene Belford:/home/eugene:/bin/bash',
+                # no person's
+                'nobody:x:65534:65534:Kernel Overflow User:/:/sbin/nologin',
+                'systemd-dyn:x:61184:61184:Dynamic User:/:/usr/sbin/nologin',
+                'root:x:0:0:Super User:/root:/bin/bash',
+                'unset:x:4294967295:4294967295:Hal Unset:/:/sbin/nologin'))}))
+        self.assertEqual(sorted(items),
+                         ['Dade Murphy', 'Eugene Belford', 'Kate Libby'])
+
     def test_a_domain_login_named_as_a_plugin_that_ran_keeps_its_domain(self):
         # as the manifest lists the plugins, though some wrote no command
         # output, and as sos_commands/ holds the others

@@ -12,6 +12,7 @@ import ipaddress
 import re
 
 from sos.cleaner.finders import Finder
+from sos.cleaner.finders.ipv6_reverse_dns import REVERSE_NAME
 from sos.cleaner.codecs.ipv6 import (compact_addresses, compact_form,
                                      netstat_addresses, socket_addresses,
                                      socket_form)
@@ -34,9 +35,10 @@ class EUI64LinkLocal(Finder):
     as surely as the MAC itself does, and the IPv6 parser keeps link-local
     addresses as they are. Every one found is counted.
 
-    Each is found as ``(start, end, mac, (compact, flip))``: ``compact``
-    for an address /proc/net writes as 32 digits, and ``flip`` whether the
-    universal/local bit was flipped.
+    Each is found as ``(start, end, mac, (form, flip))``: ``form`` 'compact'
+    for an address /proc/net writes as 32 digits, 'reverse' for one named
+    for reverse DNS, its digits in reverse order a label each, else None;
+    and ``flip`` whether the universal/local bit was flipped.
     """
 
     map_file_key = 'mac_map'
@@ -75,8 +77,18 @@ class EUI64LinkLocal(Finder):
         for start, end, item in compact_addresses(line):
             key = self.key(item.split('/', maxsplit=1)[0])
             if key is not None:
-                found.append((start, end, key[0], (True, key[1])))
-        if 'fe80:' not in line.lower():
+                found.append((start, end, key[0], ('compact', key[1])))
+        lower = line.lower()
+        if 'ip6.arpa' in lower:
+            for name in REVERSE_NAME.finditer(line):
+                digits = name.group(1)[::-2]
+                if len(digits) != 32:
+                    continue
+                key = self.key(str(ipaddress.IPv6Address(int(digits, 16))))
+                if key is not None:
+                    found.append((name.start(1), name.end(1), key[0],
+                                  ('reverse', key[1])))
+        if 'fe80:' not in lower:
             return found
         # netstat writes the port after the address, with a colon
         columns = netstat_addresses(line)
@@ -87,16 +99,23 @@ class EUI64LinkLocal(Finder):
         for start, end, address in spans:
             key = self.key(address)
             if key is not None:
-                found.append((start, end, key[0], (False, key[1])))
+                found.append((start, end, key[0], (None, key[1])))
         return found
 
     def write(self, value, written, how=None):
         """The address with the interface ID formed from the MAC's value,
         so that the two stay as consistent as they were."""
-        compact, flip = how
-        if compact:
+        form, flip = how
+        if form == 'compact':
             address = ipaddress.IPv6Address(int(written, 16))
             return compact_form(with_eui64(address.compressed, value, flip))
+        if form == 'reverse':
+            address = ipaddress.IPv6Address(int(written[::-2], 16))
+            nibbles = compact_form(
+                with_eui64(address.compressed, value, flip))
+            if written.isupper():
+                nibbles = nibbles.upper()
+            return '.'.join(reversed(nibbles))
         return with_eui64(written, value, flip)
 
 
