@@ -12,6 +12,7 @@ import errno
 import gzip
 import io
 import json
+import logging
 import lzma
 import os
 import shutil
@@ -27,7 +28,7 @@ from sos.cleaner import SoSCleaner
 from sos.cleaner.archives.members import Meta, MemberLedger, member_parts
 from sos.cleaner.exceptions import CleanerFatalError
 from sos.cleaner.archives import (SoSObfuscationArchive, extract_archive,
-                                  top_directory)
+                                  top_directory, unpack_dir)
 from sos.cleaner.engine.context import RunContext, RunOptions
 from sos.cleaner.engine import FileEngine
 from sos.cleaner.archives.generic import DataDirArchive
@@ -524,8 +525,9 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
         with tarfile.open(tar_path, 'w') as tf:
             for name, kind, extra in members:
                 info = tarfile.TarInfo(name=name)
-                if kind == 'symlink':
-                    info.type = tarfile.SYMTYPE
+                if kind in ('symlink', 'hardlink'):
+                    info.type = tarfile.SYMTYPE if kind == 'symlink' \
+                        else tarfile.LNKTYPE
                     info.linkname = extra
                     tf.addfile(info)
                 elif kind == 'chrdev':
@@ -574,6 +576,27 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
         if how == 'cut xz':
             os.truncate(f'{tar_path}.xz', os.path.getsize(tar_path) // 50)
         return f'{tar_path}.xz', at
+
+    def test_a_tarball_not_under_one_top_directory_is_no_report(self):
+        for shape, members in (
+                ('flat', [('hosts', 'file', b'10.0.0.1 gibson\n'),
+                          ('motd', 'file', b'hack the planet\n')]),
+                ('two tops', [('sosreport-host/etc/hosts', 'file', b'x\n'),
+                              ('extra/notes', 'file', b'y\n')]),
+                ('one file', [('sosreport-host', 'file', b'x\n')]),
+                # one of them named as the tarball is
+                ('stem and more', [('stem/etc/hosts', 'file', b'x\n'),
+                                   ('more/etc/hosts', 'file', b'y\n')])):
+            with self.subTest(shape=shape), \
+                    tempfile.TemporaryDirectory() as dest:
+                stem = join(dest, 'stem.tar')
+                shutil.move(self._write_tar(members), stem)
+                with self.assertRaises(ValueError) as err:
+                    extract_archive(stem, dest)
+                self.assertEqual(str(err.exception),
+                                 'stem.tar is not a report: its members are '
+                                 'not under one top directory')
+                self.assertEqual(os.listdir(join(dest, 'cleaner')), [])
 
     def test_a_damaged_tarball_is_never_taken_for_a_whole_one(self):
         for how, said in (('header', 'cannot be read'),
@@ -645,27 +668,6 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
                 archive.extract(quiet=True)
             self.assertIn('the tarball is damaged', str(err.exception))
 
-    def test_members_outside_the_top_directory_are_warned_of(self):
-        tar_path = self._write_tar([
-            ('sosreport-host', 'dir', 0o755),
-            ('sosreport-host/hosts', 'file', b'10.0.0.1 phreak\n'),
-            ('sosreport-host/motd', 'file', b'hack the planet\n'),
-            ('elsewhere', 'dir', 0o755),
-            ('elsewhere/secret', 'file', b'10.0.0.1 phreak\n')])
-        # its own directory, so that runs at once do not share the name
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir)
-        named = join(workdir, 'sosreport-host.tar')
-        shutil.move(tar_path, named)
-        with tempfile.TemporaryDirectory() as dest, \
-                self.assertLogs('sos', level='WARNING') as logs:
-            root, _ = extract_archive(named, dest)
-            self.assertEqual(sorted(os.listdir(root)), ['hosts', 'motd'])
-            self.assertEqual(os.listdir(os.path.dirname(root)),
-                             ['sosreport-host'])
-        self.assertTrue(any('2 members of sosreport-host.tar are outside'
-                            in line for line in logs.output), logs.output)
-
     def test_absolute_symlink_does_not_write_outside_dest(self):
 
         victim_dir = tempfile.mkdtemp()
@@ -723,6 +725,146 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
         # member too, to show they were cleared
         self.assertEqual(os.stat(join(root, 'sbin/davinci')).st_mode & 0o7777,
                          0o755)
+
+    def test_without_tarfile_filters_no_dot_dot_leads_out_through_a_link(self):
+        for shape, (reason, members) in _ESCAPES.items():
+            with self.subTest(shape=shape):
+                workdir = _workdir(self)
+                dest = join(workdir, 'l1/l2/l3/dest')
+                os.makedirs(dest)
+                # where four '..' from the report lead: extraction is into
+                # dest/cleaner/extracted-*/<report>
+                secret = join(workdir, 'l1/l2/l3/secret')
+                with open(secret, 'w', encoding='utf-8') as f:
+                    f.write('cereal\n')
+                os.chmod(secret, 0o600)
+                os.utime(secret, (1000000, 1000000))
+                tar_path = join(workdir, 'escape.tar')
+                _escape_tar(tar_path, members)
+                with mock.patch.object(tarfile, 'data_filter', None,
+                                       create=True), \
+                        self.assertLogs('sos', level='WARNING') as logs:
+                    root, _ = extract_archive(tar_path, dest)
+                # a directory or hard link over a link does not write
+                # through it on this Python, so for those the skip is the
+                # check
+                skipped = f"skipping tar member {members[-1][0]!r}: {reason}"
+                self.assertTrue(any(skipped in line for line in logs.output),
+                                logs.output)
+                written = [join(dirname, name)
+                           for dirname, _, names in os.walk(workdir)
+                           for name in names if name == 'pwned.txt']
+                self.assertEqual(written, [])
+                self.assertEqual(_content(secret), 'cereal\n')
+                held = os.stat(secret)
+                self.assertEqual((held.st_mode & 0o7777, held.st_mtime,
+                                  held.st_nlink), (0o600, 1000000, 1))
+                if reason == _OVER_A_LINK:
+                    self.assertTrue(os.path.islink(join(root, 's')))
+                self.assertEqual(_content(join(root, 'etc/hostname')),
+                                 'gibson\n')
+
+    def test_without_tarfile_filters_links_within_the_report_are_kept(self):
+        workdir = _workdir(self)
+        dest = join(workdir, 'dest')
+        os.makedirs(dest)
+        tar_path = join(workdir, 'links.tar')
+        _escape_tar(tar_path, [
+            (f'{_TOP}/etc/hosts', 'hardlink', f'{_TOP}/etc/hostname'),
+            (f'{_TOP}/etc/name', 'symlink', 'hostname'),
+            # as a report of a host whose /lib is a link to /usr/lib holds
+            # them, a link through 'lib' coming before 'lib' itself
+            (f'{_TOP}/etc/unit', 'symlink', '../lib/systemd/a.service'),
+            (f'{_TOP}/usr/lib/systemd/a.service', 'file', b'unit\n'),
+            (f'{_TOP}/lib', 'symlink', 'usr/lib')])
+        with mock.patch.object(tarfile, 'data_filter', None, create=True), \
+                self.assertLogs('sos', level='WARNING') as logs:
+            root, _ = extract_archive(tar_path, dest)
+            # assertNoLogs() is newer than Python 3.9
+            logging.getLogger('sos').warning('nothing else')
+        self.assertEqual(logs.output, ['WARNING:sos:nothing else'])
+        self.assertEqual(_content(join(root, 'etc/hosts')), 'gibson\n')
+        self.assertEqual(os.stat(join(root, 'etc/hosts')).st_nlink, 2)
+        self.assertEqual(os.readlink(join(root, 'etc/name')), 'hostname')
+        self.assertEqual(_content(join(root, 'etc/unit')), 'unit\n')
+
+    def test_without_tarfile_filters_a_link_leads_where_its_text_says(self):
+        # each link's target is inside as text, and on disk would lead
+        # from where a link before its '..' leads, out of the destination
+        for shape, members in {
+                'through a link before it': [
+                    (f'{_TOP}/a1/a2/l', 'symlink', '../..'),
+                    (f'{_TOP}/s', 'symlink', 'a1/a2/l/../../../../secret')],
+                'through a link made after it': [
+                    (f'{_TOP}/s', 'symlink', 'a1/a2/d/../../../secret'),
+                    (f'{_TOP}/a1/a2/d', 'symlink', '../../..')],
+                'through a link made before it': [
+                    (f'{_TOP}/a1/a2/d', 'symlink', '../../..'),
+                    (f'{_TOP}/s', 'symlink', 'a1/a2/d/../../../secret')],
+        }.items():
+            with self.subTest(shape=shape):
+                workdir = _workdir(self)
+                dest = join(workdir, 'l1/l2/l3/dest')
+                os.makedirs(dest)
+                with open(join(workdir, 'l1/l2/l3/secret'), 'w',
+                          encoding='utf-8') as f:
+                    f.write('cereal\n')
+                tar_path = join(workdir, 'links.tar')
+                _escape_tar(tar_path, members)
+                with mock.patch.object(tarfile, 'data_filter', None,
+                                       create=True):
+                    root, _ = extract_archive(tar_path, dest)
+                self.assertTrue(os.path.islink(join(root, 's')))
+                led_to = os.path.realpath(join(root, 's'))
+                self.assertTrue(
+                    led_to.startswith(os.path.realpath(dest) + os.sep),
+                    led_to)
+
+    def test_without_tarfile_filters_a_link_not_made_is_not_made_of_another(
+            self):
+        # when it cannot make a link, a tarfile without filters extracts in
+        # its place the member the link names, as the archive has it: here
+        # a refused link out of the destination, or a refused hard link to
+        # one, whose mode and mtime would then be set on what it leads to
+        tapeworm = '/'.join(['a'] * 2100)
+        for shape, members in {
+                'empty target, a link where it leads': [
+                    (f'{_TOP}/s', 'symlink', ''),
+                    (_TOP, 'symlink', '../../../secret')],
+                'empty target, a hard link where it leads': [
+                    (f'{_TOP}/bad', 'symlink', '../../../../secret'),
+                    (_TOP, 'hardlink', f'{_TOP}/bad'),
+                    (f'{_TOP}/s', 'symlink', '')],
+                'target too long to make': [
+                    (f'{_TOP}/s', 'symlink', tapeworm),
+                    (f'{_TOP}/bad', 'symlink', '../../../../secret'),
+                    (f'{_TOP}/{tapeworm}', 'hardlink', f'{_TOP}/bad')],
+        }.items():
+            with self.subTest(shape=shape):
+                workdir = _workdir(self)
+                dest = join(workdir, 'l1/l2/l3/dest')
+                os.makedirs(dest)
+                secret = join(workdir, 'l1/l2/l3/secret')
+                with open(secret, 'w', encoding='utf-8') as f:
+                    f.write('cereal\n')
+                os.chmod(secret, 0o600)
+                os.utime(secret, (1000000, 1000000))
+                tar_path = join(workdir, 'links.tar')
+                _escape_tar(tar_path, members)
+                with mock.patch.object(tarfile, 'data_filter', None,
+                                       create=True), \
+                        self.assertLogs('sos', level='WARNING') as logs:
+                    root, _ = extract_archive(tar_path, dest)
+                skipped = (f"skipping tar member '{_TOP}/s': "
+                           "link tarfile could not make")
+                self.assertTrue(any(skipped in line for line in logs.output),
+                                logs.output)
+                # this Python filters that member again, so these hold
+                # without the check above too
+                self.assertFalse(os.path.lexists(join(root, 's')))
+                held = os.stat(secret)
+                self.assertEqual((held.st_mode & 0o7777, held.st_mtime),
+                                 (0o600, 1000000))
 
     def test_absolute_symlink_when_extractall_ignores_filter(self):
         """Debian 12 / Python 3.11.2 ignores TarFile.extraction_filter."""
@@ -792,7 +934,6 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
         os.remove(tar_path)
 
     def test_non_root_keeps_a_fifo(self):
-        from sos.cleaner.archives import unpack_dir
 
         members = [('sosreport-host/run/systemd/sessions/1.ref', 'fifo',
                     None),
@@ -812,6 +953,86 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(stat.S_ISFIFO(os.lstat(path).st_mode))
 
+    def test_a_packed_tarball_tarfile_could_not_write_is_refused(self):
+        for case, members in (
+                ('dot', [('fs', 'dir', 0o755),
+                         ('./fs/sub', 'symlink', '../../etc'),
+                         ('fs/sub/hosts', 'file', b'pwned\n')]),
+                ('hard link', [('fs', 'dir', 0o755),
+                               ('fs/hl', 'hardlink', 'fs/../../etc/hosts')]),
+                ('twice', [('fs', 'dir', 0o755),
+                           ('fs/sub', 'symlink', '../../etc/hosts'),
+                           ('fs/sub', 'file', b'pwned\n')])):
+            with self.subTest(case=case):
+                root = _workdir(self)
+                _write_tree(root, {'etc/hosts': '10.0.0.1 gibson\n',
+                                   'proc/kept': 'x\n'})
+                packed = self._write_tar(members)
+                self.addCleanup(os.remove, packed)
+                with self.assertRaises(ValueError):
+                    unpack_dir(packed, root, 'proc/fs')
+                self.assertEqual(_content(join(root, 'etc/hosts')),
+                                 '10.0.0.1 gibson\n')
+                self.assertEqual(os.stat(join(root, 'etc/hosts')).st_nlink, 1)
+                self.assertFalse(os.path.lexists(join(root, 'proc/fs')))
+        # as /sys/class holds links to ../../devices: where they point is
+        # the extraction filter's to judge
+        root = _workdir(self)
+        os.makedirs(join(root, 'proc'))
+        packed = self._write_tar([
+            ('fs', 'dir', 0o755), ('fs/class', 'dir', 0o755),
+            ('fs/class/eth0', 'symlink', '../../devices/eth0'),
+            ('fs/data', 'file', b'cereal\n')])
+        self.addCleanup(os.remove, packed)
+        unpack_dir(packed, root, 'proc/fs')
+        self.assertEqual(os.readlink(join(root, 'proc/fs/class/eth0')),
+                         '../../devices/eth0')
+        self.assertEqual(_content(join(root, 'proc/fs/data')), 'cereal\n')
+
+    def test_without_tarfile_filters_a_packed_link_not_made_is_not_made(
+            self):
+        # as test_without_tarfile_filters_a_link_not_made_is_not_made_of_
+        # another, for a tarball sos report packed a directory into
+        long_target = '/'.join(['a'] * 2100)
+        for shape, members in {
+                'empty target, a hard link where it leads': [
+                    ('fs/s', 'symlink', ''),
+                    ('fs/bad', 'symlink', '../../../secret'),
+                    ('fs', 'hardlink', 'fs/bad')],
+                'empty target, a link where it leads': [
+                    ('fs/s', 'symlink', ''),
+                    ('fs', 'symlink', '../../secret')],
+                'target too long to make': [
+                    ('fs/s', 'symlink', long_target),
+                    ('fs/bad', 'symlink', '../../../secret'),
+                    (f'fs/{long_target}', 'hardlink', 'fs/bad')],
+        }.items():
+            with self.subTest(shape=shape):
+                workdir = _workdir(self)
+                root = join(workdir, 'root')
+                os.makedirs(join(root, 'proc'))
+                secret = join(workdir, 'secret')
+                with open(secret, 'w', encoding='utf-8') as f:
+                    f.write('cereal\n')
+                os.chmod(secret, 0o600)
+                os.utime(secret, (1000000, 1000000))
+                packed = self._write_tar(members)
+                self.addCleanup(os.remove, packed)
+                with mock.patch.object(tarfile, 'data_filter', None,
+                                       create=True), \
+                        self.assertLogs('sos', level='WARNING') as logs:
+                    unpack_dir(packed, root, 'proc/fs')
+                skipped = ("skipping tar member 'proc/fs/s': "
+                           "link tarfile could not make")
+                self.assertTrue(any(skipped in line for line in logs.output),
+                                logs.output)
+                # this Python filters that member again, so these hold
+                # without the check above too
+                self.assertFalse(os.path.lexists(join(root, 'proc/fs/s')))
+                held = os.stat(secret)
+                self.assertEqual((held.st_mode & 0o7777, held.st_mtime),
+                                 (0o600, 1000000))
+
     def test_non_root_extracts_files_under_read_only_directory(self):
 
         tar_path = self._write_tar([
@@ -825,6 +1046,82 @@ class ExtractArchiveSafetyTests(unittest.TestCase):
         hostname = join(root, 'etc', 'hostname')
         with open(hostname, 'rb') as f:
             self.assertEqual(f.read(), b'testhost\n')
+
+
+_TOP = 'sosreport-host'
+_OVER_A_LINK = 'path is a link the archive made'
+_NOT_EXTRACTED = 'hard link to a member not extracted'
+# ways a name with '..' could lead out of the destination through a link
+# the same archive made, each written inside it as text: from dest/top,
+# each 'l' or 'a' is dest/top again, and four '..' climb to l1/l2/l3, above
+# dest. Each gives the reason its last member is skipped for, and its
+# members
+_ESCAPES = {
+    'file under a link': ("path has a '..' part", [
+        (f'{_TOP}/p/q/a', 'symlink', '../..'),
+        (f'{_TOP}/p/q/a/../../../../pwned.txt', 'file', b'crash\n')]),
+    'hard link through a link': ("path has a '..' part", [
+        (f'{_TOP}/a1/a2/l', 'symlink', '../..'),
+        (f'{_TOP}/h', 'hardlink', f'{_TOP}/a1/a2/l/../../../../secret')]),
+    'hard link to a link': ('hard link to a link', [
+        (f'{_TOP}/a1/a2/l', 'symlink', '../..'),
+        (f'{_TOP}/s', 'symlink', 'a1/a2/l/../../../../secret'),
+        (f'{_TOP}/h', 'hardlink', f'{_TOP}/s')]),
+    'file over a link': (_OVER_A_LINK, [
+        (f'{_TOP}/a1/a2/l', 'symlink', '../..'),
+        (f'{_TOP}/s', 'symlink', 'a1/a2/l/../../../../secret'),
+        (f'{_TOP}/s', 'file', b'crash\n')]),
+    'directory over a link': (_OVER_A_LINK, [
+        (f'{_TOP}/a1/a2/l', 'symlink', '../..'),
+        (f'{_TOP}/s', 'symlink', 'a1/a2/l/../../../../secret'),
+        (f'{_TOP}/s', 'dir', None)]),
+    'hard link over a link': (_OVER_A_LINK, [
+        (f'{_TOP}/a1/a2/l', 'symlink', '../..'),
+        (f'{_TOP}/s', 'symlink', 'a1/a2/l/../../../../secret'),
+        (f'{_TOP}/s', 'hardlink', f'{_TOP}/etc/hostname')]),
+    # a tarfile without filters that cannot make a hard link extracts the
+    # member it names as the archive has it: these show on this Python as
+    # their warning, as it filters that member again
+    'hard link to a refused link': (_NOT_EXTRACTED, [
+        (f'{_TOP}/bad', 'symlink', '../../../../secret'),
+        (f'{_TOP}/h', 'hardlink', f'{_TOP}/bad')]),
+    'file over a hard link to a refused link': (_NOT_EXTRACTED, [
+        (f'{_TOP}/bad', 'symlink', '../../../../secret'),
+        (f'{_TOP}/h', 'hardlink', f'{_TOP}/bad'),
+        (f'{_TOP}/h', 'file', b'crash\n')]),
+    'hard link to a file a refused link replaced': (_NOT_EXTRACTED, [
+        (f'{_TOP}/f', 'file', b'gibson\n'),
+        (f'{_TOP}/f', 'symlink', '../../../../secret'),
+        (f'{_TOP}/h', 'file', b'gibson\n'),
+        (f'{_TOP}/h', 'hardlink', f'{_TOP}/f')]),
+}
+
+
+def _escape_tar(path, members, mode='w'):
+    """Write a tar of a report at ``path`` with ``members``, each ``(name,
+    kind, link name or data)``; its directories and links ask for mode
+    0o6777 and an mtime of 12345, which extraction would set on what they
+    lead to."""
+    with tarfile.open(path, mode) as tar:
+        for name in (_TOP, f'{_TOP}/etc', f'{_TOP}/p', f'{_TOP}/p/q',
+                     f'{_TOP}/a1', f'{_TOP}/a1/a2'):
+            info = tarfile.TarInfo(name)
+            info.type, info.mode = tarfile.DIRTYPE, 0o755
+            tar.addfile(info)
+        info = tarfile.TarInfo(f'{_TOP}/etc/hostname')
+        info.size = 7
+        tar.addfile(info, io.BytesIO(b'gibson\n'))
+        for name, kind, extra in members:
+            info = tarfile.TarInfo(name)
+            if kind == 'file':
+                info.size = len(extra)
+                tar.addfile(info, io.BytesIO(extra))
+                continue
+            info.type = {'dir': tarfile.DIRTYPE, 'symlink': tarfile.SYMTYPE,
+                         'hardlink': tarfile.LNKTYPE}[kind]
+            info.linkname = extra or ''
+            info.mode, info.mtime = 0o6777, 12345
+            tar.addfile(info)
 
 
 def _craft_tarball(path, top, members, when, compression='xz'):
@@ -949,6 +1246,13 @@ class MemberLedgerTests(unittest.TestCase):
                  ('', 1003, ''))
         for name, ident, written in cases:
             self.assertEqual(ledger.written_name(name, ident), written, name)
+        # one name with a system id and a person's, in either order, as
+        # two hosts of a collect may give it
+        for ids in ((993, 1993), (1993, 993)):
+            ledger._written.clear()
+            for ident in ids:
+                self.assertEqual(ledger.written_name('phreak', ident),
+                                 'phreak' if ident < 1000 else '', ids)
         info = tarfile.TarInfo('x')
         info.uid, info.uname, info.gid, info.gname = 1001, 'dade', 0, 'root'
         ledger.name_only(info)

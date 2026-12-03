@@ -40,9 +40,12 @@ from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.archives.sos import (SoSReportArchive, SoSReportDirectory,
                                       SoSCollectorArchive,
-                                      SoSCollectorDirectory)
-from sos.cleaner.engine.pipeline import ArchivePipeline, ArchiveRun
+                                      SoSCollectorDirectory, node_tarballs)
+from sos.cleaner.engine.pipeline import (ArchivePipeline, ArchiveRun,
+                                         link_name)
 from sos.cleaner.engine.workers import Children, Step
+from tests.unittests.cleaner_tests.archive_member_tests import (_ESCAPES,
+                                                                _escape_tar)
 from tests.unittests.cleaner_tests.cleaner_utils import (_as_sos_clean,
                                                          _commit, _content,
                                                          _in_place_cleaner,
@@ -95,6 +98,34 @@ class NestedArchiveTests(unittest.TestCase):
         with tarfile.open(tarball) as tar:
             return {member.name: tar.extractfile(member).read().decode()
                     for member in tar.getmembers() if member.isfile()}
+
+    def test_the_nodes_of_a_collect_hold_no_file_open(self):
+        workdir = _workdir(self)
+        outer = self._collect_dir(workdir, nodes=tuple(
+            (f"node{num}", f"10.0.1.{num}") for num in range(12)))
+        before = len(os.listdir('/proc/self/fd'))
+        nodes = SoSCollectorDirectory(outer, workdir, False,
+                                      'obfuscate').get_nested_archives()
+        self.assertEqual(len(nodes), 12)
+        self.assertEqual(len(os.listdir('/proc/self/fd')), before)
+        # one read before it is extracted opens it
+        node3, = [node for node in nodes if 'node3' in node.archive_name]
+        self.assertIn('10.0.1.3 ', node3.get_file_content('etc/hosts'))
+        self.assertEqual(len(os.listdir('/proc/self/fd')), before + 1)
+
+    def test_no_more_files_to_open_stops_the_run(self):
+        workdir = _workdir(self)
+        outer = self._collect_dir(workdir)
+        tarball = join(outer, 'sosreport-plague.tar.xz')
+        full = OSError(errno.EMFILE, 'Too many open files')
+        with mock.patch('tarfile.is_tarfile', side_effect=full):
+            # not a node to leave out, nor a tarball taken for a directory
+            with self.assertRaises(CleanerFatalError):
+                node_tarballs(outer)
+            with self.assertRaises(CleanerFatalError):
+                SoSReportArchive.check_is_type(tarball)
+            with self.assertRaises(CleanerFatalError):
+                SoSReportArchive(tarball, workdir, False, 'obfuscate')
 
     def test_a_collect_preps_with_a_parser_disabled(self):
         workdir = _workdir(self)
@@ -815,6 +846,33 @@ class NestedArchiveTests(unittest.TestCase):
             with self.subTest(nodes=len(nodes)):
                 self._repacked_cleaned(nodes)
 
+    def test_names_in_a_target_named_as_its_paths_are_kept(self):
+        # a relative target, whose name the paths in it hold again
+        self.assertEqual(
+            link_name(mock.Mock(extracted_path='sos'),
+                      'sos/sos_commands/sos/sos.link'),
+            'sos_commands/sos/sos.link')
+        workdir = _workdir(self)
+        os.rename(self._collect_dir(workdir), join(workdir, 'collect'))
+        _write_tree(join(workdir, 'collect'),
+                    {'sos_logs/sos-collector.log': 'collected\n'})
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(workdir)
+        cleaner = _as_sos_clean(
+            self._clean(workdir, 'collect', compression_type='xz'),
+            'collect')
+        cleaner.sos_log_file = io.StringIO('ran\n')
+        with mock.patch.object(SoSCleaner, 'cleanup'), \
+                self.assertLogs('sos_ui', level='INFO'):
+            cleaner.execute()
+        done, = [name for name in os.listdir(join(workdir, 'run'))
+                 if name.endswith('.tar.xz')]
+        with tarfile.open(join(workdir, 'run', done)) as tar:
+            names = {name.split('/', 1)[1] for name in tar.getnames()
+                     if '/' in name}
+        self.assertIn('sos_logs/sos-collector.log', names)
+        self.assertIn('sos_logs/sos.log', names)
+
     def test_the_log_keeps_its_name_when_its_name_is_a_keyword(self):
         workdir = _workdir(self)
         outer = self._collect_dir(workdir)
@@ -991,6 +1049,47 @@ class NodePipelineTests(unittest.TestCase):
 
     def _no_children_left(self):
         self.assertEqual(multiprocessing.active_children(), [])
+
+    def test_without_tarfile_filters_no_node_leads_out_through_a_link(self):
+        for shape, (reason, members) in _ESCAPES.items():
+            with self.subTest(shape=shape):
+                workdir = _workdir(self)
+                cleaner = self._cleaner(workdir, nodes=self.FEW)
+                outer = cleaner.opts.target
+                os.remove(join(outer, f"sosreport-{self.FEW[-1]}.tar.xz"))
+                _escape_tar(join(outer, 'sosreport-host.tar.xz'), members,
+                            mode='w:xz')
+                # where four '..' from a node lead: its stream is read into
+                # tmp/cleaner/scan-*/<node>, and pass two extracts it into
+                # cleaner/extracted-*/<node>
+                secrets = [join(workdir, 'run/tmp/secret'),
+                           join(workdir, 'run/secret')]
+                for secret in secrets:
+                    with open(secret, 'w', encoding='utf-8') as f:
+                        f.write('cereal at 10.66.77.88\n')
+                    os.chmod(secret, 0o600)
+                    os.utime(secret, (1000000, 1000000))
+                with mock.patch.object(tarfile, 'data_filter', None,
+                                       create=True), \
+                        self.assertLogs('sos', level='WARNING') as logs:
+                    cleaner.execute()
+                    cleaner.finalize()
+                skipped = f"skipping tar member {members[-1][0]!r}: {reason}"
+                self.assertTrue(any(skipped in line for line in logs.output),
+                                logs.output)
+                with open(cleaner.opts.map_file, encoding='utf-8') as f:
+                    self.assertNotIn('10.66.77.88', f.read())
+                written = [join(dirname, name)
+                           for dirname, _, names in os.walk(workdir)
+                           for name in names if name == 'pwned.txt']
+                self.assertEqual(written, [])
+                for secret in secrets:
+                    self.assertEqual(_content(secret),
+                                     'cereal at 10.66.77.88\n')
+                    held = os.stat(secret)
+                    self.assertEqual((held.st_mode & 0o7777, held.st_mtime,
+                                      held.st_nlink), (0o600, 1000000, 1))
+                self._no_children_left()
 
     def test_pass_one_starts_with_the_maps_as_they_are(self):
         # as for one report, see DryRunTests

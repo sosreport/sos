@@ -82,7 +82,7 @@ def _member_path_ok(abs_dest, member):
 
 def _warn_skip_member(member, reason):
     logging.getLogger('sos').warning(
-        "[cleaner] skipping tar member %r: %s", member.name, reason)
+        f"[cleaner] skipping tar member {member.name!r}: {reason}")
 
 
 def make_safer_extract_filter(dest_path, warn=True):
@@ -103,6 +103,11 @@ def make_safer_extract_filter(dest_path, warn=True):
     data_filter = getattr(tarfile, 'data_filter', None)
     # where the fallback has let a link through, see _under_a_link()
     links = set()
+    symlinks = set()
+    # paths whose latest member is a file or FIFO let through: a tarfile
+    # without filters that cannot make a hard link extracts the member it
+    # names as found in the archive, and so unfiltered
+    files = set()
 
     def _under_a_link(member_path):
         """Whether a directory above ``member_path`` is a link the
@@ -131,17 +136,51 @@ def make_safer_extract_filter(dest_path, warn=True):
 
         # no extraction filters in this Python: the checks below stand in
         # for the data filter, and can only go by what the archive says
+        member_path = os.path.abspath(os.path.join(abs_dest, member.name))
+        files.discard(member_path)
         if not _member_path_ok(abs_dest, member):
             if warn:
                 _warn_skip_member(member, "path outside destination")
             return None
-        member_path = os.path.abspath(os.path.join(abs_dest, member.name))
+        # a '..' is checked above as text, but on disk it climbs from where
+        # a link in the path leads; tarfile writes none
+        if '..' in member.name.split('/') or \
+                (member.islnk() and '..' in member.linkname.split('/')):
+            if warn:
+                _warn_skip_member(member, "path has a '..' part")
+            return None
         if _under_a_link(member_path):
             if warn:
                 _warn_skip_member(member, "path leads through a link")
             return None
+        # tarfile opens a file over a symbolic link without removing it
+        # first, and would write wherever the link leads; it removes one
+        # before it writes a symbolic link
+        if member_path in symlinks and not member.issym():
+            if warn:
+                _warn_skip_member(member, "path is a link the archive made")
+            return None
+        if member.islnk():
+            # os.link() follows a symbolic link it is given
+            linked = os.path.abspath(os.path.join(abs_dest, member.linkname))
+            if linked in links or _under_a_link(linked):
+                if warn:
+                    _warn_skip_member(member, "hard link to a link")
+                return None
+            if linked not in files:
+                if warn:
+                    _warn_skip_member(member,
+                                      "hard link to a member not extracted")
+                return None
         if member.issym() or member.islnk():
             links.add(member_path)
+            if member.issym():
+                symlinks.add(member_path)
+                # its target was checked as text: written so, its '..'
+                # parts lead first, climbing from its own directory, and
+                # do not climb from wherever a link before them leads
+                if member.linkname:
+                    member.linkname = os.path.normpath(member.linkname)
         elif member.isfile():
             # the mask the tar and data filters apply first: & 0o755 clears
             # the set-user-id, set-group-id and sticky bits (0o7000) and
@@ -149,6 +188,8 @@ def make_safer_extract_filter(dest_path, warn=True):
             # data filter's further changes, owner read and write added
             # and execute cleared where the owner has none, are not made
             member.mode &= 0o755
+        if member.isfile() or member.isfifo():
+            files.add(member_path)
         return member
 
     return _filter
@@ -179,6 +220,23 @@ def _is_compressed(path):
     return head.startswith(_COMPRESSED_MAGIC) or head[257:] == b'ustar'
 
 
+def is_tarball(path):
+    """Whether the file at ``path`` is a tarball, as
+    ``tarfile.is_tarfile()`` says, and not where it cannot be read.
+
+    :raises CleanerFatalError: where the system fails the read, as when no
+                               more files may be opened: the file may be a
+                               tarball all the same
+    """
+    try:
+        return tarfile.is_tarfile(path)
+    except Exception as err:
+        if system_failure(err):
+            raise CleanerFatalError(
+                f"{path} could not be read: {error_text(err)}") from err
+        return False
+
+
 def top_directory(names, fallback):
     """The one directory every member of a tarball, by its ``names``, is
     in, which is not always the name of the tarball: sos clean names the
@@ -202,18 +260,37 @@ def _packed_members_ok(members, top):
     nothing of it may land outside it.
     """
     links = set()
+    jam_session = set()
     for member in members:
-        path = PurePosixPath(member.name)
-        if path.is_absolute() or '..' in path.parts or \
-                not path.parts or path.parts[0] != top:
-            raise ValueError(f"'{member.name}' is outside '{top}'")
-        if any(str(parent) in links for parent in path.parents):
-            raise ValueError(f"'{member.name}' is under a link")
-        if member.islnk() and \
-                PurePosixPath(member.linkname).parts[:1] != (top,):
-            raise ValueError(f"'{member.name}' links outside '{top}'")
+        name = _packed_name(member.name, top, links)
+        if member.islnk():
+            _packed_name(member.linkname, top, links)
+        # a second member of a name, as a link, would be written through
+        # what the first made of it
+        if name in jam_session:
+            raise ValueError(f"'{member.name}' is in it twice")
+        jam_session.add(name)
         if member.issym() or member.islnk():
-            links.add(member.name.rstrip('/'))
+            links.add(name)
+
+
+def _packed_name(name, top, links):
+    """``name``, of a member of a tarball sos report packed a directory
+    into, or the target of a hard link in it: written as tarfile writes
+    one, in the directory ``top`` and under none of ``links``.
+
+    :raises ValueError: for a name that is not
+    """
+    path = PurePosixPath(name)
+    if name.rstrip('/') != str(path):
+        # './x', 'x//y' or 'x/./y', which tarfile never writes
+        raise ValueError(f"'{name}' is not a name tarfile writes")
+    if path.is_absolute() or '..' in path.parts or \
+            not path.parts or path.parts[0] != top:
+        raise ValueError(f"'{name}' is outside '{top}'")
+    if any(str(parent) in links for parent in path.parents):
+        raise ValueError(f"'{name}' is under a link")
+    return str(path)
 
 
 def _same_bytes(first, second):
@@ -225,6 +302,37 @@ def _same_bytes(first, second):
             os.path.samestat(one, two):
         return False
     return filecmp.cmp(first, second, shallow=False)
+
+
+def _no_link_fallback(archive, kept):
+    """On a tarfile without extraction filters, let it make a link it
+    could not make only from a regular file or FIFO among ``kept``, the
+    members it is given to extract.
+
+    When ``os.link()`` or ``os.symlink()`` fails, such a tarfile extracts
+    the member the link names at the link's path, as the archive has it,
+    whether the filter refused it or not. Python 3.12 and later filter that
+    member again; this does as much for the fallback filter. A link it
+    stops is warned of and skipped.
+    """
+    if getattr(tarfile, 'data_filter', None) is not None:
+        return
+    find = archive._find_link_target  # pylint: disable=protected-access
+    kept_ids = {id(member) for member in kept}
+
+    def _find_kept(tarinfo):
+        try:
+            member = find(tarinfo)
+        except KeyError:
+            member = None
+        if member is None or id(member) not in kept_ids or \
+                not (member.isfile() or member.isfifo()):
+            _warn_skip_member(tarinfo, "link tarfile could not make")
+            raise tarfile.ExtractError(
+                "unable to resolve link inside archive")
+        return member
+
+    archive._find_link_target = _find_kept
 
 
 def unpack_dir(path, root, rel_dir):
@@ -274,6 +382,7 @@ def unpack_dir(path, root, rel_dir):
                     member.mode |= stat.S_IRUSR | stat.S_IWUSR
             kept.append(member)
         tar.extraction_filter = filt
+        _no_link_fallback(tar, kept)
         try:
             tar.extractall(root, members=kept)
         except BaseException:
@@ -304,6 +413,28 @@ def extract_archive(archive_path, tmpdir):
             raise
 
 
+def report_top(archive):
+    """The top directory of the open tarball ``archive``, which sos
+    writes a report under, every member in it.
+
+    :raises ValueError: where the members are not all under one top
+                        directory, as in a tarball of the files of a
+                        report without it, or of two reports
+    """
+    members = archive.getmembers()
+    tops = {parts[0] for parts in
+            (member_parts(member.name) for member in members) if parts}
+    top = tops.pop() if len(tops) == 1 else None
+    # the top is a directory where anything is under it, or it is one
+    if top in (None, '..') or not any(
+            len(member_parts(member.name)) > 1 or member.isdir()
+            for member in members):
+        raise ValueError(f"{os.path.basename(archive.name)} is not a "
+                         f"report: its members are not under one top "
+                         f"directory")
+    return top
+
+
 def _extract_into(archive, path):
     """Extract the open tarball ``archive`` into the directory ``path``,
     see ``extract_archive()``.
@@ -313,8 +444,7 @@ def _extract_into(archive, path):
     # this attribute is ignored; members must still be pre-filtered.
     archive.extraction_filter = filt
 
-    top = top_directory((member.name for member in archive.getmembers()),
-                        archive.name.split('/')[-1].split('.tar')[0])
+    top = report_top(archive)
     # before the filter, which may change a member in place
     ledger = MemberLedger.from_tar(archive.getmembers(), top)
     not_root = os.getuid() != 0
@@ -343,8 +473,10 @@ def _extract_into(archive, path):
         members.append(member)
     if outside:
         logging.getLogger('sos').warning(
-            "[cleaner] %d members of %s are outside its top directory, "
-            "and are left out", outside, os.path.basename(archive.name))
+            f"[cleaner] {outside} members of "
+            f"{os.path.basename(archive.name)} are outside its top "
+            f"directory, and are left out")
+    _no_link_fallback(archive, members)
     archive.extractall(path, members=members)
     damage = tarball_damage(archive)
     if damage:
@@ -455,6 +587,7 @@ class SoSObfuscationArchive():
         self.extraction_dir = None
         # the directories of it a walk could not list, see drop_unlisted()
         self.unlisted = set()
+        self._tarobj = None
         self._load_self()
         self.archive_root = ''
         # both passes over its files, see sos.cleaner.engine
@@ -581,9 +714,22 @@ class SoSObfuscationArchive():
         return 'insights' in self.type_name
 
     def _load_self(self):
-        if self.is_tarfile:
+        self._is_tarfile = is_tarball(self.archive_path)
+
+    @property
+    def tarobj(self):
+        """The tarball, not extracted, opened when it is first read: the
+        nodes of a collect are read otherwise, and one left open for each
+        would use up the files the process may open.
+        """
+        if self._tarobj is None and self.is_tarfile and not self.is_extracted:
             # pylint: disable=consider-using-with
-            self.tarobj = tarfile.open(self.archive_path)
+            self._tarobj = tarfile.open(self.archive_path)
+        return self._tarobj
+
+    @tarobj.setter
+    def tarobj(self, tar):
+        self._tarobj = tar
 
     def get_nested_archives(self):
         """Return a list of ObfuscationArchives that represent additional
@@ -657,10 +803,7 @@ class SoSObfuscationArchive():
 
     @property
     def is_tarfile(self):
-        try:
-            return tarfile.is_tarfile(self.archive_path)
-        except Exception:
-            return False
+        return self._is_tarfile
 
     def remove_file(self, fname):
         """Remove a file from the archive. This is used when cleaner encounters
@@ -822,7 +965,11 @@ class SoSObfuscationArchive():
             # made for it alone by extract_archive()
             self.extraction_dir = os.path.dirname(path)
             self.is_extracted = True
-            self.tarobj = None    # we can't pickle this & not further needed
+            if self._tarobj is not None:
+                # it cannot be pickled, and is not needed again
+                with contextlib.suppress(Exception):
+                    self._tarobj.close()
+                self._tarobj = None
         else:
             self.extracted_path = self.archive_path
             if not self.read_only:

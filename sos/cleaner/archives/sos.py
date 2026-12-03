@@ -10,9 +10,8 @@
 
 import os
 import re
-import tarfile
 
-from sos.cleaner.archives import SoSObfuscationArchive
+from sos.cleaner.archives import SoSObfuscationArchive, is_tarball
 
 
 def node_tarballs(path):
@@ -26,11 +25,8 @@ def node_tarballs(path):
     found = []
     for fname in sorted(os.listdir(path)):
         arc_name = os.path.join(path, fname)
-        try:
-            if 'sosreport-' in fname and tarfile.is_tarfile(arc_name):
-                found.append(arc_name)
-        except OSError:
-            continue
+        if 'sosreport-' in fname and is_tarball(arc_name):
+            found.append(arc_name)
     return found
 
 
@@ -86,13 +82,10 @@ class SoSReportArchive(SoSObfuscationArchive):
 
     @classmethod
     def check_is_type(cls, arc_path):
-        try:
-            # by the file's own name: a directory above it may be named
-            # anything
-            return (tarfile.is_tarfile(arc_path) and
-                    'sosreport-' in os.path.basename(arc_path))
-        except Exception:
-            return False
+        # by the file's own name: a directory above it may be named
+        # anything
+        return (is_tarball(arc_path) and
+                'sosreport-' in os.path.basename(arc_path))
 
     def host_in_name(self):
         """The host's short name in the name of the report's directory, or
@@ -145,11 +138,8 @@ class SoSCollectorArchive(SoSObfuscationArchive):
 
     @classmethod
     def check_is_type(cls, arc_path):
-        try:
-            return (tarfile.is_tarfile(arc_path) and
-                    'sos-collect' in os.path.basename(arc_path))
-        except Exception:
-            return False
+        return (is_tarball(arc_path) and
+                'sos-collect' in os.path.basename(arc_path))
 
     def get_nested_archives(self):
         self.extract(quiet=True)
