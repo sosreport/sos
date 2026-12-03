@@ -23,9 +23,11 @@ from ipaddress import ip_address, ip_interface, ip_network
 from os.path import join
 from unittest import mock
 
+from sos.cleaner import SoSCleaner
 from sos.cleaner.mapfile import MapFile, FORMAT
 from sos.cleaner.archives.generic import DataDirArchive
 from sos.cleaner.parsers.hostname_parser import SoSHostnameParser
+from sos.cleaner.parsers.ip_parser import SoSIPParser
 from sos.cleaner.parsers.ipv6_parser import SoSIPv6Parser
 from sos.cleaner.mappings.ip_map import SoSIPMap
 from sos.cleaner.mappings.mac_map import SoSMacMap
@@ -46,6 +48,17 @@ from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
                                                          _in_place_cleaner,
                                                          _stub_report, _thaw,
                                                          _workdir, _write_tree)
+
+
+class _NextIPMap(SoSIPMap):
+    """The IP map's next version, which takes a section of this one"""
+
+    version = SoSIPMap.version + 1
+
+    def upgrade(self, section):
+        if section.get('version') == SoSIPMap.version:
+            return dict(section, version=self.version)
+        return None
 
 
 class AllocationRoundTests(_ArchiveFixture, unittest.TestCase):
@@ -510,8 +523,8 @@ class LockedRoundTests(unittest.TestCase):
             with cleaner.rounds.locked():
                 addresses.get('10.2.2.2')
         said = '\n'.join(logs.output)
-        self.assertIn('ip_map: section version 0 does not match map '
-                      'version 1', said)
+        self.assertIn(f"ip_map: section version 0 does not match map "
+                      f"version {SoSIPMap.version}", said)
         backup = cleaner.map_file.backup_path
         self.assertNotEqual(backup, eugene)
         # by its base name, as the log ships
@@ -523,7 +536,8 @@ class LockedRoundTests(unittest.TestCase):
         # this run's section takes its place, and is told of once
         with open(path, encoding='utf-8') as mf:
             content = json.load(mf)
-        self.assertEqual(content['maps']['ip_map']['version'], 1)
+        self.assertEqual(content['maps']['ip_map']['version'],
+                         SoSIPMap.version)
         content['maps']['ip_map'] = theirs
         with open(path, 'w', encoding='utf-8') as mf:
             json.dump(content, mf)
@@ -532,9 +546,32 @@ class LockedRoundTests(unittest.TestCase):
                 addresses.get('10.3.3.3')
         again.assert_not_called()
 
+    def test_a_section_an_older_release_wrote_meanwhile_is_upgraded(self):
+        # what the run before this map's next version wrote
+        elder = SoSIPMap()
+        elder.get('10.9.9.9')
+        workdir = _workdir(self)
+        path = join(workdir, 'shared', 'mapping')
+        os.makedirs(os.path.dirname(path))
+        with mock.patch.object(SoSIPParser, 'map_class', _NextIPMap):
+            cleaner, parsers = _in_place_cleaner(self, workdir,
+                                                 map_file=path)
+            addresses = parsers['ip_map'].mapping
+            _commit(MapFile(path), {'ip_map': elder.export_section()})
+            with cleaner.rounds.locked():
+                addresses.get('10.1.1.1')
+        self.assertEqual(addresses.get('10.9.9.9'), elder.get('10.9.9.9'))
+        self.assertIsNone(cleaner.map_file.backup_path)
+        self.assertEqual([name for name in os.listdir(os.path.dirname(path))
+                          if '.bak' in name], [])
+        with open(path, encoding='utf-8') as mf:
+            section = json.load(mf)['maps']['ip_map']
+        self.assertEqual(section['version'], _NextIPMap.version)
+        self.assertEqual(sorted(section['entries']), ['10.1.1.1', '10.9.9.9'])
+
     def test_a_section_a_newer_release_wrote_is_left_as_it_is(self):
-        theirs = {'version': 2, 'entries': {'10.9.9.9': {'v': '98.0.0.2'}},
-                  'networks': []}
+        theirs = {'version': SoSIPMap.version + 1,
+                  'entries': {'10.9.9.9': {'v': '98.0.0.2'}}, 'networks': []}
         hal_stiles = SoSHostnameMap()
         hal_stiles.add_domain('ellingson.net')
         for meanwhile in (False, True):
@@ -621,6 +658,37 @@ class LockedRoundTests(unittest.TestCase):
                 self.assertEqual(_content(shared), content)
                 if os.path.exists(f"{shared}.lock"):
                     self.assertTrue(self._lock_free(shared))
+
+    def test_a_malformed_map_is_said_with_where_it_was_backed_up(self):
+        for quiet in (False, True):
+            with self.subTest(quiet=quiet):
+                workdir = _workdir(self)
+                path = join(workdir, 'lord_nikon.json')
+                with open(path, 'w', encoding='utf-8') as mf:
+                    mf.write('{not json')
+                heard = logging.Handler(level=logging.WARNING)
+                records = []
+                heard.emit = records.append
+                for name in ('sos', 'sos_ui'):
+                    logging.getLogger(name).addHandler(heard)
+                    self.addCleanup(logging.getLogger(name).removeHandler,
+                                    heard)
+                # as sos clean runs, with the file named on the command line
+                cleaner = SoSCleaner.__new__(SoSCleaner)
+                cleaner.opts = mock.Mock(map_file=path, quiet=quiet)
+                cleaner.in_place = False
+                cleaner.ui_log = logging.getLogger('sos_ui')
+                cleaner.soslog = logging.getLogger('sos')
+                mapped = MapFile(path, log=cleaner._map_file_log,
+                                 explicit=True)
+                mapped.read()
+                said = [(r.name, r.getMessage()) for r in records]
+                self.assertEqual(len(said), 1, said)
+                # the console says it whole, but under --quiet, where the
+                # ui log has none and the sos log's says it as it logs it
+                self.assertEqual(said[0][0], 'sos' if quiet else 'sos_ui')
+                if not quiet:
+                    self.assertIn(mapped.backup_path, said[0][1])
 
     def test_fold_in_of_an_unreadable_section_stops_rounds(self):
         workdir = _workdir(self)

@@ -249,19 +249,23 @@ of its own report, stops updating FILE and says so when it ends: its values are 
 and later runs may give them to other items. In the second case, clean the original report
 again once the other run has finished. A pair already in FILE is
 never replaced. A run that waits more than ten seconds for the lock says so, naming the process
-holding it, and one that cannot take it within ten minutes fails. The lock goes by FILE's name, with symbolic links followed: runs that name one mapping
-file by two of its hard links lock it apart, and must not run at the same time.
+holding it, and one that cannot take it within ten minutes fails. The lock goes by FILE's name, with symbolic links followed,
+so a FILE with more than one hard link, which runs naming it by two of its names would lock
+apart, is read but never updated: the run says so when it ends. Give such a file one name, and
+point any other at it with a symbolic link.
 
 A mapping file written by an earlier release of sos, one without a top-level "format" marker, is
 not loaded. It is kept beside itself as FILE.<timestamp>.format1.bak, together with its
 cleaner_cache directory, a fresh mapping file is started, and a warning is printed. So is one
 whose "format" marker is not an integer, which no release of sos writes, and the warning says
 so. A file that
-cannot be parsed is kept the same way, as FILE.<timestamp>.malformed.bak, and a notice is logged,
-or printed when FILE was given on the command line. The same applies, without the cleaner_cache
+cannot be parsed is kept the same way, as FILE.<timestamp>.malformed.bak, and an error naming
+the backup is printed. The same applies, without the cleaner_cache
 directory, to a single section of a current file of an older version this release does not read, or
 which holds an entry it cannot read; that backup carries the suffix FILE.<timestamp>.mismatch.bak
-instead. A backup of the same suffix and content that the user running sos made already, as a run
+instead, and its notice is logged, or printed when FILE was given on the command line. A run
+that finds another run has written FILE since it was read makes no such backup, and takes in
+what FILE holds then. A backup of the same suffix and content that the user running sos made already, as a run
 makes of a FILE it cannot rewrite, is taken for the backup and none is made again. A run that does
 not write the mapping file, with \fB\-\-no-update\fR or \fB\-\-dry-run\fR,
 makes no backup and leaves FILE as it is. A backup that cannot be made, as in a directory the run
@@ -285,7 +289,7 @@ If FILE is a symbolic link, the file it points to is the one read, locked and re
 long as the link is root's or that of the user running sos, and is not in a directory anyone
 may write to; any other link stops the run before anything is read. A link put at the path
 while sos runs is never followed, and FILE is then not updated. The
-new FILE keeps the mode, owner, group and hard links of the one it replaces, unless that one
+new FILE keeps the mode, owner and group of the one it replaces, unless that one
 belongs to another user and is in a directory anyone may write to, such as /tmp: it is then
 written with mode 0600, owned by the user running sos, and a warning says so. A FILE that is
 there and is not a regular file, such as a FIFO or /dev/null, stops the run before anything

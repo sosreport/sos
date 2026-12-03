@@ -11,7 +11,6 @@
 import contextlib
 import errno
 import hashlib
-import itertools
 import logging
 import os
 import shutil
@@ -42,7 +41,7 @@ from sos.cleaner.engine.context import (RunContext, RunOptions, RunResults,
                                         cleaner_message)
 from sos.cleaner.engine.pipeline import (NODE_LIMIT, ArchivePipeline,
                                          free_path, unrenamed_text)
-from sos.cleaner.engine.prep import Prepping, dataset_sizes, parser_kind
+from sos.cleaner.engine.prep import Prepping, parser_kind
 from sos.cleaner.engine.workers import Children
 from sos.cleaner.parsers import parser_classes
 from sos.cleaner.preppers.keywords import read_keyword_file
@@ -334,9 +333,9 @@ class SoSCleaner(SoSComponent):
     A mapping file written by an earlier release of sos, one without a
     top-level 'format' marker, is not loaded. It is kept beside itself as
     FILE.<timestamp>.format1.bak, together with its cleaner_cache directory,
-    a fresh mapping file is started, and a notice is logged, or printed
-    when the file was named with --map-file. A file that cannot be parsed
-    is kept as FILE.<timestamp>.malformed.bak in the same way. A run that
+    a fresh mapping file is started, and a warning is printed. A file
+    that cannot be parsed is kept as FILE.<timestamp>.malformed.bak in the
+    same way, and an error naming the backup is printed. A run that
     does not write the mapping file, with --no-update or --dry-run, makes
     no backup. A file from a later release of sos is not loaded either,
     and is left as it is: the run goes on without updating it. A section
@@ -422,7 +421,7 @@ class SoSCleaner(SoSComponent):
         self.rounds = None
         self.context = None
         self.prep = None
-        self.loaded_sizes = {}
+        self.loaded_items = {}
         # the child processes at work on the archives being obfuscated
         self.children = Children()
         # the private map as execute() wrote it, (path, sections)
@@ -519,8 +518,10 @@ class SoSCleaner(SoSComponent):
         self.prep = Prepping(self.context,
                              {parser_kind(cls) for cls in parser_classes()})
         self.prep.keep_items(self.prep.preppers())
-        # how much of each map the mapping file filled
-        self.loaded_sizes = dataset_sizes(self.parsers)
+        # what of each map the mapping file filled
+        self.loaded_items = {parser.map_file_key:
+                             set(parser.mapping.exported_items())
+                             for parser in self.parsers}
         self.report_discarded_sections()
         self.report_shared_values()
 
@@ -591,9 +592,8 @@ class SoSCleaner(SoSComponent):
         if not os.path.exists(self.opts.map_file):
             if explicit:
                 self.log_info(
-                    f"Default map file {os.path.basename(self.opts.map_file)} "
-                    f"does not exist, "
-                    "will not\nload any obfuscation mapping.")
+                    f"Map file {os.path.basename(self.opts.map_file)} does "
+                    "not exist, will not\nload any obfuscation mapping.")
 
         map_file = MapFile(self.opts.map_file, log=self._map_file_log,
                            explicit=explicit,
@@ -605,10 +605,13 @@ class SoSCleaner(SoSComponent):
         # the sos log names the file and its own by their base names, and so
         # does the console where its log ships, see log_text()
         logged = log_text(msg, os.path.realpath(self.opts.map_file))
-        # a warning reaches the console through the ui log; the sos log
-        # already echoes its own warnings there, so file it as info
-        if level == 'warning':
-            self.ui_log.warning(logged if self.in_place else msg)
+        # a warning or an error reaches the console through the ui log,
+        # whole, so that it names where a backup went; the sos log already
+        # echoes its own there, so file it as info. Under --quiet the ui
+        # log has no console, and the sos log says an error itself
+        quiet = getattr(self.opts, 'quiet', False)
+        if level == 'warning' or (level == 'error' and not quiet):
+            getattr(self.ui_log, level)(logged if self.in_place else msg)
             level = 'info'
         getattr(self.soslog, level)(self._fmt_log_msg(logged))
 
@@ -636,10 +639,22 @@ class SoSCleaner(SoSComponent):
         discarded = [p for p in self.parsers if p.mapping.section_discarded]
         if not discarded:
             return
-        backup = self.map_file.backup('mismatch', move_cache=False)
         detail = '; '.join(
             f"{p.map_file_key}: {p.mapping.section_error}" for p in discarded
         )
+        if not self.map_file.matches_disk():
+            # another run wrote the file since it was read: a backup now
+            # would hold that run's file, not the sections that could not
+            # be loaded, and the first round takes in what is there
+            self._map_file_log(
+                self.map_file.notice_level,
+                f"These sections of mapping file {self.map_file.path} could "
+                f"not be loaded and start fresh in this run; another run "
+                f"has written the file since, and what it holds now is "
+                f"taken in as the run goes on: {detail}"
+            )
+            return
+        backup = self.map_file.backup('mismatch', move_cache=False)
         if backup is None:
             self._map_file_log(
                 self.map_file.notice_level,
@@ -2003,13 +2018,18 @@ third party.
         for parser in self.parsers:
             key = parser.map_file_key
             # every allocation of a dry run is made in this process
-            new = list(itertools.islice(parser.mapping.dataset,
-                                        self.loaded_sizes[key], None))
+            new = [item for item in parser.mapping.exported_items()
+                   if item not in self.loaded_items[key]]
             if new:
-                found = self.results.proposed.get(key, {})
+                # by the spelling pass one found each in
+                seen = {}
+                for spelling, where in \
+                        self.results.proposed.get(key, {}).items():
+                    for item in parser.mapping.items_of(spelling):
+                        seen.setdefault(item, where)
                 summary[key] = {
                     'count': len(new),
-                    'first_seen': {item: found.get(item) for item in new},
+                    'first_seen': {item: seen.get(item) for item in new},
                 }
         try:
             self.map_file.write(sections, path, extra={'dry_run': summary})

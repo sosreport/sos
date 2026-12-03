@@ -226,7 +226,10 @@ class AllocationRounds():
         :type disk:     ``dict``
 
         A section of a newer version than its map's, see
-        ``SoSMap.newer_section()``, is left as it is, and said once.
+        ``SoSMap.newer_section()``, is left as it is, and said once. One of
+        another version is offered to ``SoSMap.upgrade()``, as at start-up,
+        and folded in as it gives it back, or else replaced, see
+        ``_replace_changed()``.
 
         :raises ValueError: when a section another run left holds an entry
                             its map cannot read
@@ -251,11 +254,16 @@ class AllocationRounds():
             if key in self.map_file.replaced and \
                     committed == self.map_file.replaced[key]:
                 continue
+            pumped_up = committed
             if committed.get('version') != held.get('version'):
-                changed[key] = (committed, held.get('version'))
-                continue
+                pumped_up = parser.mapping.upgrade(  # pylint: disable=E1128
+                    committed)
+                if not isinstance(pumped_up, dict) or \
+                        pumped_up.get('version') != held.get('version'):
+                    changed[key] = (committed, held.get('version'))
+                    continue
             # the first section's entries win
-            merged = merge_section(held, committed,
+            merged = merge_section(held, pumped_up,
                                    parser.mapping.merge_entry)
             if merged == held:
                 continue
@@ -283,7 +291,8 @@ class AllocationRounds():
     def _replace_changed(self, changed):
         """Back the file up and say so, for sections another run wrote in
         another version since this run read it, which this run cannot fold
-        in: its own take their place in the file, as they do at start-up,
+        in, as ``upgrade()`` gave none back: its own take their place in the
+        file, as they do at start-up,
         see ``SoSCleaner.report_discarded_sections()``.
 
         :param changed: ``{key: (section, version)}``, the section on disk
