@@ -28,6 +28,18 @@ class Opensvc(Plugin, IndependentPlugin):
                 )
 
     def setup(self):
+        # these configs hold secrets. A glob must match the files, not
+        # only their directory.
+        forbidden = []
+        for kind in ("sec", "usr", "registry", "store"):
+            forbidden += [
+                f"/etc/opensvc/{kind}",
+                f"/etc/opensvc/namespaces/*/{kind}/*",
+                f"/var/lib/opensvc/{kind}",
+                f"/var/lib/opensvc/namespaces/*/{kind}/*",
+            ]
+        self.add_forbidden_path(forbidden)
+
         self.add_copy_spec([
             "/etc/opensvc/*",
             "/var/log/opensvc/*",
@@ -43,9 +55,7 @@ class Opensvc(Plugin, IndependentPlugin):
             "/var/lib/opensvc/compliance/*",
             "/var/lib/opensvc/namespaces/*",
             "/var/lib/opensvc/node/*",
-            "/var/lib/opensvc/sec/*",
             "/var/lib/opensvc/svc/*",
-            "/var/lib/opensvc/usr/*",
             "/var/lib/opensvc/vol/*",
         ])
         self.add_cmd_output([
@@ -78,23 +88,25 @@ class Opensvc(Plugin, IndependentPlugin):
     def postproc(self):
         # Example:
         #
-        # [hb#2]
         # secret = mypassword
-        # type = relay
-        # timeout = 30
+        # passphrase = from system/sec/backup key passphrase
+        # secret_key = clear-text-secret
         #
         # to
         #
-        # [hb#2]
-        # secret = ****************************
-        # type = relay
-        # timeout = 30
-
-        regexp = r"(\s*secret =\s*)\S+"
-        self.do_file_sub(
-            "/etc/opensvc/cluster.conf",
-            regexp,
-            r"\1****************************"
+        # secret = ******
+        # passphrase = from system/sec/backup key passphrase
+        # secret_key = ******
+        regexes = (
+            r"^([ \t]*(?:secret|uuid)[ \t]*=[ \t]*)\S.*$",
+            r"^([ \t]*(?:passphrase|access_key|secret_key|token"
+            r"|ssh_private_key)[ \t]*=[ \t]*)(?!(?-i:from)[ \t])\S.*$",
         )
+        # node/applied: merged copies of these files written by the daemon
+        confs = (r"^/etc/opensvc/(cluster|node)\.conf$"
+                 r"|^/var/lib/opensvc/node/applied/[^/]+\.conf$")
+        for regex in regexes:
+            self.do_path_regex_sub(confs, regex, r"\1******")
+
 
 # vim: set et ts=4 sw=4 :
