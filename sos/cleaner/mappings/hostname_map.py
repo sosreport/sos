@@ -878,8 +878,9 @@ class SoSHostnameMap(SoSMap):
 
     # what a name is written with in place of its dots: as a file or
     # resource name, 'gibson_example_com' or 'gibson-example-com', and
-    # escaped in a pattern, 'gibson\.example\.com'
-    joined_separators = ('_', '-', '\\.')
+    # escaped in a pattern, 'gibson\.example\.com', and in a pattern in a
+    # JSON string, 'gibson\\.example\\.com'
+    joined_separators = ('_', '-', '\\\\.', '\\.')
 
     def make_lookup_tables(self):
         """Make the tables the finders of names in other forms and

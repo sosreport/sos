@@ -16,12 +16,18 @@ child processes, its logs, and where its parts put what they report back.
 its ``RunResults`` once they are done.
 """
 
+import re
 from collections import namedtuple
 
 from sos.cleaner.exceptions import CleanerFatalError, error_text
 from sos.cleaner.engine.scan import module_words_in, plugins_in
 from sos.cleaner.mappings import shared_pass
 from sos.cleaner.parsers.claims import LineClaims
+
+
+# an owner's login with its domain, as SSSD and winbind name one:
+# 'DOMAIN\login', 'DOMAIN+login' or 'login@domain'
+_QUALIFIED = re.compile(r'[^\\+@]+[\\+]([^\\+@]+)|([^\\+@]+)@[^\\+@]+')
 
 
 def cleaner_message(msg, caller=None):
@@ -347,15 +353,29 @@ class RunContext():
         """An owner or group name of an archive member as the maps write it
         where it stands in a file: the maps of the parsers that clean owner
         names, see ``cleans_owner_names``, replace what they know of it, and
-        nothing gets a value it did not have.
+        nothing gets a value it did not have. A login with a domain the maps
+        do not know whole is written as its login alone.
         """
         ellingson = [p for p in self.parsers if p.cleans_owner_names]
-        # after pass two, whose misses are already counted
-        claims = LineClaims(name)
-        with self.run_pass.looking_up():
-            for parser in ellingson:
-                parser.claim_line(claims)
-        return claims.text()
+
+        def written(text):
+            # after pass two, whose misses are already counted
+            claims = LineClaims(text)
+            with self.run_pass.looking_up():
+                for parser in ellingson:
+                    parser.claim_line(claims)
+            return claims.text()
+
+        qualified = _QUALIFIED.fullmatch(name)
+        if qualified and not any(
+                p.mapping.known(form) is not None
+                for p in ellingson for form in (name, name.lower())):
+            # by its login alone: the maps would leave the domain as it is
+            login = qualified.group(1) or qualified.group(2)
+            new = written(login)
+            # as is, which written_name() then leaves out for a person
+            return name if new == login else new
+        return written(name)
 
     def dress_ledger(self, ledger):
         """Have ``ledger`` write owner and group names as the maps do, see

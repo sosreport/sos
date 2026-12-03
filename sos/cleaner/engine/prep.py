@@ -460,7 +460,7 @@ class Prepping():
         wanted = PrepPaths()
         for prepper in self.preppers():
             try:
-                prep_material(self.parsers, wanted, prepper)
+                prep_material(self.parsers, wanted, prepper, self.kinds)
             except Exception as err:
                 context.log_debug(f"Could not list what the {prepper.name} "
                                   f"prepper reads: {error_text(err)}")

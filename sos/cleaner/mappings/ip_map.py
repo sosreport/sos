@@ -16,7 +16,8 @@ import math
 
 from sos.cleaner.mappings import (HeldNetworks, OccupiedRanges, SoSMap,
                                   block_at, has_prefix_length,
-                                  network_overlap, no_prefix_length)
+                                  known_interface, network_overlap,
+                                  no_prefix_length)
 
 # single addresses, those outside every known network, are numbered from
 # 98.0.0.1 up to 99.255.255.254 so that they run straight into the fake
@@ -239,7 +240,13 @@ class SoSIPMap(OccupiedRanges, SoSMap):
         value = self.dataset.get(item)
         if value is None and '/' not in item:
             value = self._bare_to_cidr.get(item)
-        return value
+        if value is not None or '/' not in item:
+            return value
+        try:
+            iface = ipaddress.IPv4Interface(item)
+        except ValueError:
+            return None
+        return known_interface(self, iface, str(iface.network))
 
     def short_starts(self):
         """The first octet, and the dot after it, of each network the map

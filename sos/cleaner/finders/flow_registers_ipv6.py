@@ -19,12 +19,6 @@ from sos.cleaner.finders import Finder
 # xxreg1' or 'load:0x2001...->NXM_NX_XXREG0[]', or by its upper or lower
 # 64 bits, as 'load:0x20010db800770013->NXM_NX_XXREG0[64..127]' and
 # 'load:0x9->NXM_NX_XXREG0[0..63]'
-# an Open vSwitch flow's 128-bit register as it holds an address, in hex
-# without its leading zeros: matched, as 'xxreg0=0x20010db8...0009', with
-# or without a mask, or set or loaded, whole, as 'set_field:0x2001...->
-# xxreg1' or 'load:0x2001...->NXM_NX_XXREG0[]', or by its upper or lower
-# 64 bits, as 'load:0x20010db800770013->NXM_NX_XXREG0[64..127]' and
-# 'load:0x9->NXM_NX_XXREG0[0..63]'
 _XXREG_MATCH = re.compile(
     r'\bxxreg[0-3]=0x([0-9a-f]{1,32})(?:/0x([0-9a-f]{1,32}))?'
     r'(?![0-9a-zA-Z])')

@@ -60,6 +60,9 @@ class UsernamePrepper(SoSPrepper):
         'reboot',
         'rocky',
         'root',
+        # the first column of a row 'last -x' writes for a change of
+        # runlevel, as 'reboot' and 'shutdown' are of theirs
+        'runlevel',
         'sshd',
         'test',
         'timeout:',
@@ -90,7 +93,6 @@ class UsernamePrepper(SoSPrepper):
     # stand, and a name of one word may be any word
     gecos_files = ('sos_commands/getent/getent_passwd',
                    'sos_commands/login/lslogins')
-    uid_max = 60000
     _word = r"[^\W\d_]+(?:['.-][^\W\d_]+)*\.?"
     full_name_re = re.compile(rf"{_word}(?: {_word})+")
     # what a service account's GECOS says it is, or the product it runs,
@@ -240,7 +242,8 @@ class UsernamePrepper(SoSPrepper):
         names = set()
         for login, uid, gecos in self._accounts(archive):
             name = ' '.join(gecos.split(',')[0].split())
-            if not self.uid_min <= uid <= self.uid_max or \
+            # a directory's ids, as SSSD and winbind give, are past 60000
+            if not self.uid_min <= uid < self.uid_unset or \
                     login.lower() in self.skip_list or \
                     not self.full_name_re.fullmatch(name):
                 continue

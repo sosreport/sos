@@ -463,6 +463,55 @@ class CleanerLifetimeTests(unittest.TestCase):
         return [d for d, dirs, _ in os.walk(workdir) if 'cleaner_cache' in d
                 or 'cleaner_cache' in dirs]
 
+    def test_a_file_a_parser_skips_has_known_addresses_in_any_form(self):
+        workdir = _workdir(self)
+        target = join(workdir, 'target')
+        # as the parsers skip these files, they replace only what the
+        # maps know, in whichever form it is written
+        _write_tree(target, {
+            'sos_commands/networking/ip_addr':
+                'inet 10.0.0.1/24 brd 10.0.0.255\ninet 10.0.1.7 peer\n'
+                'inet6 2001:db8::1/64 scope global\ninet6 2001:db8:5::7\n',
+            'etc/dnsmasq.conf.d': 'b 2001:0db8::/64\nd 2001:DB8::1\n'
+                                  'e 2001:db8:5::7/128\nf 2001:db8:5::7/64\n'
+                                  'h 2001:0db8:0000::1\n',
+            'var/log/dnf.log': 'b 10.0.0.0/24\nd 10.0.1.7/32\n'
+                               'e 10.0.1.7/24\ng 10.0.0.1/16\n'})
+        cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                       quiet=True)
+        cleaner.set_target_path(target)
+        cleaner.execute()
+        cleaner.finalize()
+        cleaned = _content(join(target, 'etc/dnsmasq.conf.d')) + \
+            _content(join(target, 'var/log/dnf.log'))
+        for real in ('2001:0db8', '2001:DB8', '2001:db8', '10.0.'):
+            self.assertNotIn(real, cleaned)
+        # the length as written
+        for plen in ('/64\n', '/128\n', '/32\n', '/24\n', '/16\n'):
+            self.assertIn(plen, cleaned)
+
+    def test_a_mac_missed_before_gets_a_value_no_other_has(self):
+        workdir = _workdir(self)
+        target = join(workdir, 'target')
+        _write_tree(target, {
+            MANIFEST: json.dumps({'components': {
+                'cleaner': {'cleaned_by': 'sos clean'}}}),
+            'sos_commands/networking/ip_addr':
+                'link/ether 53:4f:53:00:00:01 brd ff:ff:ff:ff:ff:ff\n',
+            'var/log/jam': 'missed 52:54:00:12:34:56 earlier\n'})
+        # cleaned before, with no mapping file kept
+        cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                       quiet=True)
+        cleaner.set_target_path(target)
+        cleaner.execute()
+        cleaner.finalize()
+        self.assertIn('53:4f:53:00:00:01', _content(
+            join(target, 'sos_commands/networking/ip_addr')))
+        given, = re.findall(r'missed (\S+) earlier',
+                            _content(join(target, 'var/log/jam')))
+        self.assertTrue(given.startswith('53:4f:53:'), given)
+        self.assertNotEqual(given, '53:4f:53:00:00:01')
+
     def test_the_files_report_cleans_last_keep_their_names(self):
         workdir = _workdir(self)
         target = join(workdir, 'target')

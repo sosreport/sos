@@ -1150,6 +1150,25 @@ class TokenIndexTests(unittest.TestCase):
                 ips.mapping.misses.clear()
 
 
+class LineClaimsTests(unittest.TestCase):
+    """A span is free of the claims on a line up to where each ends, and
+    in a claim's open tail."""
+
+    def test_a_span_is_free_from_where_a_claim_ends(self):
+        claims = LineClaims('cereal killer at the gibson')
+        claims.claim([(0, 5, 'X')], owner='p')
+        self.assertTrue(claims.free(5, 8))
+        self.assertFalse(claims.free(4, 8))
+
+    def test_a_span_that_starts_in_an_open_tail_is_free(self):
+        claims = LineClaims('host0.example.com.cereal killer')
+        claims.claim([(0, 18, 'host0.example.com.', 11)], owner='p')
+        self.assertTrue(claims.free(12, 18))
+        self.assertTrue(claims.free(11, 20))
+        self.assertFalse(claims.free(10, 20))
+        self.assertFalse(claims.free(5, 8))
+
+
 class StrictTokenisationTests(unittest.TestCase):
     """Tests for the --strict-tokenisation feature.
 
@@ -1350,6 +1369,21 @@ class StrictTokenisationTests(unittest.TestCase):
         """Strict mode matches a keyword after a corrupted ANSI B;N;Nm."""
         reg = self.kw_strict._regex_dict['secret']
         self.assertRegex('B;1;32msecret B;0m', reg)
+
+    def test_strict_lookup_finds_a_word_before_a_corrupted_ansi(self):
+        """Strict mode finds a keyword, or a host name, right before a
+        corrupted ANSI B;N;Nm, which lower case joins to the word."""
+        for mapping, line, item in (
+                (self.kw_strict, 'B;1;32msecretB;0m up', 'secret'),
+                (self.kw_strict, 'is secretB;1;32m', 'secret'),
+                (self.host_strict, 'at secret.example.comB;0m',
+                 'secret.example.com')):
+            with self.subTest(line=line):
+                found = dict(mapping.get_matched_items(line))
+                self.assertIn(item, found)
+                self.assertTrue(found[item].search(line))
+        self.assertNotIn('secret', dict(
+            self.kw_nonstrict.get_matched_items('is secretB;1;32m')))
 
     def test_strict_wb_regex_matches_after_real_ansi(self):
         """Strict mode matches a keyword after a real ESC ANSI sequence."""
@@ -1624,6 +1658,9 @@ class SkippedFileTests(unittest.TestCase):
                  f"acl ^{fqdn.replace('.', chr(92) + '.')}$"),
                 (r'key razor-blade\.ellingson\.com-key\.pem',
                  f"key {fqdn.replace('.', chr(92) + '.')}-key\\.pem"),
+                # a pattern in a JSON string
+                (r'"^razor-blade\\.ellingson\\.com$"',
+                 f'"^{fqdn.replace(".", chr(92) * 2 + ".")}$"'),
                 # from the top-level domain
                 ('at com.ellingson.app.Main', f"at {tld}.{org}.app.Main"),
                 ('iqn.2021-08.net.plaguecorp:storage',

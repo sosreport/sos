@@ -20,8 +20,14 @@ import re
 
 AUDIT_LOG = re.compile(r'var/log/audit/audit\.log(\.[0-9]+)?')
 
-_FIELDS = (r"(?<![\w-])(?:proctitle|cmd|acct|exe|comm|cwd|name|path|data|"
-           r"key|old|new{})=((?:[0-9A-F]{{2}})+)(?=[\s'\x1d]|\Z)")
+# the fields auditd and libvirt write so, as ausearch -i decodes them
+_NAMES = ('proctitle', 'cmd', 'acct', 'exe', 'comm', 'ocomm', 'cwd', 'name',
+          'path', 'dir', 'file', 'root_dir', 'watch', 'device', 'cgroup',
+          'data', 'key', 'grp', 'new_group', 'sw', 'vm', 'old', 'new',
+          'old-rng', 'new-rng', 'old-disk', 'new-disk', 'old-net', 'new-net',
+          'old-fs', 'new-fs', 'old-chardev', 'new-chardev')
+_FIELDS = (rf"(?<![\w-])(?:{'|'.join(_NAMES)}{{}})"
+           r"=((?:[0-9A-F]{{2}})+)(?=[\s'\x1d]|\Z)")
 _FIELD = re.compile(_FIELDS.format(''))
 # an EXECVE record's arguments, which in a SYSCALL record are numbers
 _ARGUMENT = re.compile(_FIELDS.format(r'|a[0-9]+(?:\[[0-9]+\])?'))

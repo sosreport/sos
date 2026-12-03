@@ -15,12 +15,7 @@ from sos.cleaner.finders import Finder
 
 # /proc/net/route: the interface, then the destination and the gateway,
 # each 8 hex digits in the host's byte order
-# /proc/net/route: the interface, then the destination and the gateway,
-# each 8 hex digits in the host's byte order
 _ROUTE = re.compile(r'^[^\t]+\t([0-9A-F]{8})\t([0-9A-F]{8})\t[0-9A-F]{4}\t')
-# /proc/net/tcp, udp, raw, udplite and their IPv6 counterparts: the slot,
-# then the local and the remote address, each with its port. An IPv6 table
-# writes 32 digits, a 32-bit word at a time in the host's byte order
 # /proc/net/tcp, udp, raw, udplite and their IPv6 counterparts: the slot,
 # then the local and the remote address, each with its port. An IPv6 table
 # writes 32 digits, a 32-bit word at a time in the host's byte order
@@ -31,17 +26,11 @@ _SOCKET = re.compile(
 # how an IPv6 table writes an IPv4 client of an IPv6 socket, ::ffff: and
 # then the address, as the first 24 digits on a little and a big endian
 # host
-# how an IPv6 table writes an IPv4 client of an IPv6 socket, ::ffff: and
-# then the address, as the first 24 digits on a little and a big endian
-# host
 _MAPPED = {'0000000000000000FFFF0000': 'little',
            '00000000000000000000FFFF': 'big'}
 # /proc/net/ip_vs: a virtual server, then each of its real servers, each
 # address in network byte order with its port
-# /proc/net/ip_vs: a virtual server, then each of its real servers, each
-# address in network byte order with its port
 _IPVS = re.compile(r'^(?:(?:TCP|UDP|SCTP)  |  -> )([0-9A-F]{8}):[0-9A-F]{4} ')
-# /proc/net/ip_vs_conn: the client, the virtual and the real server
 # /proc/net/ip_vs_conn: the client, the virtual and the real server
 _IPVS_CONN = re.compile(
     r'^(?:TCP|UDP|SCTP) +([0-9A-F]{8}) [0-9A-F]{4} ([0-9A-F]{8}) [0-9A-F]{4} '

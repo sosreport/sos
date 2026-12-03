@@ -273,8 +273,9 @@ class SoSCleaner(SoSComponent):
     address is encountered that lies in no known network, a single address
     from 98.0.0.0/7 is used instead.
 
-    For IPv6, an IPv4-mapped address, such as ::ffff:10.11.12.13, keeps its
-    ::ffff: prefix, and the IPv4 address in it is obfuscated as any other.
+    For IPv6, an IPv4-mapped address, such as ::ffff:10.11.12.13, or
+    ::ffff:a0b:c0d with its last 32 bits in hex, keeps its ::ffff: prefix,
+    and the IPv4 address in it is obfuscated as any other.
 
     For hostnames, domains are obfuscated as whole units, leaving the TLD in
     place.

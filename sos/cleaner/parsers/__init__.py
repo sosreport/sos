@@ -184,7 +184,7 @@ class SoSCleanerParser():
     # those of parse_string_for_keys()
     name_stages = ('_parse_name', '_run_lookups', '_known_in_name')
 
-    def __init__(self, config, skip_cleaning_files=[],
+    def __init__(self, config, skip_cleaning_files=None,
                  strict_tokenisation=False):
         if self.map_class is SoSMap:
             raise TypeError(f"{type(self).__name__} sets no map_class, and "
@@ -208,7 +208,7 @@ class SoSCleanerParser():
         self._own_files = (type(self).cleaning_file
                            is not SoSCleanerParser.cleaning_file)
         self.__file = None
-        self.skip_cleaning_files = skip_cleaning_files
+        self.skip_cleaning_files = list(skip_cleaning_files or ())
         self._answers = None
         # whether the file being cleaned is one of parser_skip_files, see
         # looking_up_only()

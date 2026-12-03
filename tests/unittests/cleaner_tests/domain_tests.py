@@ -733,6 +733,29 @@ class OrganizationLabelTests(unittest.TestCase):
             self.assertEqual(each.parse_line('labs and devel')[0],
                              f'labs and {host}')
 
+    def test_a_common_word_before_a_host_s_name_is_a_keyword_given(self):
+        files = {
+            'etc/hostname': 'myhost.example.com\n',
+            'etc/hosts': '10.0.0.1 myhost.example.com myhost\n',
+            'var/log/messages': 'lookup vault.myhost.example.com ok\n'
+                                'lookup db.myhost.example.com ok\n'
+                                'the vault said\n'}
+        for keywords in ([], ['vault']):
+            with self.subTest(keywords=keywords):
+                _, parsers, cleaned = _clean_in_place(
+                    self, files, keywords=keywords)
+                lines = cleaned['var/log/messages'].splitlines()
+                host = parsers['hostname_map'].mapping.get(
+                    'myhost.example.com')
+                words = parsers['keyword_map'].mapping
+                vault = words.get('vault') if keywords else 'vault'
+                self.assertEqual(lines[0], f"lookup {vault}.{host} ok")
+                self.assertEqual(lines[2], f"the {vault} said")
+                # a label the value does not keep is claimed as before
+                db = parsers['hostname_map'].mapping.get(
+                    'db.myhost.example.com')
+                self.assertEqual(lines[1], f"lookup {db} ok")
+
     def test_a_host_named_corp_is_kept_as_a_common_word(self):
         parser = SoSHostnameParser(config={})
         parser.mapping.add_domain('ellingson.com')

@@ -41,34 +41,39 @@ class CutLastHosts(Finder):
     map_file_key = 'hostname_map'
     priority = 10
     files = CUT_LAST
+    # the length of the column the name is cut to
+    width = 16
 
     def find(self, line):
         found = []
         if _SYSTEM_ROW.match(line):
             return found
         for match in _CUT_NAME.finditer(line):
-            cut = match.group(1)
-            if len(cut) != 16:
-                continue
-            labels = cut.split('.')
-            for at in range(1, len(labels)):
-                razor_and_blade = '.'.join(labels[at:]).lower()
-                # what a cut after a dot leaves starts every domain
-                if not razor_and_blade:
-                    break
-                domains = self.mapping.domains_after(razor_and_blade)
-                if domains:
-                    names = ['.'.join(labels[:at] + [domain])
-                             for domain in sorted(domains)]
-                    held = [name for name in names
-                            if self.mapping.known(name)]
-                    found.append((match.start(1), match.end(1),
-                                  (held or names)[0]))
-                if domains or \
-                        self.mapping.domain_name_in_loaded_domains(
-                            razor_and_blade):
-                    break
+            name = self.cut_name(match.group(1))
+            if name is not None:
+                found.append((match.start(1), match.end(1), name))
         return found
+
+    def cut_name(self, cut):
+        """The name in a loaded domain that ``cut``, a name written cut to
+        the column's width, is the start of, or None."""
+        if len(cut) != self.width:
+            return None
+        labels = cut.split('.')
+        for at in range(1, len(labels)):
+            razor_and_blade = '.'.join(labels[at:]).lower()
+            # what a cut after a dot leaves starts every domain
+            if not razor_and_blade:
+                break
+            domains = self.mapping.domains_after(razor_and_blade)
+            if domains:
+                names = ['.'.join(labels[:at] + [domain])
+                         for domain in sorted(domains)]
+                held = [name for name in names if self.mapping.known(name)]
+                return (held or names)[0]
+            if self.mapping.domain_name_in_loaded_domains(razor_and_blade):
+                break
+        return None
 
     def write(self, value, written, how=None):
         """As many characters of the value as were written."""

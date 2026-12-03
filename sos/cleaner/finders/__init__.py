@@ -46,7 +46,9 @@ class Finder():
     looked up. The finder tests hold every finder to a priority no other
     of its map has, and one of the IP, IPv6 or MAC map to a line it finds
     an item in, or replaces one in if it gives no values, in their
-    ``LINES``: add one there.
+    ``LINES``: add one there. One that gives values must then find the
+    value pass two wrote where it found the item, as written in the
+    item's form.
 
     :param mapping: The map of the parser that runs it
     :type mapping:  ``SoSMap``

@@ -595,20 +595,22 @@ class FileEngine():
                 if read >= PROGRESS_STEP:
                     progress(read)
                     read = 0
-            remember = known is not None and len(line) <= CLEANED_LINE_MAX
-            got = known.get(line) if remember else None
+            more = 0
+            text = line
+            if audit or is_audit_record(line):
+                # first, as pass one read them: cleaning the line could
+                # change a field's name, and its text be left as hex
+                text, more = rewrite_hex_fields(
+                    line, lambda part: self.obfuscate_line(part, parsers))
+            remember = known is not None and len(text) <= CLEANED_LINE_MAX
+            got = known.get(text) if remember else None
             if got is None:
                 noted = run_pass.misses_noted
-                got = self.obfuscate_line(line, parsers)
+                got = self.obfuscate_line(text, parsers)
                 if remember and noted == run_pass.misses_noted:
-                    self._remember_cleaned(known, line, got)
+                    self._remember_cleaned(known, text, got)
             new_line, cnt = got
-            if audit or is_audit_record(line):
-                new_line, more = rewrite_hex_fields(
-                    new_line,
-                    lambda part: self.obfuscate_line(part, parsers))
-                cnt += more
-            subs += cnt
+            subs += cnt + more
             changed = changed or new_line != line
             cleaned.write(new_line)
         return subs, changed

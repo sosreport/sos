@@ -50,6 +50,10 @@ _ESCAPED_WORD = re.compile(
     r'(?<!\\)\\(?:[ntr]|u[0-9a-f]{4}|x[0-9a-f]{2})([a-z0-9]+)')
 _COLORED_WORD = re.compile(
     r'[\[;](?:[0-9]{1,3}|(?<=\x1b\[)|(?<=(?:033|[x0]1b)\[))m([a-z0-9]+)')
+# a split of the line as read at a color code that lost its escape and
+# '[', as in 'gibsonB;0m', as well: in lower case, the code's 'B' is one
+# with the word before it. A strict split alone ends a word there
+_LOST_COLOR_SPLIT = re.compile(r'(?:B(?:;[0-9]+)+m|[^a-zA-Z0-9])+')
 # where an escape that ends in a hex digit ends: rsyslog's '#012' for a
 # newline, an octal '\040', a URL's '%20', '\x20' and '\u0027'. An address
 # may start there, and a word after the first three with
@@ -124,6 +128,7 @@ class LineTokens():
     """
 
     def __init__(self, line):
+        self.line = line
         self.lower = line.lower()
         self._sets = {}
 
@@ -152,6 +157,11 @@ class LineTokens():
             if '[' in self.lower:
                 tokens.update(match.group(1) for match
                               in _COLORED_WORD.finditer(self.lower))
+            if splitter is SoSMap.strict_split and 'B;' in self.line:
+                for pump_the_jam in _pieces(self.line):
+                    tokens.update(
+                        word.lower() for word
+                        in _LOST_COLOR_SPLIT.split(pump_the_jam) if word)
             self._sets[splitter] = tokens
             return tokens
 
@@ -363,6 +373,23 @@ class HeldNetworks():
             if self.pairs[index][1].prefixlen > fake.prefixlen:
                 yield self.pairs[index]
             index += 1
+
+
+def known_interface(mapping, iface, network):
+    """The value the IP map ``mapping`` knows for the address with a
+    prefix length ``iface``, written in another form than the map holds
+    it, or None: the value of the network, by its canonical ``network``,
+    where it is one, else that of its host with the prefix length.
+    """
+    if iface.ip == iface.network.network_address and \
+            iface.network.prefixlen < iface.max_prefixlen:
+        value = mapping.dataset.get(network)
+        if value is not None:
+            return value
+    host = mapping.known(str(iface.ip))
+    if host is None:
+        return None
+    return f"{host.split('/')[0]}/{iface.network.prefixlen}"
 
 
 def network_overlap(held, item, value, version):
@@ -604,7 +631,7 @@ class SoSMap(metaclass=_MadeWhole):
     # .lower()'d before split)
     # Each unit is tried before a single other character, so an escape
     # right after one, as in '/%2fgibson', is a delimiter too
-    _token_split_re_strict = re.compile(
+    _token_split_re_strict = strict_split = re.compile(
         r'(?:%[0-9a-fA-F]{2}|#[0-9]{3}'
         r'|\x1B\[(?:\d+;)*\d+m'
         r'|(?<![a-z0-9])b(?:;[0-9]+)+m|[^a-z0-9])+'

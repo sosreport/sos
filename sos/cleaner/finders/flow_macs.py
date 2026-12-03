@@ -16,9 +16,6 @@ from sos.cleaner.finders import Finder
 # an address an Open vSwitch flow loads into a field that holds one, as
 # 'load:0x163e112233->NXM_OF_ETH_DST[]': a number in hex without its
 # leading zeros. Twelve digits are a bare address, see BareMacs
-# an address an Open vSwitch flow loads into a field that holds one, as
-# 'load:0x163e112233->NXM_OF_ETH_DST[]': a number in hex without its
-# leading zeros. Twelve digits are a bare address, see BareMacs
 FLOW_MAC = re.compile(
     r'\b(?:load|set_field):0x([0-9a-f]{1,11})->'
     r'(?:NXM_OF_ETH_(?:SRC|DST)\[\]|NXM_NX_ARP_[ST]HA\[\]|'
