@@ -37,7 +37,7 @@ import sos.policies
 from sos.report.reporting import (Report, Section, Command, CopiedFile,
                                   CreatedFile, Alert, Note, PlainTextReport,
                                   JSONReport, HTMLReport)
-from sos.cleaner import SoSCleaner
+from sos.cleaner import SoSCleaner, TREAT_CERTIFICATES_HELP
 from sos.cleaner.exceptions import (CleanerFatalError, EXIT_FAILED,
                                     EXIT_INCOMPLETE)
 from sos.upload import SoSUpload, incomplete_upload_msg
@@ -424,13 +424,7 @@ class SoSReport(SoSComponent):
         cleaner_grp.add_argument('--treat-certificates', default='obfuscate',
                                  choices=['obfuscate', 'keep', 'remove'],
                                  dest='treat_certificates',
-                                 help=(
-                                    'How to treat the certificate files '
-                                    '[.csr .crt .cert .cer .pem .key]. '
-                                    'Defaults to "obfuscate"'
-                                    ' after convert the file to text. '
-                                    ' "Key" certificate files are always '
-                                    'removed.'))
+                                 help=TREAT_CERTIFICATES_HELP)
         cleaner_grp.add_argument('--strict-tokenisation', default=False,
                                  action='store_true',
                                  dest='strict_tokenisation',
@@ -1974,11 +1968,15 @@ class SoSReport(SoSComponent):
             # that it can be cleaned once the cause is fixed
             kept = (self.archive.get_archive_path() if self.archive
                     else self.tmpdir)
-            self.ui_log.error(f"\nUnable to obfuscate the report: {err}\n"
-                              "The report was not packaged. What was "
-                              f"collected is kept in {kept}, perhaps not "
-                              "obfuscated; once the cause is fixed, run sos "
-                              "clean on it.")
+            msg = (f"\nUnable to obfuscate the report: {err}\nThe report "
+                   f"was not packaged. What was collected is kept in {kept}, "
+                   f"perhaps not obfuscated; once the cause is fixed, run "
+                   f"sos clean on it.")
+            self.ui_log.error(msg)
+            if self.opts.quiet:
+                # which takes the console off the ui log: the sos log's
+                # errors still reach stderr
+                self.soslog.error(msg)
             self._exit(EXIT_FAILED)
         except SystemExit as e:
             if not os.getenv('SOS_TEST_LOGS', None) == 'keep':

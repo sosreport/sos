@@ -27,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from getpass import getpass
 from pathlib import Path
 from shlex import quote
-from sos.cleaner import SoSCleaner
+from sos.cleaner import SoSCleaner, TREAT_CERTIFICATES_HELP
 from sos.cleaner.exceptions import (CleanerFatalError, EXIT_FAILED,
                                     EXIT_INCOMPLETE)
 from sos.collector.sosnode import SosNode
@@ -543,13 +543,7 @@ class SoSCollector(SoSComponent):
         cleaner_grp.add_argument('--treat-certificates', default='obfuscate',
                                  choices=['obfuscate', 'keep', 'remove'],
                                  dest='treat_certificates',
-                                 help=(
-                                    'How to treat the certificate files '
-                                    '[.csr .crt .cert .cer .pem .key]. '
-                                    'Defaults to "obfuscate"'
-                                    ' after convert the file to text. '
-                                    '"Key" certificate files are always '
-                                    'removed.'))
+                                 help=TREAT_CERTIFICATES_HELP)
         cleaner_grp.add_argument('--strict-tokenisation', default=False,
                                  action='store_true',
                                  dest='strict_tokenisation',
@@ -1469,6 +1463,10 @@ this utility or remote systems that it connects to.
                 'manifest': self.manifest,
                 'own_root': self.archive.get_archive_path()
             }
+            if self.cluster:
+                # a cancel ends the process in the cleaner, see
+                # SoSCleaner.exit_canceled()
+                hook_commons['on_cancel'] = self.cluster.cleanup
             try:
                 self.ui_log.info('')
                 cleaner = SoSCleaner(in_place=True,
@@ -1490,6 +1488,8 @@ this utility or remote systems that it connects to.
                           f"No archive was created. {self.kept_msg()}",
                           EXIT_FAILED, keep=True)
 
+        # where the archive is, once it is written
+        written = None
         try:
             self.log_info('Creating archive of sos reports...')
             for fname in arc_paths:
@@ -1498,12 +1498,12 @@ this utility or remote systems that it connects to.
                 name = os.path.join(self.tmpdir, fname)
                 # a report cut short is no report: the collect stops
                 self.archive.add_file(name, dest=dest, strict=True)
-                if map_file:
+                if do_clean:
                     # regenerate the checksum for the obfuscated archive
                     checksum = cleaner.get_new_checksum(fname)
                     if checksum:
                         name = os.path.join('checksums', fname.split('/')[-1])
-                        name += '.sha256'
+                        name += f".{cleaner.hash_name}"
                         self.archive.add_string(checksum, name)
             self.archive.add_file(self.sos_log_file,
                                   dest=os.path.join('sos_logs', 'sos.log'))
@@ -1528,25 +1528,26 @@ this utility or remote systems that it connects to.
                 )
 
             arc_name = self.archive.finalize(method=None, strict=True)
-            final_name = os.path.join(self.sys_tmp, os.path.basename(arc_name))
+            written = arc_name
+            final_base = os.path.basename(arc_name)
             map_name = None
             if do_clean:
                 # packed under the obfuscated name of its root: obfuscated
-                # again, a value may be another item's
-                final_name = final_name.replace('.tar', '-obfuscated.tar')
+                # again, a value may be another item's, and the directory
+                # it is written to is the user's, as it is
+                final_base = final_base.replace('.tar', '-obfuscated.tar', 1)
                 if map_file:
-                    # name the map file after the collector archive, not
-                    # the temp dir it was constructed in
-                    map_name = cleaner.obfuscate_string(
-                        os.path.join(self.sys_tmp,
-                                     f"{self.archive_name}_private_map")
-                    )
+                    # named after the collector archive's obfuscated name
+                    map_name = os.path.join(
+                        self.sys_tmp, f"{self.archive._name}_private_map")
                 # commits what was obfuscated after execute(), these names
                 # included
                 cleaner.finalize()
                 self.clean_incomplete = cleaner.incomplete
                 self.clean_incomplete_msg = cleaner.incomplete_msg()
+            final_name = os.path.join(self.sys_tmp, final_base)
             os.rename(arc_name, final_name)
+            written = final_name
 
             if map_name:
                 os.rename(map_file, map_name)
@@ -1564,9 +1565,13 @@ this utility or remote systems that it connects to.
                       EXIT_FAILED, keep=True)
             return "Archive error"
         except Exception as err:
-            msg = (f"Could not finalize archive: {err}\n\nData may still be "
-                   "available uncompressed at "
-                   f"{self.archive.get_archive_path()}")
-            self.exit(msg, 2, keep=True)
+            if written is None:
+                where = ("Data may still be available uncompressed at "
+                         f"{self.archive.get_archive_path()}")
+            else:
+                # its root is removed once it is written
+                where = f"The archive was written to {written}"
+            self.exit(f"Could not finalize archive: {err}\n\n{where}", 2,
+                      keep=True)
             # Never gets here. This is to fix "inconsistent-return-statements
             return "Archive error"

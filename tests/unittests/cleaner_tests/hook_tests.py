@@ -26,6 +26,7 @@ from sos.cleaner.engine.context import RunResults
 from sos.collector import SoSCollector
 from sos.report import SoSReport
 from sos.cleaner.parsers.ip_parser import SoSIPParser
+from sos.cleaner.mappings.ip_map import SoSIPMap
 from sos.cleaner.engine.pipeline import ArchiveRun
 from tests.unittests.cleaner_tests.cleaner_utils import (_as_sos_clean,
                                                          _in_place_cleaner,
@@ -78,23 +79,32 @@ class CleanerHookFatalTests(unittest.TestCase):
     exit non-zero"""
 
     def test_report_exits_non_zero_on_fatal_error(self):
-        report = mock.Mock()
-        report.opts = mock.Mock(list_plugins=False, list_profiles=False,
-                                list_presets=False, add_preset='',
-                                del_preset='', no_env_vars=True,
-                                no_report=True, no_postproc=True)
-        report.final_work.side_effect = CleanerFatalError('gone')
-        report._exit.side_effect = SystemExit
-        report.archive.get_archive_path.return_value = \
-            '/var/tmp/sos.davinci/sosreport-zerocool'
-        with self.assertRaises(SystemExit):
-            SoSReport.execute(report)
-        # what was collected is kept, and named, to be cleaned later
-        report.cleanup.assert_not_called()
-        said = report.ui_log.error.call_args[0][0]
-        self.assertIn('/var/tmp/sos.davinci/sosreport-zerocool', said)
-        self.assertIn('sos clean', said)
-        report._exit.assert_called_once_with(EXIT_FAILED)
+        for quiet in (False, True):
+            with self.subTest(quiet=quiet):
+                report = mock.Mock()
+                report.opts = mock.Mock(
+                    list_plugins=False, list_profiles=False,
+                    list_presets=False, add_preset='', del_preset='',
+                    no_env_vars=True, no_report=True, no_postproc=True,
+                    quiet=quiet)
+                report.final_work.side_effect = CleanerFatalError('gone')
+                report._exit.side_effect = SystemExit
+                report.archive.get_archive_path.return_value = \
+                    '/var/tmp/sos.davinci/sosreport-zerocool'
+                with self.assertRaises(SystemExit):
+                    SoSReport.execute(report)
+                # what was collected is kept, and named, to be cleaned later
+                report.cleanup.assert_not_called()
+                said = report.ui_log.error.call_args[0][0]
+                self.assertIn('/var/tmp/sos.davinci/sosreport-zerocool', said)
+                self.assertIn('sos clean', said)
+                report._exit.assert_called_once_with(EXIT_FAILED)
+                # --quiet takes the console off the UI log; errors of the
+                # sos log still reach stderr, once
+                if quiet:
+                    report.soslog.error.assert_called_once_with(said)
+                else:
+                    report.soslog.error.assert_not_called()
 
     def test_report_does_not_package_after_any_cleaner_error(self):
         # not only after a fatal one: the report was asked for obfuscated
@@ -421,6 +431,56 @@ class CleanerHookFatalTests(unittest.TestCase):
                 {'gibson': RuntimeError('garbage'), 'kate': 'host1'})
             self.assertEqual(unrenamed, [join('net', 'gibson')])
             self.assertEqual(sorted(os.listdir(root)), ['host1', 'net'])
+
+    def test_clean_exits_non_zero_after_leaving_a_name_or_an_item(self):
+        rename = os.rename
+
+        def refused(src, dst):
+            if os.path.basename(src) == 'zerocool.example.com':
+                raise PermissionError(13, 'Permission denied')
+            rename(src, dst)
+
+        def skimmed(mapping, item):
+            raise ValueError(f"no {mapping.cname} values left for {item}")
+
+        for left, patch, said in (
+                ('directory',
+                 mock.patch('sos.cleaner.engine.pipeline.os.rename',
+                            side_effect=refused),
+                 "1 directory or symlink could not be renamed and keeps a "
+                 "name that was to be obfuscated. It is listed in the log"),
+                ('item',
+                 mock.patch.object(SoSIPMap, 'sanitize_item', skimmed),
+                 "1 item could not be given an obfuscated value and was "
+                 "left as written wherever it stands: 10.20.30.40.")):
+            with self.subTest(left=left), \
+                    tempfile.TemporaryDirectory() as workdir:
+                root = join(workdir, 'sosreport-zerocool')
+                os.makedirs(join(root, 'sos_logs'))
+                _write_tree(root, {
+                    'ifcfg-eth0': 'IPADDR=10.20.30.40\n',
+                    'var/log/remote/zerocool.example.com/messages': 'up\n'})
+                tarball = join(workdir, 'sosreport-zerocool.tar')
+                _pack(root, tarball, 'w')
+                cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                               jobs=1, quiet=True,
+                                               domains=['example.com'])
+                _as_sos_clean(cleaner, tarball)
+                with patch, \
+                        mock.patch.object(SoSCleaner, 'cleanup'), \
+                        mock.patch.object(SoSCleaner, 'write_cleaner_log'), \
+                        self.assertLogs('sos_ui', level='INFO') as logs, \
+                        self.assertRaises(SystemExit) as err:
+                    cleaner.execute()
+                self.assertEqual(err.exception.code, EXIT_INCOMPLETE)
+                self.assertEqual(len([name for name in os.listdir(workdir)
+                                      if '-obfuscated.tar' in name]), 2)
+                output = '\n'.join(logs.output)
+                for text in (said, "Obfuscated 1 report; the obfuscation "
+                             "is INCOMPLETE", "Review what the log names "
+                             "before you send"):
+                    self.assertIn(text, output)
+                self.assertNotIn("found only by the second pass", output)
 
     def test_clean_exits_non_zero_after_writing_an_archive_with_misses(self):
         # pass one of the second run does not find the address
@@ -854,11 +914,52 @@ class CleanerHookFatalTests(unittest.TestCase):
             SoSCollector.create_cluster_archive(collector)
         self.assertEqual(cleaner.call_args[1]['hook_commons']['own_root'],
                          '/gibson/tmp/sos-collector-gibson-2026')
+        # what a cancel in the cleaner, which exits there, undoes
+        self.assertIs(cleaner.call_args[1]['hook_commons']['on_cancel'],
+                      collector.cluster.cleanup)
         collector.archive.rename_archive_root.assert_called_once_with(
             cleaner.return_value)
         rename.assert_called_once_with(
             '/gibson/tmp/sos-collector-host0-2026.tar',
             '/gibson/sos-collector-host0-2026-obfuscated.tar')
+
+    def test_collect_writes_where_its_tmp_dir_names_it(self):
+        # a --tmp-dir whose path holds an item the run obfuscates, and a
+        # '.tar' of its own
+        top = '/home/kate/x.tarballs'
+        cleaned = f"{top}/tmp/sosreport-host0-2026-obfuscated.tar.xz"
+        for private in (f"{top}/tmp/cleaner/map", None):
+            with self.subTest(private=private):
+                collector = mock.Mock(tmpdir=f"{top}/tmp", sys_tmp=top,
+                                      manifest=None)
+                collector.client_list = [
+                    mock.Mock(file_list=['sosreport-cereal-2026.tar.xz'])]
+                collector.opts.clean = True
+                collector.archive._name = 'sos-collector-host0-2026'
+                collector.archive.finalize.return_value = \
+                    f"{top}/tmp/sos-collector-host0-2026.tar.xz"
+                with mock.patch('sos.collector.SoSCleaner') as cleaner, \
+                        mock.patch('sos.collector.os.rename') as rename:
+                    ran = cleaner.return_value
+                    ran.execute.return_value = (private, [cleaned])
+                    ran.incomplete = False
+                    ran.hash_name = 'sha512'
+                    ran.get_new_checksum.return_value = 'cafe\n'
+                    ran.obfuscate_string.side_effect = \
+                        lambda text: text.replace('kate', 'obfuscateduser0')
+                    SoSCollector.create_cluster_archive(collector)
+                renamed = [mock.call(
+                    f"{top}/tmp/sos-collector-host0-2026.tar.xz",
+                    f"{top}/sos-collector-host0-2026-obfuscated.tar.xz")]
+                if private:
+                    renamed.append(mock.call(
+                        private,
+                        f"{top}/sos-collector-host0-2026_private_map"))
+                self.assertEqual(rename.call_args_list, renamed)
+                # whether or not the run wrote a private map
+                collector.archive.add_string.assert_any_call(
+                    'cafe\n', 'checksums/sosreport-host0-2026-obfuscated.'
+                    'tar.xz.sha512')
 
     def test_collector_names_its_cleaned_reports_once(self):
         collector = mock.Mock(tmpdir='/gibson/tmp', sys_tmp='/gibson',

@@ -175,11 +175,13 @@ class DefaultRemoveBinaryFilesTest(StageTwoReportTest):
         self.assertFileNotCollected('var/log/binary_test.tar.xz')
 
     def test_binaries_removed_reported(self):
-        self.assertOutputContains(r'\[removed .* unprocessable files?\]')
+        self.assertOutputContains(r'\[removed [0-9]+ unprocessable files?[],]')
 
     def test_compressed_files_removed_named(self):
         self.assertOutputContains(
-            r'\[[0-9]+ compressed: [^]]*var/log/binary_test\.tar\.xz')
+            r'\[removed [0-9]+ unprocessable files?, '
+            r'(?:[0-9]+ of them |all )?compressed: '
+            r'[^]]*var/log/binary_test\.tar\.xz')
 
 
 class KeepBinaryFilesTest(StageTwoReportTest):
@@ -206,4 +208,5 @@ class KeepBinaryFilesTest(StageTwoReportTest):
         self.assertFileCollected('var/log/binary_test.tar.xz')
 
     def test_no_binaries_reported_removed(self):
-        self.assertOutputNotContains(r'\[removed .* unprocessable files?\]')
+        self.assertOutputNotContains(
+            r'\[removed [0-9]+ unprocessable files?[],]')

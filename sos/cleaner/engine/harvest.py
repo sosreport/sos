@@ -280,10 +280,10 @@ class NodeHarvest():
             while self.waiting or self.running:
                 self._start()
                 heard = self.children.hear()
-                if heard is None:
-                    self._idle()
-                else:
+                if heard is not None:
                     self._take(heard[0][1], heard[1])
+                if self.children.idle_due(heard):
+                    self._idle()
         except BaseException:
             self.children.stop()
             raise
@@ -318,8 +318,8 @@ class NodeHarvest():
         self.found[index] = value
 
     def _idle(self):
-        """Nothing came for a tick: settle a child gone without a word,
-        see ``Children.settled()``.
+        """Settle a child gone without a word, see
+        ``Children.settled()``.
         """
         for index, (step, archive) in list(self.running.items()):
             if self.children.settled(step.tag,

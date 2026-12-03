@@ -290,9 +290,7 @@ class FileEngine():
             parser.claim_name(claims)
         return claims.text()
 
-    # TODO: merge content to obfuscate_arc_file as that is the only place we
-    # call obfuscate_filename ?
-    def obfuscate_filename(self, short_name, filename, was=None):
+    def obfuscate_filename(self, short_name, was=None):
         """Give the file at ``short_name``, relative to the archive's
         root, its obfuscated name. ``was`` is the name of the member it
         was made from, where that is another: a certificate's for its text.
@@ -307,32 +305,13 @@ class FileEngine():
             self.archive.note_rename(parent, name, os.path.basename(was))
 
         if _ob_filename != short_name:
-            _ob_path = os.path.join(os.path.dirname(filename), _ob_short_name)
-            # ensure that any plugin subdirs that contain obfuscated strings
-            # get created with obfuscated counterparts
-            if not os.path.islink(filename):
-                renamed = (short_name, _ob_short_name,
-                           os.path.basename(was or short_name))
-                if self.renaming is None:
-                    self._give_name(*renamed)
-                else:
-                    self.renaming.append(renamed)
+            # never a link, which get_files() leaves to rename_symlinks()
+            renamed = (short_name, _ob_short_name,
+                       os.path.basename(was or short_name))
+            if self.renaming is None:
+                self._give_name(*renamed)
             else:
-                # generate the obfuscated name of the link target
-                _target = os.readlink(filename)
-                _target_ob = self.archive.fit_path_name_max(
-                    self.obfuscate_string(_target), _target
-                )
-                # remove the unobfuscated original symlink first, in case the
-                # symlink name hasn't changed but the target has
-                os.remove(filename)
-                # create the newly obfuscated symlink, pointing to the
-                # obfuscated target name, which may not exist just yet, but
-                # when the actual file is obfuscated, will be created
-                os.symlink(_target_ob, _ob_path)
-                self.archive.note_rename(
-                    parent, os.path.basename(_ob_filename),
-                    os.path.basename(was or short_name))
+                self.renaming.append(renamed)
 
     def _give_name(self, rel_name, new_name, was):
         """Rename the file at ``rel_name`` in the archive to ``new_name``
@@ -475,13 +454,16 @@ class FileEngine():
         """
         self.run_pass.miss_context = rel_name
 
-    def obfuscate_arc_file(self, filename):
+    def obfuscate_arc_file(self, filename, rename=True):
         """Pass two over one file: clean its content and its name as its
         classification says. A file this fails for is removed, since it
         cannot be shipped as it was, and noted in ``failed_files``.
 
         :param filename:    Path of the file in the extracted archive
         :type filename:     ``str``
+        :param rename:      Whether its name is cleaned as well: a log of
+                            the run's own keeps the name it is found by
+        :type rename:       ``bool``
 
         :raises CleanerFatalError: if the file can be neither cleaned nor
                                    removed
@@ -500,7 +482,8 @@ class FileEngine():
                                        'it could not be unpacked')
                 return
             if action.action == KEEP:
-                self.obfuscate_filename(rel_name, filename)
+                if rename:
+                    self.obfuscate_filename(rel_name)
                 return
             if action.action == REMOVE:
                 self.archive.remove_file(rel_name)
@@ -537,7 +520,8 @@ class FileEngine():
             if subs:
                 self.archive.update_sub_count(subs)
 
-            self.obfuscate_filename(rel_name, filename, was=was)
+            if rename or was is not None:
+                self.obfuscate_filename(rel_name, was=was)
 
         except CleanerFatalError:
             # the file is left as it was and must not be shipped
@@ -961,7 +945,8 @@ class FileEngine():
                     raw, cleaned, parsers, is_audit_log(rel_name))
         except Exception as err:
             if cleaned is not None:
-                os.remove(cleaned.name)
+                with contextlib.suppress(OSError):
+                    os.remove(cleaned.name)
             if isinstance(err, CleanerFatalError):
                 raise
             if system_failure(err):
@@ -972,8 +957,9 @@ class FileEngine():
                                file_failure(err))
         except BaseException:
             # a Ctrl-C
-            if cleaned is not None and os.path.exists(cleaned.name):
-                os.remove(cleaned.name)
+            if cleaned is not None:
+                with contextlib.suppress(OSError):
+                    os.remove(cleaned.name)
             raise
         return PartWritten(part, cleaned.name, subs, changed, None)
 
@@ -1042,7 +1028,9 @@ class FileEngine():
                 error = err
             finally:
                 for temp in temps:
-                    if os.path.exists(temp):
+                    # one left in a directory target goes with
+                    # remove_temps()
+                    with contextlib.suppress(OSError):
                         os.remove(temp)
             if error is not None:
                 self._drop_failed_file(filename, rel_name, error)
@@ -1053,7 +1041,7 @@ class FileEngine():
                 total += subs
             try:
                 self.set_miss_context(rel_name)
-                self.obfuscate_filename(rel_name, filename)
+                self.obfuscate_filename(rel_name)
             except CleanerFatalError:
                 raise
             except Exception as err:

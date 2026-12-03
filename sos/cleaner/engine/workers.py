@@ -100,10 +100,11 @@ def _child(target, args, mask, up):
     _Up.lock = threading.Lock()
     try:
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        # one sent before the target's own handling starts is taken here
+        return target(*args)
     except KeyboardInterrupt:
         # the parent is told of the same interrupt
         return None
-    return target(*args)
 
 
 class _StepLog(logging.Handler):
@@ -182,9 +183,9 @@ class Children():
     error needs.
 
     A child that is gone without sending what it was to send is settled
-    by one rule, see ``settled()``: having exited, it had sent all it was
-    going to, so a second quiet tick in which nothing came from it is the
-    end of it.
+    by one rule, see ``settled()``: having exited, and its pipe read to
+    the end, it had sent all it was going to, so a second look a tick
+    later that finds nothing of it is the end of it.
     """
 
     def __init__(self):
@@ -192,11 +193,15 @@ class Children():
         # the parent's end of each child's pipe, and the tag of what comes
         # on it
         self._pipes = {}
+        # the process at the other end of each pipe, as a pool's workers
+        # share a tag
+        self._ends = {}
         # what came and is not yet heard, in order
         self._heard = deque()
-        # quiet ticks in a row for which each child waited on, by key, has
-        # been gone without a word
+        # looks in a row in which each child waited on, by key, has been
+        # gone without a word
         self._quiet = {}
+        self._idled = time.monotonic()
 
     def note(self, process):
         """Note a child process started elsewhere, for ``stop()``."""
@@ -219,6 +224,7 @@ class Children():
         def noted(process):
             self.note(process)
             self._pipes[mine] = tag
+            self._ends[mine] = process
             if note is not None:
                 note(process)
 
@@ -262,22 +268,49 @@ class Children():
                     self._heard.append((self._pipes[pipe], pipe.recv()))
                 except (EOFError, OSError):
                     del self._pipes[pipe]
+                    del self._ends[pipe]
                     pipe.close()
         return self._heard.popleft()
 
-    def settled(self, key, gone):
-        """After a quiet tick: whether the child or pool waited on under
+    def idle_due(self, heard):
+        """Whether to look for a child gone without a word, given what
+        ``hear()`` gave: after a quiet tick, and once a tick while children
+        keep sending, as one gone among them would not be found until they
+        all ended.
+        """
+        now = time.monotonic()
+        if heard is not None and now - self._idled < TICK:
+            return False
+        self._idled = now
+        return True
+
+    def settled(self, key, gone, tag=None):
+        """When ``idle_due()``: whether the child or pool waited on under
         ``key``, which is ``gone`` without a word or not, has been so for a
-        second tick in a row and is to be taken as failed. Its count then
+        second look in a row and is to be taken as failed. Its count then
         starts over, so that a later child under the same key, as a run of
-        another pipeline is, is given its own two ticks.
+        another pipeline is, is given its own two looks.
+
+        It is not yet gone while what its children sent may still be on
+        its way: one of them that has exited still has a pipe to be read
+        to its end, or something it sent is not yet heard. Those come on
+        ``tag``, ``key`` if not given.
         """
         count = self._quiet.pop(key, 0) + 1
-        if not gone:
+        if not gone or not self._drained(key if tag is None else tag):
             count = 0
         elif count < 2:
             self._quiet[key] = count
         return count >= 2
+
+    def _drained(self, tag):
+        # the pipes of children that have exited, with what they sent yet
+        # to be read to the end
+        pumping = [pipe for pipe, its_tag in self._pipes.items()
+                   if its_tag == tag and self._ends[pipe].exitcode is not None]
+        if pumping:
+            return False
+        return all(heard[0] != tag for heard in self._heard)
 
     def heard_from(self, key):
         """``key`` sent what it was to send: start its quiet count over."""
@@ -341,6 +374,7 @@ class Children():
         for pipe in self._pipes:
             pipe.close()
         self._pipes = {}
+        self._ends = {}
         self._heard.clear()
 
 
@@ -470,15 +504,24 @@ class WorkerPool():
         else:
             self.results.append(sent)
 
+    # The parent reads the counters without their locks, which a worker
+    # killed while it held one would hold for good: they only ever grow,
+    # so a read a worker is part way through changing is behind at most
+
     @property
     def pending(self):
         """How many files no worker has taken yet"""
-        return len(self.files) - self.taken.value
+        return len(self.files) - self.taken.get_obj().value
 
     @property
     def unfinished(self):
         """How many files are not done yet, taken or not"""
-        return len(self.files) - self.finished.value
+        return len(self.files) - self.finished.get_obj().value
+
+    @property
+    def progress(self):
+        """How many bytes of the files the workers have done"""
+        return self.bytes_done.get_obj().value
 
     @property
     def alive(self):

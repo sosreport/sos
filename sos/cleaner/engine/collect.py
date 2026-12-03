@@ -58,6 +58,9 @@ SETTLE = 0.01
 # how many files a scanner is handed that it is not yet done with: one to
 # scan, and the next at hand
 AHEAD = 2
+# how long a scanner that exited is given for what it sent first to be
+# heard, before it is taken as lost
+LOST_AFTER = 1
 # what the parent is sent of each file a reader hands to the scanners, see
 # hand(), and of each a scanner is done with, its size
 HAND = 'hand'
@@ -217,15 +220,37 @@ def _read_again(scan, index, root, relink):
     archive = scan.archives[index]
     with tarfile.open(archive.archive_path, 'r|*') as tar:
         for member in tar:
+            if not member.isfile():
+                # a directory or a link of the same name, met first
+                continue
             paths = wanted.pop(os.path.normpath(member.name.lstrip('/')), ())
-            for path in paths:
-                if not member.isfile():
-                    continue
+            if len(paths) == 1:
                 with _slot(scan, index):
-                    _write(tar, member, path)
-                    scan.hand(index, root, path)
+                    _write(tar, member, paths[0])
+                    scan.hand(index, root, paths[0])
+            elif paths:
+                _link_each(scan, index, root, tar, member, paths)
             if not wanted:
                 break
+
+
+def _link_each(scan, index, root, tar, member, paths):
+    """Hand each of ``paths``, links to ``member`` of ``tar``, to the
+    scanners with its content: a stream gives a member once, so it is
+    written once, beside the parts, and each path is a link to that.
+    """
+    # pylint: disable-next=consider-using-with
+    staged = tempfile.NamedTemporaryFile(
+        dir=os.path.join(scan.scratch, 'parts'), delete=False)
+    try:
+        with staged, tar.extractfile(member) as cereal_box:
+            shutil.copyfileobj(cereal_box, staged)
+        for path in paths:
+            with _slot(scan, index):
+                os.link(staged.name, path)
+                scan.hand(index, root, path)
+    finally:
+        os.remove(staged.name)
 
 
 def _unpack(scan, index, root, rel_tar, seen):
@@ -317,9 +342,11 @@ def scan_worker(scan, pipe):
         # the parent is told of the same interrupt
         pass
     except CleanerFatalError as err:
-        # the parent sees the exit code and fails the run
-        logging.getLogger('sos').error(
+        # the parent fails the run with it: the console is the parent's,
+        # whose progress line a log of this process's own would break
+        logging.getLogger('sos').debug(
             f"[cleaner] Scanner {os.getpid()} stopping: {err}")
+        send_up((Step.FATAL, str(err)))
         sys.exit(1)
 
 
@@ -395,6 +422,8 @@ class CollectScan():
         self._ahead = {}
         self._handed = collections.deque()
         self._results = {}
+        # when each scanner was first found gone, see _check_scanners()
+        self._gone = {}
         self._bar = None
         self._drawn = 0
 
@@ -483,6 +512,11 @@ class CollectScan():
                 try:
                     self._scanners.append(self.children.start(
                         scan_worker, (self, theirs), ('scanner', number)))
+                except OSError as err:
+                    ours.close()
+                    raise CleanerFatalError(
+                        f"could not start a process to scan the reports: "
+                        f"{error_text(err)}") from err
                 finally:
                     theirs.close()
                 self._down.append(ours)
@@ -531,11 +565,12 @@ class CollectScan():
 
     def _hear(self):
         heard = self.children.hear()
-        if heard is None:
-            self._idle()
-        else:
+        if heard is not None:
             tag, sent = heard
             outcome, value = sent
+            if tag[0] == 'scanner' and outcome == Step.FATAL:
+                self._hide_bar()
+                raise CleanerFatalError(f"a scanner failed: {value}")
             if outcome == HAND:
                 self._handed.append(value)
             elif outcome == SCANNED:
@@ -546,6 +581,8 @@ class CollectScan():
                 self.children.heard_from(tag)
             else:
                 self._take(tag, sent)
+        if self.children.idle_due(heard):
+            self._idle()
         self._deal()
         self._show_progress()
 
@@ -556,6 +593,7 @@ class CollectScan():
         one that died part way through a send to it would leave its lock
         taken, and the others that send to it would never end.
         """
+        self._check_scanners()
         while self._handed:
             number = min(self._ahead, key=self._ahead.get)
             if self._ahead[number] >= AHEAD:
@@ -602,9 +640,9 @@ class CollectScan():
             self._names[archive], self._twice[archive] = value
 
     def _idle(self):
-        """Nothing came for a tick: a reader or an extraction gone without
-        a word fails its node, and a scanner gone without a word the run,
-        as the files it took are not scanned, see ``Children.settled()``.
+        """A reader or an extraction gone without a word for two looks
+        fails its node, see ``Children.settled()``, and a scanner gone
+        the run, see ``_check_scanners()``.
         """
         for tag, step in list(self._steps.items()):
             if self.children.settled(tag, step.process.exitcode is not None):
@@ -612,11 +650,21 @@ class CollectScan():
                 self._failed(self.archives[tag[1]],
                              f"the process exited with code "
                              f"{step.process.exitcode}")
+        self._check_scanners()
+
+    def _check_scanners(self):
+        """Fail the run on a scanner gone without its results: what it
+        took is not scanned, and it is handed no more, so the scan would
+        go on to the end for nothing. A scanner that sent why it failed,
+        or its results, before it exited is heard first: it is taken as
+        lost only once it has been gone ``LOST_AFTER`` seconds.
+        """
+        now = time.monotonic()
         for number, process in enumerate(self._scanners):
-            if number in self._results:
+            if number in self._results or process.exitcode is None:
                 continue
-            if self.children.settled(('scanner', number),
-                                     process.exitcode is not None):
+            gone = self._gone.setdefault(number, now)
+            if now - gone >= LOST_AFTER:
                 self._lost(process)
 
     def _failed(self, archive, why):
