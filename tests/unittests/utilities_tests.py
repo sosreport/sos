@@ -5,6 +5,9 @@
 # version 2 of the GNU General Public License.
 #
 # See the LICENSE file in the source distribution for further information.
+import errno
+import functools
+import gc
 import lzma
 import os.path
 import shutil
@@ -188,6 +191,27 @@ class FileIsBinaryTest(unittest.TestCase):
             thread.start()
             thread.join()
         self.assertEqual(opened.call_count, 2)
+
+    def test_a_thread_s_libmagic_handles_are_closed_once_it_ends(self):
+        handles = []
+
+        def opened(_flags):
+            handles.append(mock.Mock(**{
+                'load.return_value': 0,
+                'file.return_value': 'text/plain; charset=us-ascii'}))
+            return handles[-1]
+
+        def check():
+            utilities._magic_mime(self.files['notes.txt'])
+
+        with mock.patch.object(utilities.magic, 'open', opened):
+            thread = threading.Thread(target=check)
+            thread.start()
+            thread.join()
+            del thread
+            gc.collect()
+        self.assertEqual(len(handles), 1)
+        handles[0].close.assert_called_once_with()
 
 
 class ProgressBarTest(unittest.TestCase):
@@ -387,6 +411,28 @@ class BlockXZFileTest(unittest.TestCase):
             self.assertEqual(
                 BlockXZFile._read_number(b'x' + written + b'y', 1),
                 (value, 1 + len(written)))
+
+    @unittest.skipUnless(shutil.which('xz'), 'no xz command')
+    def test_the_error_that_stops_the_writing_is_the_one_raised(self):
+        if not os.path.exists('/dev/full'):
+            raise unittest.SkipTest('no /dev/full here')
+        # blocks written, and held by the file until it is closed, which
+        # then fails as a full disk fails it: its buffer holds them all,
+        # whatever size this Python gives a buffer
+        held = functools.partial(open, buffering=1 << 20)
+        with mock.patch.object(utilities, 'open', held, create=True):
+            with self.assertRaises(ValueError):
+                with BlockXZFile('/dev/full', 2) as out:
+                    out.BLOCK = 1024
+                    out.write(self.data[:20000])
+                    raise ValueError('acid burn')
+            # a close of its own says why it failed
+            out = BlockXZFile('/dev/full', 2)
+            out.BLOCK = 1024
+            out.write(self.data[:20000])
+            with self.assertRaises(OSError) as err:
+                out.close()
+        self.assertEqual(err.exception.errno, errno.ENOSPC)
 
     @unittest.skipUnless(shutil.which('xz'), 'no xz command')
     def test_xz_command_reads_it_as_one_stream(self):
