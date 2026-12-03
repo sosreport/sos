@@ -232,6 +232,101 @@ class BotTest(unittest.TestCase):
         self.assertEqual(sos_bot.parse_time('2026-10-31T12:00:00Z'), NOW)
 
 
+def stamp(days):
+    return days_ago(days).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def event(name, days, label=None, actor='User'):
+    return {'event': name, 'created_at': stamp(days),
+            'actor': {'login': 'someone', 'type': actor},
+            'label': {'name': label} if label else None}
+
+
+def pull(number=1, created=0, updated=0, draft=False, labels=()):
+    return {'number': number, 'draft': draft, 'created_at': stamp(created),
+            'updated_at': stamp(updated),
+            'labels': [{'name': name} for name in labels]}
+
+
+class FakeGitHub():
+
+    def __init__(self, pulls, events=(), broken=()):
+        self.pulls = pulls
+        self.events = list(events)
+        self.broken = broken
+        self.added = {}
+
+    def get_all(self, path):
+        if path == 'pulls?state=open':
+            return self.pulls
+        if path.startswith('issues/'):
+            return self.events
+        number = int(path.split('/')[1])
+        if number in self.broken:
+            raise MemoryError
+        return [{'filename': 'sos/cleaner/__init__.py', 'status': 'modified'}]
+
+    def add_labels(self, number, labels):
+        self.added[number] = labels
+
+
+class TriageTest(unittest.TestCase):
+
+    both = ['Kind/cleaner', 'Status/Needs Review']
+
+    def triage(self, pr, events=()):
+        gh = FakeGitHub([pr], events)
+        self.assertEqual(sos_bot.triage(gh, NOW, timedelta(days=7)), 0)
+        return gh.added.get(pr['number'])
+
+    def test_new_pr(self):
+        self.assertEqual(self.triage(pull()), self.both)
+
+    def test_draft(self):
+        self.assertEqual(self.triage(pull(draft=True)), ['Kind/cleaner'])
+
+    def test_older_than_window(self):
+        self.assertIsNone(self.triage(pull(created=8)))
+        self.assertIsNone(self.triage(pull(created=30, updated=8)))
+
+    def test_labeled_by_bot_already(self):
+        self.assertIsNone(self.triage(
+            pull(created=1),
+            [event('labeled', 1, 'Status/Needs Review', 'Bot')]
+        ))
+
+    def test_labeled_by_person_only(self):
+        self.assertEqual(self.triage(
+            pull(created=1, labels=['Kind/cleaner']),
+            [event('labeled', 1, 'Kind/cleaner')]
+        ), ['Status/Needs Review'])
+
+    def test_removed_label_stays_removed(self):
+        self.assertEqual(self.triage(
+            pull(created=1),
+            [event('unlabeled', 0, 'Status/Needs Review')]
+        ), ['Kind/cleaner'])
+
+    def test_ready_for_review_is_due_again(self):
+        self.assertEqual(self.triage(
+            pull(created=30, labels=['Kind/cleaner']),
+            [event('labeled', 30, 'Kind/cleaner', 'Bot'),
+             event('ready_for_review', 1)]
+        ), ['Status/Needs Review'])
+
+    def test_reopened_is_due_again(self):
+        self.assertEqual(self.triage(
+            pull(created=30),
+            [event('unlabeled', 20, 'Status/Needs Review'),
+             event('reopened', 1)]
+        ), self.both)
+
+    def test_failure_does_not_stop_others(self):
+        gh = FakeGitHub([pull(1), pull(2)], broken=(1,))
+        self.assertEqual(sos_bot.triage(gh, NOW, timedelta(days=7)), 1)
+        self.assertEqual(gh.added, {2: self.both})
+
+
 class LifecycleDecisionTest(unittest.TestCase):
 
     def decide(self, activity, nudges=(), abandoned_at=None):
