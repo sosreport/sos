@@ -1053,9 +1053,9 @@ class SoSObfuscationArchive():
                 continue
             try:
                 self._pack_dir(path, now)
+            except CleanerFatalError:
+                raise
             except Exception as err:
-                with contextlib.suppress(OSError):
-                    os.remove(f"{path}.tar")
                 if system_failure(err):
                     raise CleanerFatalError(
                         f"'{now}' could not be packed again: "
@@ -1070,7 +1070,9 @@ class SoSObfuscationArchive():
 
     def _pack_dir(self, path, now):
         """Pack the directory at ``path``, ``now`` in the archive, into
-        ``path``.tar, and remove it.
+        ``path``.tar, and remove it. A tarball packed part way is removed;
+        one that is whole is kept, whatever becomes of the directory, see
+        ``_remove_packed()``.
         """
         tar_path = f"{path}.tar"
         if os.path.lexists(tar_path):
@@ -1081,9 +1083,46 @@ class SoSObfuscationArchive():
             return self.ledger.dress(tarinfo,
                                      os.path.join(parent, tarinfo.name))
 
-        with tarfile.open(tar_path, 'w') as tar:
-            tar.add(path, arcname=os.path.basename(path), filter=dressed)
-        shutil.rmtree(path)
+        try:
+            with tarfile.open(tar_path, 'w') as tar:
+                tar.add(path, arcname=os.path.basename(path), filter=dressed)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.remove(tar_path)
+            raise
+        self._remove_packed(path, now)
+
+    def _remove_packed(self, path, now):
+        """Remove the directory at ``path``, ``now`` in the archive, once
+        it is packed: given the owner's bits first where its modes keep it,
+        as ``remove_extracted_path()`` does. What is left of it, cleaned as
+        the tarball is, stays beside it, and is warned of.
+
+        :raises CleanerFatalError: if the system fails the removal
+        """
+        try:
+            try:
+                shutil.rmtree(path)
+            except OSError:
+                self._open_to_owner(path)
+                shutil.rmtree(path)
+        except OSError as err:
+            if system_failure(err):
+                raise CleanerFatalError(
+                    f"'{now}' was packed again, but could not be removed: "
+                    f"{error_text(err)}") from err
+            self.log_warn(f"'{now}' was packed again, but what is left of "
+                          f"the directory could not be removed and is "
+                          f"beside '{now}.tar': {error_text(err)}")
+
+    def _open_to_owner(self, path):
+        """Give the owner every bit of the directory at ``path`` and of
+        each one in it, so that what is in them can be removed."""
+        self._add_owner_bits(path, stat.S_IRWXU)
+        for dirname, dirs, _ in os.walk(path):
+            for name in dirs:
+                self._add_owner_bits(os.path.join(dirname, name),
+                                     stat.S_IRWXU)
 
     def rename_top_dir(self, new_name):
         """Rename the top-level directory to new_name, which should be an
@@ -1209,13 +1248,8 @@ class SoSObfuscationArchive():
             if os.path.isfile(self.extracted_path):
                 os.remove(self.extracted_path)
                 return
-            # a directory whose mode keeps what is in it from being removed:
-            # the owner is given every bit of each first, the top one's too
-            self._add_owner_bits(self.extracted_path, stat.S_IRWXU)
-            for dirname, dirs, _ in os.walk(self.extracted_path):
-                for name in dirs:
-                    self._add_owner_bits(os.path.join(dirname, name),
-                                         stat.S_IRWXU)
+            # a directory whose mode keeps what is in it from being removed
+            self._open_to_owner(self.extracted_path)
             shutil.rmtree(self.extracted_path)
 
     def remove_extraction_dir(self):

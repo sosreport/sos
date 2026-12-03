@@ -35,9 +35,11 @@ from sos.cleaner.engine.rounds import AllocationRounds
 from sos.cleaner.exceptions import (CleanerFatalError, CleanerMoveError,
                                     CleanerTerminated, EXIT_FAILED,
                                     EXIT_INCOMPLETE, EXIT_TERMINATED,
+                                    MappingLockError,
                                     error_text, system_failure)
 from sos.cleaner.engine.collect import CollectScan
-from sos.cleaner.engine.context import RunContext, RunOptions, cleaner_message
+from sos.cleaner.engine.context import (RunContext, RunOptions, RunResults,
+                                        cleaner_message)
 from sos.cleaner.engine.pipeline import (NODE_LIMIT, ArchivePipeline,
                                          free_path, unrenamed_text)
 from sos.cleaner.engine.prep import Prepping, dataset_sizes, parser_kind
@@ -62,11 +64,23 @@ except RuntimeError:
     pass
 
 
+# the help of --treat-certificates, which report and collect give as well
+TREAT_CERTIFICATES_HELP = (
+    'How to treat certificate files [.csr .crt .cert .cer .pem .key]. '
+    'Defaults to "obfuscate", which converts a PEM certificate to text '
+    'first and removes a certificate request. A file that holds a private '
+    'key is always removed.')
+
+
 def _job_count(value):
     """The argparse type of ``--jobs``: a number of workers, at least one,
     as with none nothing would be cleaned.
     """
-    count = int(value)
+    try:
+        count = int(value)
+    except ValueError:
+        raise ArgumentTypeError(f"'{value}' is not a whole number of "
+                                f"worker processes") from None
     if count < 1:
         raise ArgumentTypeError('at least one worker process is needed')
     return count
@@ -208,6 +222,16 @@ def tree_size(path):
     return size
 
 
+def remove_written(paths):
+    """Remove what a run wrote of ``paths`` beside the archive it could
+    not move there, leaving a path that is None or cannot be removed.
+    """
+    for path in paths:
+        if path is not None:
+            with contextlib.suppress(OSError):
+                os.remove(path)
+
+
 class SoSCleaner(SoSComponent):
     """
     This function is designed to obfuscate potentially sensitive information
@@ -250,8 +274,8 @@ class SoSCleaner(SoSComponent):
     address is encountered that lies in no known network, a single address
     from 98.0.0.0/7 is used instead.
 
-    For IPv6, note that IPv4-mapped addresses, e.g. ::ffff:10.11.12.13, are
-    NOT supported currently, and will remain unobfuscated.
+    For IPv6, an IPv4-mapped address, such as ::ffff:10.11.12.13, keeps its
+    ::ffff: prefix, and the IPv4 address in it is obfuscated as any other.
 
     For hostnames, domains are obfuscated as whole units, leaving the TLD in
     place.
@@ -348,6 +372,9 @@ class SoSCleaner(SoSComponent):
         # the root of the archive sos collect packs, in the directory it
         # cleans: left as it is, see rename_archive_root()
         self.own_root = (hook_commons or {}).get('own_root')
+        # what collect undoes on the cluster, which a cancel, that ends the
+        # process here, would otherwise leave: see exit_canceled()
+        self.on_cancel = (hook_commons or {}).get('on_cancel')
         if not in_place:
             # we are running `sos clean` directly
             super().__init__(parser, args, cmdline)
@@ -377,10 +404,25 @@ class SoSCleaner(SoSComponent):
             # when obfuscating a SoSCollector run during archive extraction
             os.makedirs(os.path.join(self.tmpdir, 'cleaner'), exist_ok=True)
 
-        self.review_parser_values()
-
-        self.map_file = self.load_map_file()
-        self.cleaner_mapping = self.map_file.sections
+        try:
+            self.review_parser_values()
+            # a path that can be no mapping file stops the run here
+            check_kind(self.opts.map_file)
+        except Exception:
+            if not in_place:
+                self.cleanup()
+            raise
+        # the mapping file, its maps and the parsers, read by
+        # _init_maps_and_parsers(): for sos clean, once the target is known
+        # to be one, so that a run that stops before changes no file and
+        # takes no lock
+        self.map_file = None
+        self.cleaner_mapping = {}
+        self.parsers = []
+        self.rounds = None
+        self.context = None
+        self.prep = None
+        self.loaded_sizes = {}
         # the child processes at work on the archives being obfuscated
         self.children = Children()
         # the private map as execute() wrote it, (path, sections)
@@ -401,11 +443,39 @@ class SoSCleaner(SoSComponent):
         self.moved_to = None
         # the target, see set_target_path()
         self.main_archive = None
+        # whether certificates are removed for want of openssl
+        self.no_openssl = False
         os.umask(0o77)
         self.hash_name = self.policy.get_preferred_hash_name()
 
         self.cleaner_md = self.manifest.components.add_section('cleaner')
+        self.archive_types = [
+            SoSReportDirectory,
+            SoSReportArchive,
+            SoSCollectorDirectory,
+            SoSCollectorArchive,
+            InsightsArchive,
+            # make sure these two are always last as they are fallbacks
+            DataDirArchive,
+            TarballArchive
+        ]
+        self.nested_archive = None
+        if in_place:
+            self._init_maps_and_parsers()
 
+        self.log_info(
+            f"Cleaner initialized. From cmdline: {self.from_cmdline}")
+
+    def _init_maps_and_parsers(self):
+        """Read the mapping file, taking its lock to do so, and build the
+        parsers and their maps from it, the allocation rounds and the run's
+        context. A file that cannot be loaded is backed up here, and what
+        the maps could not load is said.
+
+        :raises MappingLockError: when another run holds the lock too long
+        """
+        self.map_file = self.load_map_file()
+        self.cleaner_mapping = self.map_file.sections
         parser_args = [
             self.cleaner_mapping,
             self.opts.skip_cleaning_files,
@@ -454,24 +524,12 @@ class SoSCleaner(SoSComponent):
         self.report_discarded_sections()
         self.report_shared_values()
 
-        self.archive_types = [
-            SoSReportDirectory,
-            SoSReportArchive,
-            SoSCollectorDirectory,
-            SoSCollectorArchive,
-            InsightsArchive,
-            # make sure these two are always last as they are fallbacks
-            DataDirArchive,
-            TarballArchive
-        ]
-        self.nested_archive = None
-
-        self.log_info(
-            f"Cleaner initialized. From cmdline: {self.from_cmdline}")
-
     @property
     def results(self):
-        """What the run's parts reported back, see ``RunResults``."""
+        """What the run's parts reported back, see ``RunResults``: none
+        before the maps are read, see ``_init_maps_and_parsers()``."""
+        if self.context is None:
+            return RunResults()
         return self.context.results
 
     @property
@@ -649,12 +707,12 @@ third party.
             except CleanerTerminated as err:
                 # what sigterm_cancels() raises, a KeyboardInterrupt
                 self.ui_log.info(f"\nExiting on {err.signal_name}")
-                self._exit(EXIT_TERMINATED)
+                self.exit_before_cleaning(EXIT_TERMINATED)
             except KeyboardInterrupt:
                 self.ui_log.info("\nExiting on user cancel")
-                self._exit(130)
+                self.exit_before_cleaning(130)
             except Exception as e:
-                self._exit(1, e)
+                self.exit_before_cleaning(1, e)
 
     @classmethod
     def add_parser_options(cls, parser):
@@ -719,14 +777,7 @@ third party.
         clean_grp.add_argument('--treat-certificates', default='obfuscate',
                                choices=['obfuscate', 'keep', 'remove'],
                                dest='treat_certificates',
-                               help=(
-                                   'How to treat certificate files '
-                                   '[.csr .crt .cert .cer .pem .key]. '
-                                   'Defaults to "obfuscate", which '
-                                   'converts a PEM certificate to text '
-                                   'first and removes a certificate '
-                                   'request. A file that holds a private '
-                                   'key is always removed.'))
+                               help=TREAT_CERTIFICATES_HELP)
         clean_grp.add_argument('--strict-tokenisation', default=False,
                                action='store_true',
                                dest='strict_tokenisation',
@@ -855,7 +906,7 @@ third party.
             self.exit_canceled(err)
         except CleanerFatalError as err:
             with self.signals_held():
-                self.rounds.stop()
+                self.stop_rounds()
                 self.restore_targets()
                 if self.in_place:
                     raise
@@ -877,7 +928,7 @@ third party.
             # reader is gone: a directory target gets back what it had
             with self.signals_held():
                 self.stop_workers()
-                self.rounds.stop()
+                self.stop_rounds()
                 self.restore_targets()
                 self.say_partly_cleaned()
                 raise
@@ -1011,10 +1062,27 @@ third party.
                 signal.signal(tanker, signal.SIG_IGN)
         # a signal sent to this process alone does not reach the workers
         self.stop_workers()
-        self.rounds.stop()
+        self.stop_rounds()
         self.restore_targets()
+        if self.on_cancel is not None:
+            # with the signals ignored, and it may take a minute
+            self.ui_log.info("\nRemoving what sos collect made on the "
+                             "cluster...")
+            try:
+                self.on_cancel()
+            except Exception as in_a_jam:
+                self.ui_log.warning(
+                    f"WARNING: what sos collect made on the cluster could "
+                    f"not all be removed: {error_text(in_a_jam)}")
         terminated = isinstance(err, CleanerTerminated)
         why = err.signal_name if terminated else 'user cancel'
+        if self.rounds is None and not self.in_place:
+            # stopped before the maps were read, as while waiting for the
+            # mapping file's lock: nothing was cleaned, and what was
+            # extracted, as collected, goes with the temporary directory
+            self.ui_error(f"\nExiting on {why}")
+            self.cleanup()
+            os._exit(EXIT_TERMINATED if terminated else 130)
         self.ui_error(
             f"\nExiting on {why}. "
             f"The temporary directory {self.tmpdir} was left in place and "
@@ -1029,6 +1097,28 @@ third party.
                           for arc in self.unmoved))
         self.say_partly_cleaned()
         os._exit(EXIT_TERMINATED if terminated else 130)
+
+    def exit_before_cleaning(self, status, msg=None):
+        """Exit a run of sos clean that stops before it cleans anything,
+        with its temporary directory, which holds nothing but what was
+        extracted, as it was collected. Report and collect, whose directory
+        it is, remove it themselves.
+        """
+        if not self.in_place:
+            self.cleanup()
+        self._exit(status, msg)
+
+    def read_maps_for_target(self):
+        """Read the maps for the target sos clean found, see
+        ``_init_maps_and_parsers()``. A lock another run holds too long
+        ends the run with ``EXIT_FAILED`` before anything is changed.
+        """
+        try:
+            self._init_maps_and_parsers()
+        except MappingLockError as logjam:
+            self.ui_error(f"\nUnable to obfuscate {self.opts.target}: "
+                          f"{logjam}\nNothing was changed.\n")
+            self.exit_before_cleaning(EXIT_FAILED)
 
     def _execute(self):
         """The body of execute(), which handles fatal errors."""
@@ -1045,18 +1135,25 @@ third party.
         if not os.path.exists(self.opts.target):
             self.ui_error("Invalid target: no such file or directory "
                           f"{self.opts.target}")
-            self._exit(1)
+            self.exit_before_cleaning(1)
         if os.path.isdir(self.opts.target) and \
                 not os.access(self.opts.target, os.R_OK | os.X_OK):
             self.ui_error("Invalid target: permission denied reading "
                           f"directory {self.opts.target}")
-            self._exit(1)
+            self.exit_before_cleaning(1)
 
+        if self.opts.treat_certificates == "obfuscate" and \
+                not is_executable("openssl"):
+            # before the archives are made, whose engines take it
+            self.opts.treat_certificates = "remove"
+            self.no_openssl = True
         self.inspect_target_archive()
 
         if not self.report_paths:
             self.ui_error("No valid archives or directories found\n")
-            self._exit(1)
+            self.exit_before_cleaning(1)
+        if self.map_file is None:
+            self.read_maps_for_target()
 
         # we have at least one valid target to obfuscate
         results = self.results
@@ -1163,18 +1260,21 @@ third party.
             # the same directory leaves one, which would hold this one's
             final_path = free_path(self.sys_tmp,
                                    os.path.basename(final_path))
+        # what was written beside the archive goes, should it not be
+        written = (chksum_path, self._log_beside())
         # commits what was obfuscated after the maps were written, the
         # archive names included
-        self.finalize(say_not_updated=False)
+        try:
+            self.finalize(say_not_updated=False)
+        except Exception:
+            remove_written(written)
+            raise
         self.moved_to = final_path
         try:
             left = move_out(arc_path, final_path)
         except OSError as err:
             self.say_map_not_updated()
-            for written in (chksum_path, self._log_beside()):
-                if written is not None:
-                    with contextlib.suppress(OSError):
-                        os.remove(written)
+            remove_written(written)
             if os.path.isdir(arc_path):
                 raise CleanerMoveError(
                     f"{arc_path} is obfuscated where it is, but could not "
@@ -1201,6 +1301,9 @@ third party.
             self.ui_log.info(
                 f"A mapping of obfuscated elements is available at\n\t"
                 f"{map_path}")
+        if os.path.exists(self.log_name):
+            self.ui_log.info(
+                f"The log of the run is available at\n\t{self.log_name}")
         self.ui_log.info(
             f"\nThe obfuscated archive is available at\n\t{final_path}\n"
         )
@@ -1410,7 +1513,7 @@ third party.
             return self.archive.finalize(self.opts.compression_type,
                                          strict=True)
         except Exception as err:
-            if os.path.exists(self.archive.name()):
+            with contextlib.suppress(OSError):
                 os.remove(self.archive.name())
             raise CleanerFatalError(
                 f"could not write {os.path.basename(self.archive.name())}: "
@@ -1453,6 +1556,14 @@ third party.
                                and not self.dry_run
                                and not self.map_file.read_only))
 
+    def stop_rounds(self):
+        """Stop the allocation rounds, see ``AllocationRounds.stop()``,
+        once there are any: a run of sos clean reads its maps once its
+        target is found, see ``_init_maps_and_parsers()``.
+        """
+        if self.rounds is not None:
+            self.rounds.stop()
+
     def stop_workers(self):
         """Stop every child process still running, see
         ``Children.stop()``.
@@ -1472,7 +1583,7 @@ third party.
                                 it after its closing lines
         :type say_not_updated:  ``bool``
         """
-        if not self.rounds.started:
+        if self.rounds is None or not self.rounds.started:
             return
         try:
             self.rounds.close()
@@ -1587,19 +1698,23 @@ third party.
 
         :raises CleanerMoveError: when it could not be written beside the
                                   archive; nothing of it is left there
+        :raises CleanerFatalError: when the log could not be obfuscated
         """
         log_name = self._log_beside()
         self.sos_log_file.seek(0)
         text = self.sos_log_file.read()
         if archive:
-            # cleaned under the name it has in the archive: cleaning it
-            # under its own, the collect's, would rename it
+            # cleaned under the name it has in the archive
             cleaned = os.path.join(self.tmpdir, 'cleaner.log')
             with open(cleaned, 'w', encoding='utf-8') as logfile:
                 # as the rebuilt archive is named in it
                 logfile.write(text.replace(os.path.join(self.tmpdir, ''),
                                            ''))
             self.obfuscate_file(cleaned)
+            if not os.path.exists(cleaned):
+                raise CleanerFatalError(
+                    "the log of the run could not be obfuscated, so it "
+                    "cannot be written into the archive or beside it")
             with open(cleaned, 'rb') as logfile:
                 text = logfile.read()
             self._add_to_archive(cleaned, "sos_logs/cleaner.log")
@@ -1643,13 +1758,16 @@ third party.
         """
         try:
             piped = self.overlap and len(self.report_paths) > 1
-            within = 'two\narchives' if piped else 'one\narchive'
+            within = 'two archives' if piped else 'one archive'
             found = len(self.report_paths)
+            # as many as there are workers, one at the least
+            jobs = self.context.options.jobs
             msg = (
                 f"Found {found} total "
-                f"{'report' if found == 1 else 'reports'} to obfuscate, "
-                f"processing up to {self.opts.jobs} concurrently within "
-                f"{within}.\n"
+                f"{'report' if found == 1 else 'reports'} to "
+                f"{'scan' if self.dry_run else 'obfuscate'}, processing up "
+                f"to\n{jobs} {'file' if jobs == 1 else 'files'} "
+                f"concurrently within {within}.\n"
             )
             self.ui_log.info(msg)
             if self.opts.keep_binary_files and not self.dry_run:
@@ -1658,9 +1776,7 @@ third party.
                     "sensitive information will NOT be\n"
                     "removed from the final archive.\n"
                 )
-            if (self.opts.treat_certificates == "obfuscate"
-                    and not is_executable("openssl")):
-                self.opts.treat_certificates = "remove"
+            if self.no_openssl:
                 self.ui_log.warning(
                     "WARNING: No `openssl` command available. Replacing\n"
                     "`--treat-certificates` from `obfuscate` to `remove`."
@@ -1731,6 +1847,33 @@ third party.
         ArchivePipeline(self.context, archives, at_once, scan,
                         outer=self.nested_archive).run()
 
+    def _keep_left_out(self, path, kept_dir):
+        """Move the report at ``path``, left out, into ``kept_dir`` as it
+        was collected, and give where it went."""
+        rel = os.path.relpath(path, self.nested_archive.extracted_path)
+        moved = shutil.move(path, kept_dir)
+        # without the owner bits this run added to read it, which a copy
+        # to another file system needs
+        ledger = self.nested_archive.ledger
+        if ledger is not None:
+            ledger.restore_one(moved, rel)
+        return os.path.join(kept_dir, os.path.basename(path))
+
+    @staticmethod
+    def _not_left_out_msg(name, kept_dir, err):
+        """Why the run stops on ``name``, a report it could not take out
+        of what is written, naming ``kept_dir`` where it holds reports
+        moved there, or removing it where it is empty."""
+        msg = (f"{name}, which could not be obfuscated, could not be left "
+               f"out of what is written: {error_text(err)}")
+        if kept_dir is not None:
+            try:
+                os.rmdir(kept_dir)
+            except OSError:
+                msg += (f". The reports left out so far were moved, as "
+                        f"collected, to {kept_dir}")
+        return msg
+
     def _drop_failed_archives(self):
         """Take out of a nested archive every report that could not be
         obfuscated, so that it is not repacked as collected beside the
@@ -1753,24 +1896,23 @@ third party.
             msg = logged = (f"{name} could not be obfuscated and is left "
                             f"out of what is written")
             if os.path.exists(path):
-                if self.nested_archive.is_extracted:
-                    os.remove(path)
-                else:
-                    if kept_dir is None:
-                        kept_dir = tempfile.mkdtemp(prefix='sos-left-out-',
-                                                    dir=self.sys_tmp)
-                    rel = os.path.relpath(
-                        path, self.nested_archive.extracted_path)
-                    moved = shutil.move(path, kept_dir)
-                    # without the owner bits this run added to read it,
-                    # which a copy to another file system needs
-                    ledger = self.nested_archive.ledger
-                    if ledger is not None:
-                        ledger.restore_one(moved, rel)
-                    moved_to = os.path.join(kept_dir, name)
+                try:
+                    if self.nested_archive.is_extracted:
+                        os.remove(path)
+                        moved_to = None
+                    else:
+                        if kept_dir is None:
+                            kept_dir = tempfile.mkdtemp(
+                                prefix='sos-left-out-', dir=self.sys_tmp)
+                        moved_to = self._keep_left_out(path, kept_dir)
+                except OSError as err:
+                    raise CleanerFatalError(
+                        self._not_left_out_msg(name, kept_dir, err)
+                    ) from err
+                if moved_to is not None:
                     msg += f"; it was moved, as collected, to {moved_to}"
-                    # the sos log ships, as does the console under collect:
-                    # they name it in the tmp dir
+                    # the sos log ships, as does the console under
+                    # collect: they name it in the tmp dir
                     logged += (f"; it was moved, as collected, to "
                                f"{os.path.relpath(moved_to, self.sys_tmp)} "
                                f"in the temporary directory")
@@ -1869,7 +2011,15 @@ third party.
                     'count': len(new),
                     'first_seen': {item: found.get(item) for item in new},
                 }
-        self.map_file.write(sections, path, extra={'dry_run': summary})
+        try:
+            self.map_file.write(sections, path, extra={'dry_run': summary})
+        except OSError as err:
+            self.finalize()
+            self.ui_error(
+                f"\nThe proposed mapping could not be written to {path}: "
+                f"{error_text(err)}\nNothing in the target was changed and "
+                f"the mapping file was not updated.\n")
+            self.exit_before_cleaning(1)
         self.finalize()
 
         self.ui_log.info(
@@ -1897,9 +2047,20 @@ third party.
                 f"{'it holds' if len(unscanned) == 1 else 'they hold'}: "
                 f"{', '.join(unscanned)}"
             )
+        # the reports of a collect that are no archive it can read
+        unread = sorted(os.path.basename(path)
+                        for path in self.unreadable_nodes)
+        if unread:
+            self.ui_error(
+                f"\n{len(unread)} of the reports in "
+                f"{os.path.basename(self.opts.target)} could not be read, so "
+                f"the proposed mapping leaves out what "
+                f"{'it holds' if len(unread) == 1 else 'they hold'}: "
+                f"{', '.join(unread)}"
+            )
         if not self.in_place:
             self.cleanup()
-        if unscanned:
+        if unscanned or unread:
             # nothing was obfuscated, so not one of the cleaner's own
             # statuses: the dry run did not do all of its job
             self._exit(1)
@@ -1909,15 +2070,17 @@ third party.
         """Clean ``filename``, a log of the run's own, as a file of the
         target is: the logs and the target's name hold the values of an
         archive cleaned before, see ``SoSObfuscationArchive.cleaned_before``.
+        Its name is kept, as report and collect, and the archive, look for
+        it by that name. A file the clean fails on is removed, see
+        ``FileEngine.obfuscate_arc_file()``.
         """
         with self.rounds.late(), \
                 self.rounds.values_as_found(self.main_archive):
-            self.main_archive.engine.obfuscate_arc_file(filename)
+            self.main_archive.engine.obfuscate_arc_file(filename,
+                                                        rename=False)
         self.results.failed_files.extend(
             self.context.report_failed_files(self.main_archive))
 
-    # TODO: this is a duplicate method from SoSObfuscationArchive but we can't
-    # easily remove either of them..?
     def obfuscate_string(self, string_data):
         """The obfuscated form of a name: an archive's, a map's, or one
         report and collect write their output under, see

@@ -541,8 +541,10 @@ class BaseSoSReportTest(BaseSoSTest):
 
     def _execute_sos_cmd(self):
         super()._execute_sos_cmd()
+        # a path alone: a line may name the report's log or map beside a
+        # word that holds 'tar', as 'start'
         self.archive = re.findall(
-            '/.*sosreport-.*tar.*',
+            r'/\S*sosreport-\S*\.tar(?:\.[a-z0-9]+)*',
             self.cmd_output.stdout
         )
         if self.archive:

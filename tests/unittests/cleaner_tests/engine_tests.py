@@ -483,15 +483,22 @@ class TwoPassObfuscationTests(_ArchiveFixture, unittest.TestCase):
             'var/log/app.log-20210727.xz': lzma.compress(line),
             'var/log/journal.tar.zst': b'\x28\xb5\x2f\xfd' + line,
         }
-        for files, said in (
-                ({}, '[removed 1 unprocessable file]'),
-                (rotated, '[removed 5 unprocessable files] [4 compressed: '
-                          'var/log/app.log-20210727.xz, '
-                          'var/log/journal.tar.zst, '
-                          'var/log/messages-20210727.gz and 1 more]')):
+        garbage = {'var/lib/garbage.bin': 'x\n'}
+        for left, files, said in (
+                (garbage, {}, '[removed 1 unprocessable file]'),
+                (garbage, rotated,
+                 '[removed 5 unprocessable files, 4 of them compressed: '
+                 'var/log/app.log-20210727.xz, var/log/journal.tar.zst, '
+                 'var/log/messages-20210727.gz and 1 more]'),
+                ({}, rotated,
+                 '[removed 4 unprocessable files, all compressed: '
+                 'var/log/app.log-20210727.xz, var/log/journal.tar.zst, '
+                 'var/log/messages-20210727.gz and 1 more]'),
+                ({}, {'var/log/syslog.2.gz': rotated['var/log/syslog.2.gz']},
+                 '[removed 1 unprocessable file, compressed: '
+                 'var/log/syslog.2.gz]')):
             workdir, root = self._fixture({'etc/hostname': 'gibson\n',
-                                           'var/log/messages': '',
-                                           'var/lib/garbage.bin': 'x\n'})
+                                           'var/log/messages': '', **left})
             for name, data in files.items():
                 with open(join(root, name), 'wb') as f:
                     f.write(data)

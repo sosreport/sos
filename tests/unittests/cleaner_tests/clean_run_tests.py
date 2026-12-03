@@ -9,6 +9,7 @@
 import argparse
 import contextlib
 import errno
+import fcntl
 import io
 import itertools
 import json
@@ -19,6 +20,7 @@ import re
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -43,7 +45,7 @@ from sos.cleaner.mappings.hostname_map import SoSHostnameMap
 from sos.cleaner.mappings.keyword_map import SoSKeywordMap
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from sos.cleaner.mappings.username_map import SoSUsernameMap
-from sos.cleaner.engine.context import RunContext, RunResults
+from sos.cleaner.engine.context import RunContext, RunOptions, RunResults
 from sos.cleaner.engine.pipeline import ArchivePipeline, ArchiveRun
 from sos.cleaner.engine.workers import WorkerPool
 from tests.unittests.cleaner_tests.cleaner_utils import (_ArchiveFixture,
@@ -147,11 +149,12 @@ class DryRunTests(_ArchiveFixture, unittest.TestCase):
 
     FILES = dict(_ArchiveFixture.FILES, **{'boot/blob.bin': 'x\x00\x01'})
 
-    def _run(self, workdir, target, dry, **opts):
+    def _run(self, workdir, target, dry, openssl=True, **opts):
         """Run a cleaner on ``target`` as sos clean would, ``dry`` or not;
         return the cleaner and the proposed or private map's path. A
         stand-in for openssl converts certificates, whether this host has
-        it or not.
+        it or not, unless ``openssl`` is False: they are then removed, as
+        where there is none.
         """
         patcher = mock.patch.object(SoSCleaner, 'dry_run', return_value=dry,
                                     new_callable=mock.PropertyMock)
@@ -165,7 +168,8 @@ class DryRunTests(_ArchiveFixture, unittest.TestCase):
                                return_value=self.CERT_TEXT), \
                 mock.patch.object(FileEngine, 'certificate_to_text',
                                   _certificate_to_text), \
-                mock.patch('sos.cleaner.is_executable', return_value=True):
+                mock.patch('sos.cleaner.is_executable',
+                           return_value=openssl):
             path = cleaner.execute()
             if not dry:
                 path = path[0]
@@ -181,6 +185,40 @@ class DryRunTests(_ArchiveFixture, unittest.TestCase):
     @staticmethod
     def _sections(content):
         return content['maps']
+
+    def test_certificates_are_removed_where_there_is_no_openssl(self):
+        workdir, root = self._fixture(self.FILES)
+        run = mock.Mock(side_effect=AssertionError('openssl was run'))
+        with mock.patch('sos.cleaner.engine.sos_get_command_output', run), \
+                self.assertLogs('sos_ui', level='WARNING') as logs:
+            cleaner, _ = self._run(join(workdir, 'run'), root, dry=False,
+                                   openssl=False)
+        run.assert_not_called()
+        self.assertTrue(any('No `openssl` command' in line
+                            for line in logs.output))
+        self.assertEqual(cleaner.results.failed_files, [])
+        self.assertEqual(os.listdir(join(root, 'etc/pki/tls/certs')), [])
+
+    def test_a_proposed_mapping_that_cannot_be_written_ends_the_run(self):
+        workdir, root = self._fixture(self.FILES)
+        before = self._snapshot(root)
+        write = MapFile.write
+
+        def full(map_file, sections, path=None, extra=None):
+            if path is not None:
+                raise OSError(errno.ENOSPC, 'No space left on device')
+            return write(map_file, sections, path, extra)
+
+        with mock.patch.object(MapFile, 'write', full), \
+                self.assertLogs('sos_ui', level='ERROR') as logs, \
+                self.assertRaises(SystemExit) as ended:
+            self._run(join(workdir, 'run'), root, dry=True)
+        self.assertEqual(ended.exception.code, 1)
+        self.assertIn('could not be written', logs.output[-1])
+        self.assertIn('No space left on device', logs.output[-1])
+        self.assertEqual(self._snapshot(root), before)
+        self.assertFalse([name for name in os.listdir(join(workdir, 'run'))
+                          if name.endswith('-proposed_map')])
 
     def test_dry_run_changes_nothing_and_proposes_a_mapping(self):
         workdir, root = self._fixture(self.FILES)
@@ -396,6 +434,26 @@ class CleanerLifetimeTests(unittest.TestCase):
     def _caches(workdir):
         return [d for d, dirs, _ in os.walk(workdir) if 'cleaner_cache' in d
                 or 'cleaner_cache' in dirs]
+
+    def test_the_files_report_cleans_last_keep_their_names(self):
+        workdir = _workdir(self)
+        target = join(workdir, 'target')
+        _write_tree(target, {'etc/hosts': '10.0.0.3 zerocool\n'})
+        cleaner, _ = _in_place_cleaner(self, workdir, start=False,
+                                       quiet=True, keywords=['manifest'])
+        cleaner.set_target_path(target)
+        cleaner.execute()
+        # as report cleans its logs and manifest once the rest is cleaned
+        logs = {'sos_logs/sos.log': 'wrote the manifest\n',
+                'sos_logs/ui.log': 'manifest written\n',
+                'manifest.json': '{"manifest": 1}\n'}
+        _write_tree(target, logs)
+        for name in logs:
+            cleaner.obfuscate_file(join(target, name))
+        cleaner.finalize()
+        for name in logs:
+            self.assertNotIn('manifest', _content(join(target, name)))
+        self.assertEqual(cleaner.results.failed_files, [])
 
     def test_items_found_after_execute_reach_the_mapping_file(self):
         with tempfile.TemporaryDirectory() as workdir:
@@ -769,6 +827,29 @@ class CleanerLifetimeTests(unittest.TestCase):
                 cleaner.obfuscate_report_paths()
         return _exit, logs
 
+    def test_a_cancel_undoes_what_collect_made_on_the_cluster(self):
+        for signum, status in ((signal.SIGINT, 130),
+                               (signal.SIGTERM, EXIT_TERMINATED)):
+            for fails in (False, True):
+                with self.subTest(signum=signum, fails=fails), \
+                        tempfile.TemporaryDirectory() as workdir:
+                    cleaner, _ = self._cleaner(workdir, quiet=True)
+                    cleaner.on_cancel = mock.Mock(side_effect=OSError(
+                        errno.ETIMEDOUT, 'oc delete project timed out')
+                        if fails else None)
+                    # beneath what the cancel says as errors
+                    with mock.patch.object(cleaner.ui_log, 'info') as info, \
+                            mock.patch.object(cleaner.ui_log,
+                                              'warning') as warning:
+                        _exit, _ = self._cancel_during(cleaner, [], signum)
+                    cleaner.on_cancel.assert_called_once_with()
+                    _exit.assert_called_once_with(status)
+                    self.assertIn('Removing what sos collect made',
+                                  str(info.call_args_list))
+                    self.assertEqual(
+                        'could not all be removed' in
+                        str(warning.call_args_list), fails)
+
     def test_cancel_stops_workers_and_keeps_the_tmpdir(self):
         for signum, status, said in (
                 (signal.SIGINT, 130, ''),
@@ -1080,7 +1161,7 @@ class CleanerLifetimeTests(unittest.TestCase):
                             cleaner.execute()
                 finally:
                     os.chmod(target, 0o700)
-                fail.assert_called_once_with(1)
+                fail.assert_called_once_with(1, None)
                 self.assertEqual(logs.output, [
                     "ERROR:sos_ui:Invalid target: permission denied reading "
                     f"directory {target}"])
@@ -1370,7 +1451,8 @@ class CleanerLifetimeTests(unittest.TestCase):
             cleaner.reset_mock()
             with mock.patch('builtins.input', side_effect=raised):
                 SoSCleaner.print_disclaimer(cleaner)
-            cleaner._exit.assert_called_once_with(status)
+            # with the temporary directory, which holds nothing yet
+            cleaner.exit_before_cleaning.assert_called_once_with(status)
 
     def test_cancel_kills_a_worker_that_ignores_sigterm(self):
         with tempfile.TemporaryDirectory() as workdir:
@@ -1384,6 +1466,127 @@ class CleanerLifetimeTests(unittest.TestCase):
             with mock.patch('sos.cleaner.engine.workers.STOP_TIMEOUT', 0.5):
                 self._cancel_during(cleaner, [stubborn])
             self.assertEqual(stubborn.exitcode, -signal.SIGKILL)
+
+
+# sos clean as bin/sos runs it from a shell, with a short wait for the
+# mapping file's lock, that says at once that it waits; the tests of a run
+# in this process leave SIGINT ignored, as a run does, which a child keeps
+_SOS_CLEAN = """
+import os, signal, sys
+signal.signal(signal.SIGINT, signal.default_int_handler)
+from sos.cleaner import mapfile
+mapfile.LOCK_TIMEOUT = float(sys.argv[1])
+mapfile.LOCK_NOTICE = 0
+from sos import SoS
+SoS(['clean'] + sys.argv[2:]).execute()
+os._exit(0)
+"""
+
+
+class StartupTests(unittest.TestCase):
+    """A run of sos clean that stops before it cleans anything changes no
+    mapping file and leaves no temporary directory, and one that waits
+    for the mapping file's lock is told so and can be stopped."""
+
+    LEGACY = json.dumps({'hostname_map': {'plague.ellingson.net': 'h0'}})
+
+    def _fixture(self):
+        workdir = _workdir(self)
+        os.mkdir(join(workdir, 'tmp'))
+        os.mkdir(join(workdir, 'maps'))
+        map_file = join(workdir, 'maps', 'mapping')
+        with open(map_file, 'w', encoding='utf-8') as mf:
+            mf.write(self.LEGACY)
+        target = join(workdir, 'target')
+        _write_tree(target, {'etc/hosts': '10.0.0.3 zerocool.example.com\n'})
+        return workdir, target, map_file
+
+    @staticmethod
+    def _sos_clean(workdir, target, map_file, lock_timeout=60):
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1',
+                   PYTHONUNBUFFERED='1',
+                   PYTHONPATH=os.pathsep.join(os.path.abspath(p)
+                                              for p in sys.path))
+        return subprocess.Popen(
+            [sys.executable, '-c', _SOS_CLEAN, str(lock_timeout), target,
+             '--batch', '--tmp-dir', join(workdir, 'tmp'), '--map-file',
+             map_file], cwd=workdir, env=env, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def _left_alone(self, workdir, map_file):
+        self.assertEqual(os.listdir(join(workdir, 'tmp')), [])
+        self.assertLessEqual(set(os.listdir(join(workdir, 'maps'))),
+                             {'mapping', 'mapping.lock'})
+        self.assertEqual(_content(map_file), self.LEGACY)
+
+    def _hold_lock(self, map_file):
+        fd = os.open(f"{map_file}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+    def test_a_lock_held_too_long_ends_the_run_before_any_change(self):
+        workdir, target, map_file = self._fixture()
+        self._hold_lock(map_file)
+        proc = self._sos_clean(workdir, target, map_file, lock_timeout=1)
+        out, _ = proc.communicate(timeout=120)
+        self.assertEqual(proc.returncode, EXIT_FAILED, out)
+        self.assertIn('timed out after 1.0 seconds', out)
+        self.assertIn('Nothing was changed', out)
+        self.assertNotIn('not fully obfuscated', out)
+        self.assertNotIn('Traceback', out)
+        self._left_alone(workdir, map_file)
+        self.assertEqual(_content(join(target, 'etc/hosts')),
+                         '10.0.0.3 zerocool.example.com\n')
+
+    def test_a_run_waiting_for_the_lock_can_be_canceled(self):
+        workdir, target, map_file = self._fixture()
+        self._hold_lock(map_file)
+        proc = self._sos_clean(workdir, target, map_file)
+        said = []
+        for line in proc.stdout:
+            said.append(line)
+            if 'Waiting for' in line:
+                proc.send_signal(signal.SIGINT)
+                break
+        out, _ = proc.communicate(timeout=120)
+        out = ''.join(said) + out
+        self.assertEqual(proc.returncode, 130, out)
+        self.assertIn('Exiting on user cancel', out)
+        self.assertNotIn('Traceback', out)
+        self._left_alone(workdir, map_file)
+
+    def test_a_target_not_there_leaves_the_mapping_file_alone(self):
+        workdir, _, map_file = self._fixture()
+        proc = self._sos_clean(workdir, join(workdir, 'phreak'), map_file)
+        out, _ = proc.communicate(timeout=120)
+        self.assertEqual(proc.returncode, 1, out)
+        self.assertIn('no such file or directory', out)
+        self.assertNotIn('format1', out)
+        self.assertEqual(os.listdir(join(workdir, 'maps')), ['mapping'])
+        self._left_alone(workdir, map_file)
+
+    def test_a_map_file_that_can_be_none_stops_the_run_first(self):
+        workdir, target, _ = self._fixture()
+        proc = self._sos_clean(workdir, target, os.devnull)
+        out, _ = proc.communicate(timeout=120)
+        self.assertEqual(proc.returncode, 1, out)
+        self.assertIn('is not a regular file', out)
+        self.assertNotIn('This command will attempt', out)
+        self.assertEqual(os.listdir(join(workdir, 'tmp')), [])
+
+    def test_a_collect_of_unreadable_nodes_leaves_nothing_extracted(self):
+        workdir, _, map_file = self._fixture()
+        outer = join(workdir, 'sos-collector-cereal')
+        _write_tree(outer, {'sos_logs/sos.log': 'collected\n',
+                            'sosreport-acidburn.tar.xz': '',
+                            'sosreport-zerocool.tar.xz': ''})
+        _pack(outer, f"{outer}.tar.xz")
+        proc = self._sos_clean(workdir, f"{outer}.tar.xz", map_file)
+        out, _ = proc.communicate(timeout=120)
+        self.assertEqual(proc.returncode, 1, out)
+        self.assertIn('No valid archives', out)
+        self.assertEqual(os.listdir(join(workdir, 'maps')), ['mapping'])
+        self._left_alone(workdir, map_file)
 
 
 class MoveOutTests(unittest.TestCase):
@@ -1555,15 +1758,31 @@ class CountTests(unittest.TestCase):
             """Stops the run once the count is said"""
 
         for count, reports in ((1, '1 total report'), (2, '2 total reports')):
-            with self.subTest(count=count):
-                cleaner = mock.Mock(overlap=False,
-                                    report_paths=['sosreport-joey'] * count)
-                cleaner.opts.jobs = 2
-                cleaner.ui_log.info.side_effect = Said
-                with self.assertRaises(Said):
-                    SoSCleaner.obfuscate_report_paths(cleaner)
-                self.assertIn(f"Found {reports} to obfuscate,",
-                              cleaner.ui_log.info.call_args.args[0])
+            for dry, doing in ((False, 'obfuscate'), (True, 'scan')):
+                with self.subTest(count=count, dry=dry):
+                    cleaner = mock.Mock(
+                        overlap=False, dry_run=dry,
+                        report_paths=['sosreport-joey'] * count)
+                    # as sos.conf may give it, past argparse
+                    cleaner.opts.jobs = 0
+                    cleaner.context.options = RunOptions(jobs=0)
+                    cleaner.ui_log.info.side_effect = Said
+                    with self.assertRaises(Said):
+                        SoSCleaner.obfuscate_report_paths(cleaner)
+                    said = cleaner.ui_log.info.call_args.args[0]
+                    self.assertEqual(
+                        said, f"Found {reports} to {doing}, processing up "
+                              f"to\n1 file concurrently within one "
+                              f"archive.\n")
+                    self.assertLess(max(map(len, said.splitlines())), 80)
+
+    def test_a_count_of_jobs_that_is_no_number_is_said_so(self):
+        for value, why in (('abc', "'abc' is not a whole number"),
+                           ('0', 'at least one worker')):
+            with self.subTest(value=value), \
+                    self.assertRaises(argparse.ArgumentTypeError) as err:
+                sos.cleaner._job_count(value)
+            self.assertIn(why, str(err.exception))
 
     def test_what_a_directory_target_is_given_back(self):
         for count, paths, copies in ((1, '1 path in', '1 cleaned copy'),

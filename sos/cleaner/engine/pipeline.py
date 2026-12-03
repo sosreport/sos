@@ -167,11 +167,10 @@ def archive_worker(pool):
                               written, left, engine.renaming)
                 try:
                     pool.send(result)
-                except OSError as e:
-                    print(
-                        f"Child process exception when writing to output "
-                        f"queue: '{e}'"
-                    )
+                except OSError:
+                    # the parent finds this worker gone without a result,
+                    # and fails the archive
+                    pass
                 break
             file, size = item
             engine.progress = FileProgress(pool, size)
@@ -191,7 +190,9 @@ def archive_worker(pool):
     except CleanerFatalError as err:
         # the parent sees the exit code and fails the archive, saying why
         engine.drop_parts(written)
-        arc.log_error(f"Worker {os.getpid()} stopping: {err}")
+        # the console is the parent's, whose progress line this would
+        # break: the parent says it, see WorkerPool.why_broken()
+        arc.log_debug(f"Worker {os.getpid()} stopping: {err}")
         pool.send_failure(err)
         sys.exit(1)
     except Exception as err:
@@ -624,6 +625,7 @@ class ArchiveRun():
             except CleanerFatalError:
                 raise
             except Exception as err:
+                self._fail_on_system(err, f"symlink '{_sym}'")
                 unrenamed.append(_sym)
                 context.log_debug(f"could not rename symlink '{_sym}': "
                                   f"{error_text(err)}",
@@ -720,6 +722,7 @@ class ArchiveRun():
             except CleanerFatalError:
                 raise
             except Exception as err:
+                self._fail_on_system(err, f"directory '{rel_dir}'")
                 unrenamed.append(rel_dir)
                 context.log_debug(f"could not obfuscate the name of "
                                   f"directory '{rel_dir}': "
@@ -733,6 +736,7 @@ class ArchiveRun():
                     archive.note_rename(os.path.dirname(rel_dir),
                                         os.path.basename(_ob_path), _name)
                 except OSError as err:
+                    self._fail_on_system(err, f"directory '{rel_dir}'")
                     unrenamed.append(rel_dir)
                     context.log_debug(f"could not rename directory "
                                       f"'{rel_dir}': {error_text(err)}",
@@ -804,6 +808,18 @@ class ArchiveRun():
             context.log_info(msg, caller=archive.archive_name)
         return len(unrenamed)
 
+    def _fail_on_system(self, err, what):
+        """Fail the run where renaming ``what`` failed for an error of
+        the system, as a full disk, which would leave the archive part
+        renamed, as no other name or node would fare better.
+
+        :raises CleanerFatalError: for an error of the system
+        """
+        if system_failure(err):
+            raise CleanerFatalError(
+                f"{self.archive.archive_name}: could not rename {what}: "
+                f"{error_text(err)}") from err
+
     def repack_failed(self, err):
         """Say that the archive was cleaned but could not be repacked,
         which leaves it out of what is written. An error of the system,
@@ -836,12 +852,17 @@ class ArchiveRun():
         if counts.removed_files:
             removed = counts.removed_files
             rmsg = (f" [removed {removed} unprocessable "
-                    f"{'file' if removed == 1 else 'files'}]")
+                    f"{'file' if removed == 1 else 'files'}")
             if self.compressed:
                 named = ', '.join(self.compressed[:3])
                 if len(self.compressed) > 3:
                     named += f" and {len(self.compressed) - 3} more"
-                rmsg += f" [{len(self.compressed)} compressed: {named}]"
+                if len(self.compressed) < removed:
+                    which = f"{len(self.compressed)} of them compressed"
+                else:
+                    which = 'compressed' if removed == 1 else 'all compressed'
+                rmsg += f", {which}: {named}"
+            rmsg += "]"
         self.archive.report_msg(f"Obfuscation completed{rmsg}")
 
     def give_up(self, why, said=False):
@@ -966,11 +987,11 @@ class ArchivePipeline():
                 if self._advance():
                     continue
                 heard = self.children.hear()
-                if heard is None:
-                    self._idle()
-                else:
+                if heard is not None:
                     tag, sent = heard
                     self._take(self.runs[tag[0]], tag[1], sent)
+                if self.children.idle_due(heard):
+                    self._idle()
                 self._show_progress()
         except BaseException:
             # first, as blanking the bar may fail too
@@ -1087,6 +1108,12 @@ class ArchivePipeline():
             run.archive.report_msg(run.failed_msg)
             raise
         except Exception as err:
+            if system_failure(err):
+                # no other node would fare better
+                run.archive.report_msg(run.failed_msg)
+                raise CleanerFatalError(
+                    f"{run.archive.archive_name}: "
+                    f"{err.__class__.__name__}: {error_text(err)}") from err
             run.give_up(f"{err.__class__.__name__}: {error_text(err)}")
 
     def _start_extract(self, run):
@@ -1282,16 +1309,17 @@ class ArchivePipeline():
         run.stage = ArchiveRun.PACKING
 
     def _idle(self):
-        """Nothing came for a tick: see whether a child has gone without
-        sending what it was to send, see ``Children.settled()``.
+        """See whether a child has gone without sending what it was to
+        send, see ``Children.settled()``.
         """
         for run in self.runs:
-            gone = False
+            gone, tag = False, None
             if run.step is not None:
-                gone = run.step.process.exitcode is not None
+                gone, tag = run.step.process.exitcode is not None, \
+                    run.step.tag
             elif run.pool is not None:
-                gone = run.pool.unheard > 0
-            if not self.children.settled(run.index, gone):
+                gone, tag = run.pool.unheard > 0, run.pool.tag
+            if not self.children.settled(run.index, gone, tag):
                 continue
             if run.pool is not None:
                 self._broken(run)
@@ -1315,11 +1343,11 @@ class ArchivePipeline():
                     format_fn=get_human_readable)
             self._bar_pool = pool
         if pool is not None:
-            self._bar.update(pool.bytes_done.value)
+            self._bar.update(pool.progress)
 
     def _end_bar(self):
         if self._bar is not None:
-            self._bar.finish(self._bar_pool.bytes_done.value)
+            self._bar.finish(self._bar_pool.progress)
         self._bar = self._bar_pool = None
 
     def _hide_bar(self):

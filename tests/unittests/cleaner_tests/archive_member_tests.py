@@ -7,6 +7,7 @@
 # See the LICENSE file in the source distribution for further information.
 
 import bz2
+import contextlib
 import errno
 import gzip
 import io
@@ -79,6 +80,38 @@ class PackedDirTarballTests(unittest.TestCase):
                 self.assertTrue(os.path.isfile(victim), rel_tar)
             self.assertEqual(self.archive.unpacked_dirs, [])
             self.assertEqual(os.listdir(outside), ['backup.tar'])
+
+    def test_a_tarball_packed_again_is_kept_whatever_the_directory(self):
+        for error, fatal in (
+                (PermissionError(errno.EACCES, 'Permission denied'), False),
+                (OSError(errno.ENOSPC, 'No space left on device'), True)):
+
+            def part_way(path, *_args, error=error, **_kwargs):
+                # as rmtree is stopped after it removed a file
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(join(path, 'acid'))
+                raise error
+
+            with self.subTest(fatal=fatal), \
+                    tempfile.TemporaryDirectory() as root:
+                _write_tree(root, {'proc/fs/acid': 'burn\n',
+                                   'proc/fs/crash': 'override\n'})
+                self.archive.extracted_path = root
+                self.archive.ledger = MemberLedger()
+                self.archive.unpacked_dirs = ['proc/fs']
+                with mock.patch('sos.cleaner.archives.shutil.rmtree',
+                                part_way):
+                    if fatal:
+                        with self.assertRaises(CleanerFatalError):
+                            self.archive.repack_dirs()
+                    else:
+                        with self.assertLogs('sos', level='WARNING') as said:
+                            self.archive.repack_dirs()
+                        self.assertIn("is beside 'proc/fs.tar'",
+                                      said.output[0])
+                with tarfile.open(join(root, 'proc/fs.tar')) as tar:
+                    self.assertEqual(sorted(tar.getnames()),
+                                     ['fs', 'fs/acid', 'fs/crash'])
 
     def test_manifest_listed_tarball_is_kept(self):
         self.archive.packed_dirs = ['proc/fs.tar']
@@ -273,7 +306,7 @@ class LongNameRenameTests(unittest.TestCase):
         ]
         for fname in files:
             self.archive.engine.obfuscate_filename(
-                os.path.relpath(fname, self.tmpdir), fname)
+                os.path.relpath(fname, self.tmpdir))
         run = ArchiveRun(self.context, 0, self.archive)
         run.rename_directories()
         run.rename_symlinks()
@@ -301,6 +334,44 @@ class LongNameRenameTests(unittest.TestCase):
                 self.assertTrue(os.path.exists(self.tmpdir + target))
             else:
                 self.assertTrue(os.path.exists(link))
+
+
+class RenameFailureTests(unittest.TestCase):
+    """A name that cannot be changed for an error of the system, as a full
+    disk, fails the run; one that cannot for any other keeps its name"""
+
+    def _run(self):
+        root = _workdir(self)
+        os.makedirs(join(root, 'etc', 'gibson-dir'))
+        os.symlink('../motd', join(root, 'etc', 'gibson-link'))
+        archive = SoSReportArchive(
+            archive_path='tests/test_data/'
+                         'sosreport-cleanertest-2021-08-03-qpkxdid.tar.xz',
+            keep_binary_files=[], tmpdir='/tmp',
+            treat_certificates='obfuscate')
+        archive.extracted_path = root
+        parser = _LongKeywordParser()
+        archive.engine.parsers = [parser]
+        context = RunContext(RunOptions(), [parser], mock.MagicMock(), None,
+                             mock.MagicMock(), mock.Mock(), mock.Mock())
+        return ArchiveRun(context, 0, archive)
+
+    def test_a_full_disk_fails_the_run(self):
+        for step, call in (('rename_directories', 'rename'),
+                           ('rename_symlinks', 'symlink')):
+            for errno_, fatal in ((errno.ENOSPC, True), (errno.EPERM, False)):
+                run = self._run()
+                failing = OSError(errno_, os.strerror(errno_))
+                with self.subTest(step=step, errno=errno_), \
+                        mock.patch(f"sos.cleaner.engine.pipeline.os.{call}",
+                                   side_effect=failing):
+                    if fatal:
+                        with self.assertRaises(CleanerFatalError) as err:
+                            getattr(run, step)()
+                        self.assertIn('No space left on device',
+                                      str(err.exception))
+                    else:
+                        self.assertEqual(len(getattr(run, step)()), 1)
 
 
 class FileRenameTests(unittest.TestCase):
@@ -1588,8 +1659,13 @@ class MemberMetadataTests(unittest.TestCase):
             ('etc/hosts', self.F, '10.0.0.1 crash-override.example.com\n'),
             ('var', self.D, None), ('var/log', self.D, None),
             ('var/log/peer', self.F, 'peer zerocool.example.com\n'),
-            # its name, a host's, is nowhere else
+            # its name, a host's, is nowhere else, and so are those of
+            # the other two: the stream gives the file once for all three
             ('var/log/plague.example.com', tarfile.LNKTYPE,
+             'sosreport-gibson/var/log/peer'),
+            ('var/log/joey.example.com', tarfile.LNKTYPE,
+             'sosreport-gibson/var/log/peer'),
+            ('var/log/nikon.example.com', tarfile.LNKTYPE,
              'sosreport-gibson/var/log/peer'),
             # an extraction keeps the last
             ('var/log/last', self.F, 'old acidburn.example.com\n'),
@@ -1601,8 +1677,10 @@ class MemberMetadataTests(unittest.TestCase):
         link = os.link
 
         def gone_first(source, dest):
-            # as when a scanner removed the file before its link came
-            if f"{os.sep}scan-" in dest:
+            # as when a scanner removed the file before its link came: the
+            # reader's own link, not one to what it wrote again
+            if f"{os.sep}scan-" in dest and \
+                    f"{os.sep}parts{os.sep}" not in source:
                 raise FileNotFoundError(errno.ENOENT, 'gone')
             return link(source, dest)
 
@@ -1649,13 +1727,13 @@ class MemberMetadataTests(unittest.TestCase):
                                        r'\.com\n$')
                 self.assertRegex(text.pop('var/log/last'), r'^new host\d+\.')
                 text.pop('etc/hosts')
-                # the link, renamed, with what its file was cleaned to
-                self.assertEqual(len(text), 1)
-                name, linked = text.popitem()
-                self.assertRegex(name, r'^var/log/host\d+\.obfuscateddomain'
-                                       r'\d+\.com$')
-                self.assertEqual(linked, peer)
-                self.assertNotIn('razor', peer + linked)
+                # the links, renamed, with what their file was cleaned to
+                self.assertEqual(len(text), 3)
+                for name, linked in text.items():
+                    self.assertRegex(name, r'^var/log/host\d+\.'
+                                           r'obfuscateddomain\d+\.com$')
+                    self.assertEqual(linked, peer)
+                self.assertNotIn('razor', peer)
                 self.assertRegex(links['var/log/turn'],
                                  r'^host\d+\.obfuscateddomain\d+\.com$')
 

@@ -448,6 +448,11 @@ review the archive before it is shared. Among such forms are the relative owner 
 reverse zone, as the zone files of a BIND server often write them: their octets, or the nibbles
 of an IPv6 address, through which a MAC address may be read back, are kept.
 .TP
+.B 2
+The command line was refused, as an unknown option or an invalid value such as
+\fB\-\-jobs 0\fR is, before anything was read. For \fBsos collect\fR, it can also mean that the
+archive could not be finalized: the error message says where the data or the archive is.
+.TP
 .B 3
 The obfuscation is incomplete. The archive was written, but items were left in it as they were
 collected, a directory whose name holds an item could not be renamed, or the report of a node
@@ -481,8 +486,8 @@ when it is canceled, its workers, an extraction among them, are stopped at once,
 written to the mapping file, and the temporary directory is left in place and named; for
 \fBsos report\fR and \fBsos collect\fR, nothing is packaged.
 .LP
-Any other failure, such as a target that does not exist or a dry run that could not scan an
-archive, exits with status 1.
+Any other failure that none of these statuses describes, such as a target that does not exist,
+or a dry run that could not scan an archive or read a report of a collect, exits with status 1.
 .SH SEE ALSO
 .BR sos (1)
 .BR sos-report (1)

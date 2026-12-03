@@ -12,6 +12,7 @@ import multiprocessing
 import os
 import signal
 import sys
+import threading
 import time
 import unittest
 from os.path import join
@@ -169,6 +170,27 @@ class WorkerPoolTests(unittest.TestCase):
         self.assertEqual((pool.alive, pool.failed), (0, []))
         self.assertEqual(pool.unfinished, 0)
 
+    def test_a_worker_killed_holding_a_counter_stops_no_read(self):
+        pool = self._pool()
+
+        def killed_holding(pool):
+            for counter in (pool.taken, pool.bytes_done):
+                counter.get_lock().acquire()
+            os.kill(os.getpid(), signal.SIGKILL)
+
+        burned = multiprocessing.Process(target=killed_holding, args=(pool,))
+        burned.start()
+        burned.join(30)
+        self.assertEqual(burned.exitcode, -signal.SIGKILL)
+        # as the parent reads them, for the progress line and to decide
+        # whether a worker is still needed
+        read = []
+        reader = threading.Thread(target=lambda: read.append(
+            (pool.pending, pool.unfinished, pool.progress)), daemon=True)
+        reader.start()
+        reader.join(10)
+        self.assertEqual(read, [(4, 4, 0)])
+
     def test_a_file_is_counted_as_it_is_read_and_whole_once_done(self):
         pool = self._pool()
         progress = FileProgress(pool, 5)
@@ -270,6 +292,12 @@ def _die_sending():
     send_up(b'\0' * (1 << 22))
 
 
+def _send_then_exit(sent, code):
+    """A child's work: send ``sent``, then exit with ``code`` at once"""
+    send_up(sent)
+    os._exit(code)
+
+
 def _sleep_then(seconds, value):
     """A step's work: sleep, then give ``value``, or raise it if it is
     an exception"""
@@ -323,6 +351,22 @@ class ChildrenTests(unittest.TestCase):
         # both pipes are let go
         self.assertEqual(children._pipes, {})
 
+    def test_the_end_of_a_childs_pipe_is_heard_after_all_it_sent(self):
+        children = Children()
+        self.addCleanup(children.stop)
+        _stop_after(self, 60, 'the end of a pipe was never heard')
+        children.start(_send_then_exit, ('cereal', 3), 'told',
+                       tell_end=True)
+        children.start(_send_then_exit, ('killer', 0), 'quiet')
+        heard = [children.hear(30) for _ in range(3)]
+        self.assertEqual([sent for tag, sent in heard if tag == 'told'],
+                         ['cereal', (Children.ENDED, 3)])
+        self.assertIn(('quiet', 'killer'), heard)
+        # nothing is heard of the end of a child not started to tell it
+        self.assertIsNone(children.hear(timeout=1))
+        self.assertEqual(children._pipes, {})
+        self.assertEqual(children._told, set())
+
     def test_a_child_gone_quiet_is_settled_on_the_second_tick(self):
         children = Children()
         self.assertFalse(children.settled('gibson', True))
@@ -337,6 +381,45 @@ class ChildrenTests(unittest.TestCase):
         self.assertFalse(children.settled('gibson', True))
         self.assertTrue(children.settled('gibson', True))
         self.assertEqual(children._quiet, {})
+
+    def test_a_child_whose_last_word_is_on_its_way_is_not_settled(self):
+        children = Children()
+        self.addCleanup(children.stop)
+        step = children.step(divmod, (7, 2), 'cereal')
+        step.process.join(30)
+        # looked at while others kept the parent busy: what it sent is
+        # still in its pipe
+        for _ in range(3):
+            self.assertFalse(children.settled('cereal', True))
+        self.assertEqual(children.hear(30),
+                         ('cereal', (Step.DONE, (3, 1))))
+        children.heard_from('cereal')
+
+    def test_a_worker_gone_without_a_word_is_settled_beside_a_busy_one(self):
+        children = Children()
+        self.addCleanup(children.stop)
+        # as a pool's workers, under one tag
+        gone = children.start(os._exit, (0,), ('obfuscate', 1))
+        children.start(time.sleep, (30,), ('obfuscate', 1))
+        gone.join(30)
+        while children.hear(timeout=0.1) is not None:
+            pass
+        self.assertFalse(children.settled(1, True, ('obfuscate', 1)))
+        self.assertTrue(children.settled(1, True, ('obfuscate', 1)))
+
+    def test_children_are_looked_at_once_a_tick_while_they_talk(self):
+        with mock.patch('sos.cleaner.engine.workers.time.monotonic',
+                        return_value=100.0) as clock:
+            children = Children()
+            said = ('acidburn', (Step.SAID, (logging.INFO, 'hack')))
+            self.assertTrue(children.idle_due(None))
+            clock.return_value = 100.2
+            self.assertFalse(children.idle_due(said))
+            self.assertTrue(children.idle_due(None))
+            clock.return_value = 100.5
+            self.assertFalse(children.idle_due(said))
+            clock.return_value = 100.7
+            self.assertTrue(children.idle_due(said))
 
     def test_a_child_is_noted_before_a_held_signal_is_let_through(self):
         # a SIGTERM that came during the fork raises its exception as the

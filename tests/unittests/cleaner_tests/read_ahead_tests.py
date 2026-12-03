@@ -8,9 +8,11 @@
 
 import io
 import json
+import logging
 import os
 import signal
 import tarfile
+import time
 import unittest
 from os.path import join
 from unittest import mock
@@ -18,7 +20,7 @@ from unittest import mock
 from sos.cleaner.mapfile import MapFile
 from sos.cleaner.archives import MANIFEST
 from sos.cleaner.engine import FileEngine
-from sos.cleaner.engine.harvest import PrepPaths, harvest_node
+from sos.cleaner.engine.harvest import NodeHarvest, PrepPaths, harvest_node
 from sos.cleaner.mappings.ip_map import SoSIPMap
 from sos.cleaner.mappings.mac_map import SoSMacMap
 from sos.cleaner.preppers.hostname import HostnamePrepper
@@ -26,6 +28,7 @@ from sos.cleaner.preppers.usernames import UsernamePrepper
 from sos.cleaner.archives.sos import SoSReportArchive
 from sos.cleaner.engine.prep import Prepping, prep_material
 from sos.cleaner.engine.rounds import AllocationRounds
+from sos.cleaner.engine.workers import Children
 from sos.options import SoSOptions
 from tests.unittests.cleaner_tests.cleaner_utils import (_in_place_cleaner,
                                                          _pack, _workdir,
@@ -481,3 +484,55 @@ class ReadAheadTests(unittest.TestCase):
         for archive in cleaner.report_paths:
             self.assertIsNone(archive.prep_files)
             self.assertIsNone(archive.members_read)
+
+
+def _reading(archive, wanted):  # pylint: disable=unused-argument
+    """In place of ``harvest_node()`` for ReadAheadChildrenTests: a node
+    read as its name says"""
+    log = logging.getLogger('sos')
+    if archive.archive_name == 'plague':
+        os._exit(0)
+    if archive.archive_name == 'phreak':
+        end = time.monotonic() + 4
+        while time.monotonic() < end:
+            log.warning('still reading')
+            time.sleep(0.2)
+    else:
+        for _ in range(200):
+            log.warning('a member skipped')
+    return archive.archive_name
+
+
+class ReadAheadChildrenTests(unittest.TestCase):
+    """A node whose reader is gone without a word is given up while
+    others still talk, and one that said a lot before it ended is not."""
+
+    def _harvest(self, names, slow=0):
+        gave_up = {}
+        context = mock.Mock()
+        context.options.jobs = len(names)
+        context.children = Children()
+        self.addCleanup(context.children.stop)
+        if slow:
+            context.soslog.log.side_effect = lambda *_: time.sleep(slow)
+        context.log_info.side_effect = \
+            lambda msg: gave_up.setdefault(msg.split()[0], time.monotonic())
+        archives = [mock.Mock(is_extracted=False, is_tarfile=True,
+                              archive_name=name) for name in names]
+        with mock.patch('sos.cleaner.engine.harvest.harvest_node',
+                        _reading):
+            start = time.monotonic()
+            found = NodeHarvest(context, archives, None).run()
+        return found, {name: when - start for name, when in gave_up.items()}
+
+    def test_a_reader_gone_without_a_word_is_given_up_while_one_talks(self):
+        found, gave_up = self._harvest(['phreak', 'plague'])
+        self.assertEqual(found, {0: 'phreak'})
+        self.assertEqual(list(gave_up), ['plague'])
+        # two looks a tick apart, not once phreak stops talking
+        self.assertLess(gave_up['plague'], 2.5)
+
+    def test_a_reader_that_said_a_lot_before_it_ended_is_heard_out(self):
+        found, gave_up = self._harvest(['cereal', 'phreak'], slow=0.01)
+        self.assertEqual(found, {0: 'cereal', 1: 'phreak'})
+        self.assertEqual(gave_up, {})
