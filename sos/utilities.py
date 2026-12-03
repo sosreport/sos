@@ -195,14 +195,30 @@ _TEXT_ENCODINGS = frozenset(('us-ascii', 'utf-8', 'utf-7', 'utf-16le',
                              'iso-8859-1', 'unknown-8bit', 'ebcdic'))
 
 
+class _HeldMagic():
+    """A thread's libmagic handle, closed once the thread is gone and
+    this with it: the magic module's own handle is never closed but by
+    a call, and holds libmagic's database in memory until it is.
+    """
+
+    def __init__(self, handle):
+        self.handle = handle
+
+    def __del__(self):
+        try:
+            self.handle.close()
+        except Exception:  # pylint: disable=broad-except
+            pass
+
+
 def _magic_handle(kind, *flags):
     """This thread's libmagic handle of ``kind``, opened with the magic
     module's ``flags``, by name, the first time it is asked for.
 
     :raises OSError: if libmagic cannot be opened or load its database
     """
-    handle = getattr(_magic_handles, kind, None)
-    if handle is None:
+    held = getattr(_magic_handles, kind, None)
+    if held is None:
         bits = 0
         for flag in flags:
             bits |= getattr(magic, flag, 0)
@@ -212,8 +228,9 @@ def _magic_handle(kind, *flags):
         if handle.load() == -1:
             handle.close()
             raise OSError('libmagic could not load its database')
-        setattr(_magic_handles, kind, handle)
-    return handle
+        held = _HeldMagic(handle)
+        setattr(_magic_handles, kind, held)
+    return held.handle
 
 
 def _magic_mime(fname):
@@ -1202,7 +1219,11 @@ class BlockXZFile():
         self._file = open(path, 'wb')
         self._preset = preset
         self._threads = max(threads, 1)
-        self._pool = ThreadPoolExecutor(max_workers=self._threads)
+        try:
+            self._pool = ThreadPoolExecutor(max_workers=self._threads)
+        except BaseException:
+            self._file.close()
+            raise
         # the blocks being compressed, in the order written
         self._pending = deque()
         # what tarfile's small writes leave until there is a chunk of it,
@@ -1228,7 +1249,7 @@ class BlockXZFile():
         else:
             # what failed is not to be hidden by an error from here, and
             # what is left is not worth compressing or waiting for
-            self._release(wait=False)
+            self._release(wait=False, failed=True)
 
     def tell(self):
         """How many bytes have been written, before compression"""
@@ -1356,14 +1377,27 @@ class BlockXZFile():
             while self._pending:
                 self._pump()
             self._end_stream()
-        finally:
-            self._release(wait=True)
+        except BaseException:
+            self._release(wait=True, failed=True)
+            raise
+        self._release(wait=True)
 
-    def _release(self, wait):
-        """Close the file as it is and take no more blocks"""
+    def _release(self, wait, failed=False):
+        """Close the file as it is and take no more blocks. Where what
+        came before ``failed``, closing the file, which writes what it
+        holds, may fail for the same cause, as a full disk: that error is
+        not raised in place of the first.
+        """
         self.closed = True
         self._pool.shutdown(wait=wait, cancel_futures=True)
-        self._file.close()
+        if not failed:
+            self._file.close()
+            return
+        try:
+            self._file.close()
+        except OSError:
+            # the error that ``failed`` stands for is raised instead
+            pass
 
 
 class SoSTimeoutError(OSError):
