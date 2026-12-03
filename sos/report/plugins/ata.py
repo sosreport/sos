@@ -107,7 +107,8 @@ class Ata(Plugin, IndependentPlugin):
         if not is_executable('smartctl', self.sysroot):
             return
 
-        scan = self.exec_cmd(JSON_SCAN_CMD, timeout=_HACKERS_TIMEOUT)
+        scan = self.exec_cmd(JSON_SCAN_CMD, timeout=_HACKERS_TIMEOUT,
+                             stderr=False)
         if scan['status'] == 124:
             return
 

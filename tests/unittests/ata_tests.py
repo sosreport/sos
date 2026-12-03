@@ -58,6 +58,11 @@ class SmartctlScanTest(unittest.TestCase):
     def test_parse_json_invalid_output(self):
         self.assertIsNone(_parse_scan_json('smartctl: invalid option --json'))
 
+    def test_parse_json_with_stderr_noise(self):
+        # stderr merged into stdout appends text after the JSON document
+        self.assertIsNone(_parse_scan_json(
+            JSON_SCAN + 'smartctl: warning: device is in standby\n'))
+
     def test_scan_targets(self):
         block_devs = {'/dev/sda', '/dev/sdb', '/dev/sr0'}
         entries = [
@@ -144,7 +149,7 @@ class CollectScannedDisksTest(unittest.TestCase):
         plugin._collect_scanned_disks()
 
         plugin.exec_cmd.assert_called_once_with(
-            'smartctl --scan-open --json', timeout=60)
+            'smartctl --scan-open --json', timeout=60, stderr=False)
         plugin.add_string_as_file.assert_called_once_with(
             JSON_SCAN, 'smartctl_--scan-open.json', plug_dir=True)
         self.assertEqual(self._commands(plugin), JSON_SCAN_COMMANDS)
@@ -157,7 +162,7 @@ class CollectScannedDisksTest(unittest.TestCase):
         plugin._collect_scanned_disks()
 
         plugin.exec_cmd.assert_called_once_with(
-            'smartctl --scan-open --json', timeout=60)
+            'smartctl --scan-open --json', timeout=60, stderr=False)
         plugin._log_info.assert_called_once()
         plugin.add_string_as_file.assert_not_called()
         plugin.add_cmd_output.assert_not_called()
