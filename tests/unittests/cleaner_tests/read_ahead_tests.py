@@ -471,8 +471,9 @@ class ReadAheadTests(unittest.TestCase):
             cleaner.execute()
         cleaner.finalize()
         self.assertEqual(len(tars), 2)
+        # nothing read from it, and closed once extracted
         for tar in tars:
-            self.assertEqual(tar.mock_calls, [])
+            self.assertEqual(tar.mock_calls, [mock.call.close()])
         # a drop-in found by its pattern, and files read through links
         self.assertIsNotNone(names.known('dc1.corp.example.com'))
         users = {p.map_file_key: p.mapping

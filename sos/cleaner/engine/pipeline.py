@@ -53,7 +53,7 @@ def _pack_node(archive, method, threads):
 
 def link_name(archive, symlink):
     """The path of ``symlink`` in ``archive``, from the archive's root."""
-    return symlink.split(archive.extracted_path)[1].lstrip('/')
+    return os.path.relpath(symlink, archive.extracted_path)
 
 
 def renamed_directories(archive):
@@ -82,11 +82,14 @@ def renamed_symlinks(archive, parsers):
     ``(symlink, name, skipped)``, ``name`` its path from the archive's
     root. Pass two leaves the name of one ``skipped`` alone, as renaming
     it would break it where its target was not cleaned, and pass one does
-    not scan it either.
+    not scan it either. A link is skipped by the path it had, as pass one
+    saw it, which a directory renamed before the links may have changed.
     """
+    ledger = archive.ledger
     for symlink in archive.get_symlinks():
         name = link_name(archive, symlink)
-        yield symlink, name, skipped_by_all(parsers, name)
+        was = name if ledger is None else ledger.original(name)
+        yield symlink, name, skipped_by_all(parsers, was)
 
 
 def scan_names(archive, parsers, result):

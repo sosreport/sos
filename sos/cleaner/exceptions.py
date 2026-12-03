@@ -25,9 +25,11 @@ EXIT_TERMINATED = 143
 
 
 # errors of the system rather than of a file: a full, failing or
-# read-only disk, a quota or file size limit reached, or no memory
+# read-only disk, a quota or file size limit reached, no memory, or no
+# more files the process or the system may open
 SYSTEM_ERRNOS = frozenset((errno.ENOSPC, errno.EDQUOT, errno.EFBIG,
-                           errno.EIO, errno.EROFS, errno.ENOMEM))
+                           errno.EIO, errno.EROFS, errno.ENOMEM,
+                           errno.EMFILE, errno.ENFILE))
 
 
 def error_text(err):

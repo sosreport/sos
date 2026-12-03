@@ -189,13 +189,15 @@ class MemberLedger():
         """
         if not name:
             return ''
-        if name not in self._written:
+        # a name given to a person's id and to a system one, as two hosts
+        # may give it, is written for each as its id has it
+        person = ident >= FIRST_USER_ID
+        if (name, person) not in self._written:
             new = self.obfuscate(name)
-            if new == name and ident >= FIRST_USER_ID and \
-                    name not in self.kept_names:
+            if new == name and person and name not in self.kept_names:
                 new = ''
-            self._written[name] = new
-        return self._written[name]
+            self._written[(name, person)] = new
+        return self._written[(name, person)]
 
     def prepare_names(self):
         """Work out the written name of every owner and group the members

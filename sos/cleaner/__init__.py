@@ -1507,8 +1507,8 @@ third party.
                      if os.path.islink(os.path.join(dirn, name))]
             for filename in files + links:
                 fname = os.path.join(dirn, filename)
-                dname = fname.split(self.nested_archive.extracted_path)[-1]
-                dname = dname.lstrip('/')
+                dname = os.path.relpath(
+                    fname, self.nested_archive.extracted_path)
                 if is_node_checksum(dname):
                     # of a node's report as collected, which a directory
                     # target no longer holds either: the report, cleaned,

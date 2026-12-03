@@ -8,9 +8,7 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
-import tarfile
-
-from sos.cleaner.archives import SoSObfuscationArchive
+from sos.cleaner.archives import SoSObfuscationArchive, is_tarball
 
 
 class InsightsArchive(SoSObfuscationArchive):
@@ -23,10 +21,7 @@ class InsightsArchive(SoSObfuscationArchive):
 
     @classmethod
     def check_is_type(cls, arc_path):
-        try:
-            return tarfile.is_tarfile(arc_path) and 'insights-' in arc_path
-        except Exception:
-            return False
+        return is_tarball(arc_path) and 'insights-' in arc_path
 
     def get_archive_root(self):
         top = self.archive_path.split('/')[-1].split('.tar')[0]

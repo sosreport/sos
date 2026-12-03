@@ -483,6 +483,28 @@ class CleanerLifetimeTests(unittest.TestCase):
             self.assertNotIn('manifest', _content(join(target, name)))
         self.assertEqual(cleaner.results.failed_files, [])
 
+    def test_a_skipped_link_in_a_renamed_directory_keeps_its_name(self):
+        workdir = _workdir(self)
+        target = join(workdir, 'target')
+        remote = 'var/log/remote/gibson.ellingson.com'
+        _write_tree(target, {f"{remote}/messages": 'from 10.0.0.9\n',
+                             'etc/hosts': '10.0.0.9 gibson.ellingson.com\n'})
+        os.symlink('messages', join(target, remote, 'cur-razor.ellingson.com'))
+        cleaner, _ = _in_place_cleaner(
+            self, workdir, start=False, quiet=True,
+            domains=['ellingson.com'], skip_cleaning_files=[f"{remote}/*"])
+        cleaner.set_target_path(target)
+        cleaner.execute()
+        cleaner.finalize()
+        # as pass one saw it, by the name it had: no item is found only by
+        # pass two, and the link is left as it was, in the directory renamed
+        self.assertFalse(cleaner.incomplete)
+        renamed, = os.listdir(join(target, 'var/log/remote'))
+        self.assertNotIn('gibson', renamed)
+        self.assertEqual(
+            os.readlink(join(target, 'var/log/remote', renamed,
+                             'cur-razor.ellingson.com')), 'messages')
+
     def test_items_found_after_execute_reach_the_mapping_file(self):
         with tempfile.TemporaryDirectory() as workdir:
             cleaner, parsers = self._cleaner(workdir)

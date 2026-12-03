@@ -414,6 +414,10 @@ on the system from a previous execution.
 
     \fBdata-dir\fR      A plain directory on the filesystem.
     \fBtarball\fR       A generic tar archive not associated with any known tool
+
+A tarball, of any type, must hold everything under one top directory, as sos writes a report;
+one that holds files or directories beside it, or nothing but a file, is not cleaned, and
+the run says so.
 .TP
 .B \-\-strict-tokenisation
 Enforce more strict tokenisation during the obfuscation process. By default,
