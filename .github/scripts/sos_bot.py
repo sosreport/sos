@@ -9,10 +9,12 @@
 
 """sos-bot automation for pull requests on the sos GitHub repository.
 
-``triage`` runs on pull_request_target events. It adds
-``Status/Needs Review``, the ``Kind/*`` label of each sos component the PR
-changes, and ``Kind/New plugin`` and ``Kind/Collection`` based on the changes
-to plugins.
+``triage`` runs on a schedule. To each PR opened, reopened or marked ready
+for review in the last 7 days it adds ``Status/Needs Review`` (unless a
+draft), the ``Kind/*`` label of each sos component the PR changes, and
+``Kind/New plugin`` and ``Kind/Collection`` based on the changes to plugins.
+A PR that a bot has labeled since then is left alone, and a label that was
+removed since then is not added again.
 
 ``lifecycle`` runs on a schedule. A PR without activity for 90 days gets a
 nudge, after 180 days (and at least 90 days after the nudge) it is labeled
@@ -148,6 +150,11 @@ NUDGE_MARKER = '<!-- sos-bot:nudge -->'
 
 Thresholds = namedtuple('Thresholds', ['nudge', 'abandon', 'close'])
 DEFAULT_THRESHOLDS = Thresholds(nudge=90, abandon=180, close=90)
+
+# Issue events after which a PR is due for labels again, and for how many
+# days it stays due
+TRIAGE_EVENTS = ('ready_for_review', 'reopened')
+TRIAGE_DAYS = 7
 
 
 def parse_time(value):
@@ -350,21 +357,57 @@ def plugin_labels(files, versions):
     return labels
 
 
-def triage(gh, event):
-    action = event['action']
-    pr = event['pull_request']
-    files = gh.get_all(f"pulls/{pr['number']}/files")
+def triage_state(pr, events):
+    """When a PR last became due for labels, whether a bot has labeled it
+    since then, and the labels removed since then
+    """
+    due = max([parse_time(pr['created_at'])] + [
+        parse_time(event['created_at'])
+        for event in events if event['event'] in TRIAGE_EVENTS
+    ])
+    since = [event for event in events
+             if parse_time(event['created_at']) >= due]
+    done = any(event['event'] == 'labeled' and is_bot(event['actor'])
+               for event in since)
+    removed = {event['label']['name']
+               for event in since if event['event'] == 'unlabeled'}
+    return due, done, removed
+
+
+def triage_pr(gh, pr, now, window):
+    """Add the labels a PR is due for, if any"""
+    # anything that makes a PR due also updates it, so this saves requests
+    if now - parse_time(pr['updated_at']) > window:
+        return
+    number = pr['number']
+    due, done, removed = triage_state(
+        pr, gh.get_all(f'issues/{number}/events')
+    )
+    if done or now - due > window:
+        return
+    files = gh.get_all(f'pulls/{number}/files')
     labels = path_labels([changed['filename'] for changed in files])
     labels |= plugin_labels(files, PullRequestFiles(gh, pr))
-    if action == 'ready_for_review' or (
-            action in ('opened', 'reopened') and not pr['draft']):
+    if not pr['draft']:
         labels.add(NEEDS_REVIEW)
     current = {label['name'] for label in pr['labels']}
-    missing = sorted(labels - current)
-    print(f"#{pr['number']} ({action})")
+    missing = sorted(labels - current - removed)
     if missing:
-        gh.add_labels(pr['number'], missing)
-    return 0
+        print(f'#{number}: triage')
+        gh.add_labels(number, missing)
+
+
+def triage(gh, now, window):
+    failed = False
+    for pr in gh.get_all('pulls?state=open'):
+        # one PR must not keep the others from being labeled
+        try:
+            triage_pr(gh, pr, now, window)
+        except (urllib.error.HTTPError, MemoryError) as err:
+            print(f"#{pr['number']}: triage failed: {err!r}",
+                  file=sys.stderr)
+            failed = True
+    return 1 if failed else 0
 
 
 def collect_activity(gh, pr, now):
@@ -530,11 +573,10 @@ def main():
     parser.add_argument('--dry-run', action='store_true',
                         help='only report what would be changed')
     commands = parser.add_subparsers(dest='command', required=True)
-    triage_cmd = commands.add_parser('triage', help='label a pull request')
-    triage_cmd.add_argument('--event',
-                            default=os.environ.get('GITHUB_EVENT_PATH'),
-                            help='event payload, defaults to '
-                                 '$GITHUB_EVENT_PATH')
+    triage_cmd = commands.add_parser('triage',
+                                     help='label new pull requests')
+    triage_cmd.add_argument('--days', type=float, default=TRIAGE_DAYS,
+                            help='how far back to look for PRs to label')
     life_cmd = commands.add_parser('lifecycle',
                                    help='process inactive pull requests')
     for field in Thresholds._fields:
@@ -548,13 +590,11 @@ def main():
                      'required')
     ellingson = GitHub(args.repo, token, dry_run=args.dry_run)
 
+    now = datetime.now(timezone.utc)
     if args.command == 'triage':
-        if not args.event:
-            parser.error('--event (or GITHUB_EVENT_PATH) is required')
-        with open(args.event, encoding='utf-8') as event_file:
-            return triage(ellingson, json.load(event_file))
+        return triage(ellingson, now, timedelta(days=args.days))
     limits = Thresholds(args.nudge_days, args.abandon_days, args.close_days)
-    return lifecycle(ellingson, datetime.now(timezone.utc), limits)
+    return lifecycle(ellingson, now, limits)
 
 
 if __name__ == '__main__':
