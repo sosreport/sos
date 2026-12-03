@@ -7,6 +7,7 @@
 # See the LICENSE file in the source distribution for further information.
 
 import errno
+import fcntl
 import json
 import os
 import stat
@@ -18,8 +19,8 @@ import unittest
 from os.path import join
 from unittest import mock
 
-from sos.cleaner.mapfile import (MapFile, FORMAT, check_kind, log_text,
-                                 merge_section)
+from sos.cleaner.mapfile import (MapFile, FORMAT, BACKUP_TRIES, check_kind,
+                                 log_text, merge_section)
 from sos.cleaner.exceptions import MappingLockError
 from sos.cleaner.mappings.ipv6_map import SoSIPv6Map
 from tests.unittests.cleaner_tests.cleaner_utils import (_commit, _content,
@@ -105,15 +106,27 @@ class MapFileTests(unittest.TestCase):
                          f'{path}.davinci.{os.getpid()}.format1.bak')
         self.assertFalse(os.path.islink(again.backup_path))
         self.assertFalse(again.read_only)
-        # and with that name taken too, the file is left as it is
+        # with that name taken too, as by a second backup this run made in
+        # that second, it goes under a count as well
         third = MapFile(path, log=self._log)
         os.remove(again.backup_path)
         os.symlink(target, again.backup_path)
         with mock.patch('sos.cleaner.mapfile.datetime', stamp):
             third.read()
+        self.assertEqual(third.backup_path,
+                         f'{path}.davinci.{os.getpid()}.1.format1.bak')
+        self.assertFalse(third.read_only)
+        # and with every name it tries taken, the file is left as it is
+        os.remove(third.backup_path)
+        for count in range(1, BACKUP_TRIES):
+            os.symlink(target,
+                       f'{path}.davinci.{os.getpid()}.{count}.format1.bak')
+        fourth = MapFile(path, log=self._log)
+        with mock.patch('sos.cleaner.mapfile.datetime', stamp):
+            fourth.read()
         self.assertEqual(_content(target), 'gibson')
-        self.assertIsNone(third.backup_path)
-        self.assertTrue(third.read_only)
+        self.assertIsNone(fourth.backup_path)
+        self.assertTrue(fourth.read_only)
         self.assertIn('could not be backed up', self.notices[-1][1])
 
     def test_mapfile_round_writes_nothing_it_could_not_back_up(self):
@@ -222,6 +235,50 @@ class MapFileTests(unittest.TestCase):
             [os.path.basename(mf.backup_path)])
         self.assertEqual(json.loads(_content(path)),
                          {'format': FORMAT, 'maps': {}})
+
+    def test_a_file_written_again_after_its_backup_is_backed_up_too(self):
+        valid = json.dumps({'format': FORMAT, 'maps': {}})
+        for first in ('format1', 'mismatch'):
+            with self.subTest(first=first):
+                self.workdir = _workdir(self)
+                self.notices = []
+                path = self._write(json.dumps({'mac_map': {}}) if
+                                   first == 'format1' else valid)
+                mf = self._read(path)
+                if first == 'mismatch':
+                    mf.backup('mismatch', move_cache=False)
+                made = mf.backup_path
+                with mf.round(lambda: {}):
+                    pass
+                # an older release, run meanwhile, writes the file again
+                legacy = json.dumps({'hostname_map': {'phantom': 'host9'}})
+                self._write(legacy)
+                with mf.round(lambda: {}):
+                    pass
+                backups = sorted(f for f in os.listdir(self.workdir)
+                                 if f.endswith('.bak'))
+                self.assertEqual(len(backups), 2)
+                again = [join(self.workdir, f) for f in backups
+                         if join(self.workdir, f) != made]
+                self.assertEqual(_content(again[0]), legacy)
+                self.assertIn(again[0], self.notices[-1][1])
+                self.assertEqual(json.loads(_content(path)),
+                                 {'format': FORMAT, 'maps': {}})
+
+    def test_a_backup_is_not_made_of_a_file_another_run_wrote(self):
+        path = self._write(json.dumps({'format': FORMAT, 'maps': {}}))
+        mf = self._read(path)
+        self.assertTrue(mf.matches_disk())
+        self._write(json.dumps({'format': FORMAT, 'maps': {
+            'ip_map': {'version': 1, 'entries': {}}}}))
+        self.assertFalse(mf.matches_disk())
+        # and a backup never reads through a link put at the file's name
+        target = self._write('gibson', name='elsewhere')
+        os.remove(path)
+        os.symlink(target, path)
+        self.assertIsNone(mf.backup('mismatch', move_cache=False))
+        self.assertEqual([f for f in os.listdir(self.workdir)
+                          if f.endswith('.bak')], [])
 
     def test_mapfile_follows_a_link_to_the_file(self):
         os.makedirs(join(self.workdir, 'shared'))
@@ -646,12 +703,42 @@ class MapFileCommitTests(unittest.TestCase):
             locked = os.stat(f'{path}.lock')
             self.assertEqual(stat.S_IMODE(locked.st_mode), 0o660)
             self.assertEqual(locked.st_gid, mapped.st_gid)
-            # a link to it still names the map, written where it is
-            os.link(path, join(workdir, 'alias'))
+
+    def test_a_hard_linked_map_is_not_rewritten(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = join(workdir, 'mapping')
+            alias = join(workdir, 'acid_burn')
             _commit(MapFile(path), {'ip_map': self._section(
-                {'10.0.0.3': '98.0.0.3'})})
-            self.assertEqual(os.stat(path).st_ino, mapped.st_ino)
-            self.assertEqual(len(self._entries(join(workdir, 'alias'))), 3)
+                {'10.0.0.1': '98.0.0.1'})})
+            os.link(path, alias)
+            before = _content(path)
+            # runs naming it by each name would lock it apart, and a write
+            # in place could leave it half written
+            for name in (path, alias):
+                with self.assertRaises(OSError) as err:
+                    _commit(MapFile(name), {'ip_map': self._section(
+                        {'10.0.0.2': '98.0.0.2'})})
+                self.assertIn('more than one hard link', str(err.exception))
+                self.assertFalse(os.path.exists(f'{alias}.lock'))
+            loaded = MapFile(path)
+            loaded.read()
+            self.assertEqual(loaded.section('ip_map')['entries'],
+                             {'10.0.0.1': '98.0.0.1'})
+            # a write that finds it so, as one other run's link made since
+            # the round began, refuses too, even where the map is another
+            # user's in a directory anyone may write to
+            for shared in (False, True):
+                if shared:
+                    os.chmod(workdir, 0o1777)
+                with mock.patch('sos.cleaner.mapfile.os.geteuid',
+                                return_value=os.geteuid() + 1), \
+                        self.assertRaises(OSError) as err:
+                    loaded.write(loaded.sections)
+                self.assertIn('more than one hard link', str(err.exception))
+            os.chmod(workdir, 0o700)
+            for name in (path, alias):
+                self.assertEqual(_content(name), before)
+            self.assertEqual(os.stat(path).st_nlink, 2)
 
     def test_a_private_map_is_this_users_alone(self):
         with tempfile.TemporaryDirectory() as workdir:
@@ -710,8 +797,10 @@ class MapFileCommitTests(unittest.TestCase):
                 self.assertEqual(len(self._entries(path)), 2)
                 self.assertEqual(stat.S_IMODE(os.stat(path).st_mode),
                                  0o600 if shared else 0o666)
+                # the lock is the owner's, made as the map was new, which
+                # another user may not change
                 self.assertEqual(stat.S_IMODE(os.stat(f'{path}.lock').st_mode),
-                                 0o600 if shared else 0o666)
+                                 0o600)
                 os.chmod(where, 0o700)
         self.assertEqual(len(notices), 1)
         self.assertEqual(notices[0][0], 'warning')
@@ -819,6 +908,29 @@ class MapFileCommitTests(unittest.TestCase):
         self.assertEqual(feet_stompin[0][0], 'warning')
         self.assertIn(f"{path}.lock, held by PID {os.getpid()}",
                       feet_stompin[0][1])
+
+    def test_the_wait_for_the_lock_is_said_while_the_lock_may_come(self):
+        said = []
+        with tempfile.TemporaryDirectory() as workdir:
+            path = join(workdir, 'mapping')
+            # another run's lock, given up once this run says it waits
+            held = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(held, fcntl.LOCK_EX)
+
+            def log(level, msg):
+                said.append((level, msg))
+                os.close(held)
+
+            with mock.patch('sos.cleaner.mapfile.LOCK_TIMEOUT', 5), \
+                    mock.patch('sos.cleaner.mapfile.LOCK_NOTICE', 0.1):
+                _commit(MapFile(path, log=log),
+                        {'ip_map': self._section({'10.0.0.1': '98.0.0.1'})})
+            with open(path, encoding='utf-8') as f:
+                written = json.load(f)
+        self.assertEqual([level for level, _ in said], ['warning'])
+        self.assertIn('this run gives up after 5 seconds', said[0][1])
+        self.assertEqual(written['maps']['ip_map']['entries'],
+                         {'10.0.0.1': '98.0.0.1'})
 
     def test_merge_ipv6_hosts_under_the_same_network(self):
         theirs = self._section({

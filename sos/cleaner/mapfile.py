@@ -9,6 +9,7 @@
 # See the LICENSE file in the source distribution for further information.
 
 import contextlib
+import errno
 import fcntl
 import filecmp
 import hashlib
@@ -33,6 +34,10 @@ LOCK_TIMEOUT = 600
 LOCK_RETRY = 0.2
 # a wait this long is said, with the holder's PID
 LOCK_NOTICE = 10
+# names a backup of one reason may take in one second, see _new_backup()
+BACKUP_TRIES = 10
+# bytes read at a time to compare a file with a backup
+BLOCK = 1 << 16
 
 
 def log_text(text, path):
@@ -87,7 +92,9 @@ class MapFile:
 
     A path that is a symbolic link is followed, so the file it names is the
     one locked and replaced: with default_mapping linked to
-    /srv/gibson/mapping, the lock is /srv/gibson/mapping.lock.
+    /srv/gibson/mapping, the lock is /srv/gibson/mapping.lock. A file with
+    more than one hard link is read but never written, see ``write()``:
+    runs naming it by two of its names would lock it apart.
 
     :param path:        The mapping file to read and write
     :type path:         ``str``
@@ -278,10 +285,6 @@ class MapFile:
             return None
         if self.backup_path and not again:
             return self.backup_path
-        made_before = self._backed_up(reason)
-        if made_before is not None:
-            self.backup_path = made_before
-            return self.backup_path
         stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
         backup_path = f"{self.path}.{stamp}.{reason}.bak"
         # the open flags, OR'd together: write only and create, failing
@@ -290,14 +293,16 @@ class MapFile:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         made = False
         try:
-            with open(self.path, 'rb') as src:
-                try:
-                    fd = os.open(backup_path, flags, 0o600)
-                except FileExistsError:
-                    # another run backed it up in the same second
-                    stamp = f"{stamp}.{os.getpid()}"
-                    backup_path = f"{self.path}.{stamp}.{reason}.bak"
-                    fd = os.open(backup_path, flags, 0o600)
+            # a link put at the path once it was resolved is not followed
+            with _open_no_link(self.path) as src:
+                if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+                    raise OSError(errno.EINVAL, "not a regular file")
+                made_before = self._backed_up(reason, src)
+                if made_before is not None:
+                    self.backup_path = made_before
+                    return self.backup_path
+                fd, backup_path, stamp = self._new_backup(
+                    reason, stamp, flags)
                 made = True
                 with os.fdopen(fd, 'wb') as dst:
                     shutil.copyfileobj(src, dst)
@@ -327,17 +332,38 @@ class MapFile:
                 self.log('info', f"Could not move {cache_dir} aside: {err}")
         return self.backup_path
 
-    def _backed_up(self, reason):
+    def _new_backup(self, reason, stamp, flags):
+        """Create the backup for ``reason`` under a name no other file
+        has: ``stamp``'s, then with this process's PID added, as when
+        another run backed the file up in the same second, then with a
+        count as well, as when this run did, for a few tries.
+
+        :returns: ``(fd, path, stamp)`` of the file made
+        :raises OSError: if every name is taken, or the file cannot be made
+        """
+        stamps = [stamp, f"{stamp}.{os.getpid()}"] + [
+            f"{stamp}.{os.getpid()}.{count}"
+            for count in range(1, BACKUP_TRIES)]
+        for tried in stamps:
+            path = f"{self.path}.{tried}.{reason}.bak"
+            try:
+                return os.open(path, flags, 0o600), path, tried
+            except FileExistsError:
+                continue
+        raise FileExistsError(errno.EEXIST, "every backup name is taken",
+                              path)
+
+    def _backed_up(self, reason, src):
         """The first backup ``backup()`` would name for ``reason`` that
-        holds what the file holds now and is this user's own regular file,
-        or None where there is none.
+        holds what the file, open as ``src``, holds now and is this user's
+        own regular file, or None where there is none.
         """
         directory = os.path.dirname(self.path) or '.'
         prefix = f"{os.path.basename(self.path)}."
         suffix = f".{reason}.bak"
         try:
             names = sorted(os.listdir(directory))
-            size = os.stat(self.path).st_size
+            size = os.fstat(src.fileno()).st_size
         except OSError:
             return None
         for name in names:
@@ -349,11 +375,24 @@ class MapFile:
                 if stat.S_ISREG(made.st_mode) and \
                         made.st_uid == os.geteuid() and \
                         made.st_size == size and \
-                        filecmp.cmp(self.path, path, shallow=False):
+                        _same_content(src, path):
                     return path
             except OSError:
                 continue
+            finally:
+                src.seek(0)
         return None
+
+    def matches_disk(self):
+        """Whether the file on disk holds what this one last read or
+        wrote, so that no other run has written it since"""
+        if self.digest is None:
+            return False
+        try:
+            with _open_no_link(self.path) as mf:
+                return hashlib.sha256(mf.read()).digest() == self.digest
+        except OSError:
+            return False
 
     def section(self, key):
         """The section stored under ``key``, or None if the file has none."""
@@ -369,10 +408,15 @@ class MapFile:
         renamed over the target, so a reader never sees a partial file.
 
         The mapping file keeps the mode, owner and group of the file it
-        replaces, and its links, unless that file is another user's in a
-        directory anyone may write to, see ``foreign()``. Any other path,
-        as a private map's, is this user's alone, mode 0600, whatever was
-        there before.
+        replaces, unless that file is another user's in a directory anyone
+        may write to, see ``foreign()``. A mapping file with more than one
+        hard link is not written at all: a replace would part it from its
+        other names, and a write in place could leave it half written. Any
+        other path, as a private map's, is this user's alone, mode 0600,
+        whatever was there before.
+
+        :raises OSError: when the mapping file has become a symbolic link
+                         or has more than one hard link
 
         :param sections:    ``{key: section}`` to write
         :type sections:     ``dict``
@@ -405,21 +449,13 @@ class MapFile:
             if old is not None and stat.S_ISLNK(old.st_mode):
                 raise OSError(f"{path} has become a link, so it is not "
                               f"rewritten")
+            if old is not None and old.st_nlink > 1:
+                raise OSError(hard_linked(path))
             if old is not None and foreign(path, old):
                 old = None
         if path == self.path:
             # unknown while the write may be half done
             self.digest = None
-        if old is not None and old.st_nlink > 1:
-            # a replace would part the file from its other names, so it is
-            # rewritten where it is, as the lock keeps other runs out
-            with open(path, 'r+', encoding='utf-8') as dst:
-                dst.write(text)
-                dst.truncate()
-                dst.flush()
-                os.fsync(dst.fileno())
-            self._wrote(path, text)
-            return path
         dest_dir = os.path.dirname(path) or '.'
         tmp = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
                                           dir=dest_dir, prefix='.mapfile-',
@@ -502,7 +538,7 @@ class MapFile:
             if held.st_nlink != 1:
                 raise OSError(f"{self.lock_path} is a hard link to another "
                               f"file")
-            if held.st_uid == os.getuid():
+            if held.st_uid == os.geteuid():
                 self._share_lock(fd, held)
             began = time.monotonic()
             said = False
@@ -588,6 +624,8 @@ class MapFile:
             # the path was resolved as the run started
             raise OSError(f"{self.path} has become a link, so it is not "
                           f"rewritten")
+        if mapped is not None and mapped.st_nlink > 1:
+            raise OSError(hard_linked(self.path))
         if mapped is not None and (
                 not os.access(self.path, os.W_OK) or
                 not stat.S_IMODE(mapped.st_mode) & 0o222):
@@ -602,8 +640,10 @@ class MapFile:
         os.makedirs(os.path.dirname(self.path) or '.', exist_ok=True)
         with self.lock():
             # a file this run already backed up and reported is neither
-            # backed up nor reported again
-            known = self.backup_path is not None
+            # backed up nor reported again, while it holds what was backed
+            # up: one another run has written since is a new file
+            known = self.backup_path is not None and \
+                _same_file(self.path, self.backup_path)
             disk = MapFile(self.path, log=None if known else self._log,
                            explicit=self.explicit, read_only=known,
                            resolve=False)
@@ -635,6 +675,36 @@ class MapFile:
                     theirs, section, (merge_entry or {}).get(key))
             disk.write(merged)
             self.digest = disk.digest
+
+
+def _same_content(src, path):
+    """Whether the open file ``src`` holds what the file at ``path``
+    does, read from where ``src`` stands, with no link followed at
+    ``path``"""
+    with _open_no_link(path) as plague:
+        while True:
+            ours = src.read(BLOCK)
+            if ours != plague.read(BLOCK):
+                return False
+            if not ours:
+                return True
+
+
+def _same_file(path, other):
+    """Whether the files at ``path`` and ``other`` hold the same bytes;
+    False if either cannot be read"""
+    try:
+        return filecmp.cmp(path, other, shallow=False)
+    except OSError:
+        return False
+
+
+def hard_linked(path):
+    """Why the mapping file at ``path``, which has more than one hard
+    link, is not rewritten"""
+    return (f"{path} has more than one hard link, so it is not rewritten; "
+            f"keep one name for it, and point any other at it with a "
+            f"symbolic link")
 
 
 def check_kind(path):

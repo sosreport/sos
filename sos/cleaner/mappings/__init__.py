@@ -789,7 +789,10 @@ class SoSMap(metaclass=_MadeWhole):
 
     def upgrade(self, section):  # pylint: disable=unused-argument
         """Return ``section`` rewritten to this map's ``version``, or None to
-        discard it. The base map cannot migrate anything.
+        discard it. The base map cannot migrate anything. It is also asked
+        during a run, of a section another run wrote meanwhile, see
+        ``AllocationRounds.fold_in()``: it must neither use nor change what
+        the map holds, nor change ``section``, which the round writes again.
         """
         return None
 
@@ -826,6 +829,17 @@ class SoSMap(metaclass=_MadeWhole):
                 continue
             entries[item] = value
         return entries
+
+    def exported_items(self):
+        """The items the map's section holds, in order, as a dry run
+        counts those it adds, see ``SoSCleaner.end_dry_run()``.
+        """
+        return [item for item, value in self.dataset.items() if item != value]
+
+    def items_of(self, spelling):
+        """The items of ``exported_items()`` that ``spelling``, as pass one
+        found it, stands for."""
+        return [spelling]
 
     def export_section(self):
         """This map's section of the mapping file."""
@@ -1079,6 +1093,10 @@ class SoSMap(metaclass=_MadeWhole):
         entries = self.new_entries(
             without_identities(section['entries'])[0])
         if not entries:
+            # what the section holds beside its entries, as the names
+            # another run found named under a label, is taken in still
+            self.load_config({}, section)
+            self.__dict__.pop('_lookup_tables', None)
             return 0
         section = dict(section, entries=entries)
         # a load that would fail on a new map would fail half way on this

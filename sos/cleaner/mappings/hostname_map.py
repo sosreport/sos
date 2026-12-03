@@ -1030,6 +1030,7 @@ class SoSHostnameMap(SoSMap):
         folded in, see ``fold_in()``.
         """
         released = self._under_labels_only() - self._label_held
+        was_held = set(self._label_held)
         for label in (section or {}).get('single_labels', []):
             self.add_domain(label)
         for item, value in entries.items():
@@ -1042,6 +1043,11 @@ class SoSHostnameMap(SoSMap):
         self._label_held = self._under_labels_only() - released - set(
             (section or {}).get('named_under_label', []))
         self.set_initial_counts()
+        # a short name another run's section frees is looked for wherever
+        # it stands from now on, as _named_elsewhere() files one
+        for short in sorted(was_held - self._label_held):
+            self._word_held.discard(short)
+            self.add_regex_item(short)
 
     def export_section(self):
         """The section, with the domains of one label the map holds, which

@@ -811,6 +811,25 @@ class SoSIPv6Map(OccupiedRanges, SoSMap):
         entries.update(self._groups)
         return entries
 
+    def exported_items(self):
+        # each network and host, not each spelling the dataset holds,
+        # such as an address with its prefix length
+        items = []
+        for net in self.networks.values():
+            if net.obfuscated_address != str(net.real):
+                items.append(str(net.real))
+                items.extend(host for host, fake in net.hosts.items()
+                             if host != fake)
+        items.extend(self._groups)
+        return items
+
+    def items_of(self, spelling):
+        try:
+            iface = ipaddress.IPv6Interface(spelling.split('%')[0])
+        except ValueError:
+            return [spelling]
+        return [spelling, str(iface.ip), str(iface.network)]
+
     def export_section(self):
         section = super().export_section()
         section['fallback'] = list(self.fallback)

@@ -1066,6 +1066,28 @@ class FoldInPlaceTests(unittest.TestCase):
         self.assertFalse([host for host in hosts if host in child])
         self.assertEqual(mine.unallocated, {})
 
+    def test_what_a_section_holds_beside_new_entries_is_taken_in(self):
+        # another run, which holds no entry this one lacks, found the short
+        # name of razorblade.lan named on its own, and a person's name
+        hosts = SoSHostnameMap()
+        hosts.add_domain('lan')
+        hosts.get('razorblade.lan')
+        held = hosts.export_section()
+        self.assertEqual(hosts.get_matched_items('ssh razorblade now'), [])
+        self.assertEqual(hosts.fold_in(merge_section(
+            held, dict(held, named_under_label=['razorblade']),
+            hosts.merge_entry)), 0)
+        self.assertNotIn('razorblade', hosts._label_held)
+        self.assertEqual(
+            [item for item, _ in
+             hosts.get_matched_items('ssh razorblade now')], ['razorblade'])
+        words = SoSKeywordMap()
+        words.add_item('dade murphy')
+        held = words.export_section()
+        self.assertEqual(words.fold_in(merge_section(
+            held, dict(held, people=['dade murphy']), words.merge_entry)), 0)
+        self.assertEqual(words._people, {'dade murphy'})
+
     def test_folding_in_the_same_section_twice_gains_nothing(self):
         mine = SoSIPMap()
         mine.get('10.20.0.0/16')
@@ -1906,7 +1928,7 @@ class MapAllocationTests(unittest.TestCase):
         for bad in ('davinci', None):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError) as err:
-                    _map.fold_in({'version': 1, 'entries': {
+                    _map.fold_in({'version': SoSIPMap.version, 'entries': {
                         '10.20.30.40': fake, '10.20.31.0/24': '100.0.1.0/24',
                         '10.20.30.41': bad}})
                 self.assertIn('unreadable entry', str(err.exception))

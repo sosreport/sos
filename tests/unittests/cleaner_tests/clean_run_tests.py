@@ -375,6 +375,34 @@ class DryRunTests(_ArchiveFixture, unittest.TestCase):
         self.assertNotIn('hostname_map', summary)
         self.assertIn('10.0.0.1', summary['ip_map']['first_seen'])
 
+    def test_summary_counts_an_address_the_mapping_holds_in_one_form(self):
+        # what an earlier run left
+        nikons_memory = SoSIPv6Map()
+        nikons_memory.get('2001:db8:77::5/64')
+        for line, new in (
+                ('inet6 2001:db8:77::5/64 scope global', {}),
+                ('inet6 2001:db8:77::6/64 scope global',
+                 {'2001:db8:77::6': 'sosreport-fixture/sos_commands/'
+                                    'networking/ip_-o_addr'})):
+            with self.subTest(line=line):
+                workdir, root = self._fixture({
+                    'sos_commands/networking/ip_-o_addr': f"2: eth0 {line}\n"})
+                mapping = join(workdir, 'mapping')
+                MapFile(mapping).write(
+                    {'ipv6_map': nikons_memory.export_section()})
+                with self.assertLogs('sos_ui', level='INFO') as logs:
+                    _, path = self._run(join(workdir, 'run'), root, dry=True,
+                                        map_file=mapping)
+                summary = self._load(path)['dry_run']
+                said = '\n'.join(logs.output)
+                if new:
+                    self.assertEqual(summary['ipv6_map'], {
+                        'count': 1, 'first_seen': new})
+                    self.assertIn('ipv6_map 1', said)
+                else:
+                    self.assertNotIn('ipv6_map', summary)
+                    self.assertNotIn('ipv6_map', said)
+
     def test_dry_run_leaves_unloadable_sections_alone(self):
         workdir, root = self._fixture({'etc/hosts': '10.0.0.1 phreak\n'})
         mapping = join(workdir, 'mapping')
@@ -622,6 +650,37 @@ class CleanerLifetimeTests(unittest.TestCase):
             self.assertFalse(parsers['keyword_map'].mapping.section_discarded)
             self.assertEqual(parsers['keyword_map'].mapping.dataset,
                              words.dataset)
+            cleaner.finalize()
+
+    def test_a_section_another_run_rewrote_since_is_not_backed_up(self):
+        hosts, ips = SoSHostnameMap(), SoSIPMap()
+        hosts.add('example.com')
+        hosts.get('cereal.example.com')
+        ips.get('10.0.0.1')
+        report = SoSCleaner.report_discarded_sections
+        with tempfile.TemporaryDirectory() as workdir:
+            path = join(workdir, 'shared')
+            MapFile(path).write({
+                'hostname_map': dict(hosts.export_section(), version=0),
+                'ip_map': ips.export_section()})
+
+            def rewritten_first(cleaner):
+                # another run, which read the same file, commits first
+                MapFile(path).write({'hostname_map': hosts.export_section(),
+                                     'ip_map': ips.export_section()})
+                return report(cleaner)
+
+            with mock.patch.object(SoSCleaner, 'report_discarded_sections',
+                                   rewritten_first), \
+                    self.assertLogs('sos_ui', level='WARNING') as logs:
+                cleaner, parsers = self._cleaner(workdir, map_file=path)
+            self.assertEqual([f for f in os.listdir(workdir)
+                              if f.endswith('.bak')], [])
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn('another run has written the file since',
+                          logs.output[0])
+            self.assertTrue(parsers['hostname_map'].mapping.section_discarded)
+            self.assertEqual(cleaner.map_file.replaced, {})
             cleaner.finalize()
 
     def test_a_section_giving_two_items_one_value_is_loaded_and_named(self):
