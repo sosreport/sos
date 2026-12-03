@@ -69,7 +69,7 @@ jobs:
 
   py_tests:
     needs: filters
-    if: needs.filters.outputs.all_count > needs.filters.outputs.docs_count
+    if: fromJSON(needs.filters.outputs.all_count) > fromJSON(needs.filters.outputs.docs_count)
     strategy:
       matrix:
         py_version: [ '3.9', '3.x' ]
@@ -79,7 +79,7 @@ jobs:
 
   build_deb:
     needs: [filters, setup]
-    if: needs.filters.outputs.all_count > needs.filters.outputs.docs_count
+    if: fromJSON(needs.filters.outputs.all_count) > fromJSON(needs.filters.outputs.docs_count)
     strategy:
       matrix:
         distro: ${{ fromJson(needs.setup.outputs.deb_matrix) }}
@@ -90,7 +90,7 @@ jobs:
 
   build_rpm:
     needs: [filters, setup]
-    if: needs.filters.outputs.all_count > needs.filters.outputs.docs_count
+    if: fromJSON(needs.filters.outputs.all_count) > fromJSON(needs.filters.outputs.docs_count)
     strategy:
       matrix:
         distro: ${{ fromJson(needs.setup.outputs.rpm_matrix) }}
@@ -101,26 +101,26 @@ jobs:
 
   build_snap:
     needs: [filters, setup]
-    if: needs.filters.outputs.all_count > needs.filters.outputs.docs_count
+    if: fromJSON(needs.filters.outputs.all_count) > fromJSON(needs.filters.outputs.docs_count)
     uses: ./.github/workflows/build-snap.yaml
 
   flake8:
     needs: filters
-    if: needs.filters.outputs.all_count > needs.filters.outputs.docs_count
+    if: fromJSON(needs.filters.outputs.all_count) > fromJSON(needs.filters.outputs.docs_count)
     uses: ./.github/workflows/tox.yaml
     with:
       test_name: flake8
 
   pylint:
     needs: filters
-    if: needs.filters.outputs.all_count > needs.filters.outputs.docs_count
+    if: fromJSON(needs.filters.outputs.all_count) > fromJSON(needs.filters.outputs.docs_count)
     uses: ./.github/workflows/tox.yaml
     with:
       test_name: pylint
 
   unit:
     needs: [filters, setup, build_deb, build_snap, build_rpm]
-    if: needs.filters.outputs.all_count > needs.filters.outputs.docs_count
+    if: fromJSON(needs.filters.outputs.all_count) > fromJSON(needs.filters.outputs.docs_count)
     strategy:
       matrix:
         distro: ${{ fromJson(needs.setup.outputs.distro_matrix) }}
@@ -134,7 +134,7 @@ jobs:
 
   stage_one:
     needs: [filters, setup, build_deb, build_snap, build_rpm, unit]
-    if: needs.filters.outputs.all_count > needs.filters.outputs.docs_count
+    if: fromJSON(needs.filters.outputs.all_count) > fromJSON(needs.filters.outputs.docs_count)
     strategy:
       matrix:
         distro: ${{ fromJson(needs.setup.outputs.distro_matrix) }}
@@ -150,7 +150,7 @@ jobs:
 
   stage_two:
     needs: [filters, setup, build_deb, build_snap, build_rpm, stage_one]
-    if: needs.filters.outputs.all_count > needs.filters.outputs.docs_count
+    if: fromJSON(needs.filters.outputs.all_count) > fromJSON(needs.filters.outputs.docs_count)
     strategy:
       matrix:
         distro: ${{ fromJson(needs.setup.outputs.stagetwo_matrix) }}
