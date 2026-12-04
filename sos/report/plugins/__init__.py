@@ -1782,6 +1782,10 @@ class Plugin():
         ``['/etc/foo', '/etc/bar.conf']`` and a `sizelimit` of 25 means that
         sos will collect up to 25MB worth of files within `/etc/foo`, and will
         collect the last 25MB of `/etc/bar.conf`.
+
+        When `--since` is used and `--log-size` is left at its default, any
+        `sizelimit` equal to `--log-size` is removed, so files are collected
+        in full. A different `sizelimit` set by the plugin is kept.
         """
         since = None
         if self.get_option('since'):
@@ -1797,6 +1801,12 @@ class Plugin():
 
         if sizelimit is None:
             sizelimit = self.get_option("log_size")
+
+        if since:
+            opts = self.commons['cmdlineopts']
+            default_size = opts.arg_defaults['log_size']
+            if sizelimit == self.get_option("log_size") == default_size:
+                sizelimit = None
 
         if self.get_option('all_logs'):
             sizelimit = None
