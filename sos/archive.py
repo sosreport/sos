@@ -80,7 +80,9 @@ class Archive:
     # this is our contract to clients of the Archive class hierarchy.
     # All sub-classes need to implement these methods (or inherit concrete
     # implementations from a parent class.
-    def add_file(self, src, dest=None, force=False):
+    def add_file(self, src, dest=None, force=False, strict=False):
+        """Copy the file ``src`` into the archive as ``dest``. With strict,
+        an error copying it is raised rather than logged."""
         raise NotImplementedError
 
     def add_string(self, content, dest, mode='w'):
@@ -123,11 +125,12 @@ class Archive:
         """Clean up any temporary resources used by an Archive class."""
         raise NotImplementedError
 
-    def finalize(self, method):
+    def finalize(self, method, strict=False):
         """Finalize an archive object via method. This may involve creating
         An archive that is subsequently compressed or simply closing an
         archive that supports in-line handling. If method is automatic then
-        the following methods are tried in order: xz, gzip"""
+        the following methods are tried in order: xz, gzip. With strict, an
+        error building the archive is raised rather than logged."""
         raise NotImplementedError
 
 
@@ -350,7 +353,7 @@ class FileCacheArchive(Archive):
         except Exception as e:
             self.log_debug(f"caught '{e}' setting attributes of '{dest}'")
 
-    def add_file(self, src, dest=None, force=False):
+    def add_file(self, src, dest=None, force=False, strict=False):
         with self._path_lock:
             if not dest:
                 dest = src
@@ -366,6 +369,8 @@ class FileCacheArchive(Archive):
                 try:
                     shutil.copy(src, dest)
                 except OSError as e:
+                    if strict:
+                        raise
                     # Filter out IO errors on virtual file systems.
                     if src.startswith("/sys/") or src.startswith("/proc/"):
                         pass
@@ -557,8 +562,10 @@ class FileCacheArchive(Archive):
 
     def rename_archive_root(self, cleaner):
         """Rename the archive to an obfuscated version using an initialized
-        SoSCleaner instance
+        SoSCleaner instance, which also gives the ledger its members are
+        written by
         """
+        self.ledger = cleaner.output_ledger()
         self._name = cleaner.obfuscate_string(self._name)
         _new_root = os.path.join(self._tmp_dir, self._name)
         os.rename(self._archive_root, _new_root)
@@ -602,7 +609,7 @@ class FileCacheArchive(Archive):
             replacements = 0
         return replacements
 
-    def tar_subdirs(self, paths):
+    def tar_subdirs(self, paths, ledger=None):
         """Replace one or more collected directories with a single tarball.
 
         For each host path in ``paths`` that was collected into this archive,
@@ -620,11 +627,20 @@ class FileCacheArchive(Archive):
         for verbose trees such as ``/proc/fs/``.
 
         :param paths: Iterable of host directory paths to pack in place
-        :returns: A list of the host paths that were successfully packed
+        :param ledger: For a report sos clean obfuscated, the cleaner's
+                       ``MemberLedger``: a directory is found by the name
+                       cleaning gave it, and its members' owner and group
+                       names are written as the cleaner writes them
+        :returns: A list of the host paths that were successfully packed,
+                  which sos clean writes as it writes the manifest
         """
         packed = []
+        names = None if ledger is None else ledger.name_only
         for path in paths:
-            dest = self.dest_path(path.rstrip(os.sep))
+            name = path.rstrip(os.sep)
+            if ledger is not None:
+                name = f"/{ledger.current(name.strip(os.sep))}"
+            dest = self.dest_path(name)
             if not os.path.isdir(dest):
                 self.log_info(f"skipping --pack-dir '{path}': not collected"
                               " as a directory in the archive")
@@ -632,10 +648,11 @@ class FileCacheArchive(Archive):
             tarpath = f"{dest}.tar"
             try:
                 with tarfile.open(tarpath, mode="w") as tar:
-                    tar.add(dest, arcname=os.path.basename(dest))
+                    tar.add(dest, arcname=os.path.basename(dest),
+                            filter=names)
                 shutil.rmtree(dest)
                 self.log_info(f"packed collected directory '{path}' into "
-                              f"'{tarpath}'")
+                              f"'{path.rstrip(os.sep)}.tar'")
                 packed.append(path)
             except Exception as err:
                 self.log_error(f"Could not pack directory '{path}': {err}")
@@ -644,13 +661,15 @@ class FileCacheArchive(Archive):
                     os.unlink(tarpath)
         return packed
 
-    def finalize(self, method):
+    def finalize(self, method, strict=False):
         self.log_info(f"finalizing archive '{self._archive_root}' using method"
                       f" '{method}'")
         try:
             res = self._build_archive(method)
         except Exception as err:
             self.log_error(f"An error occurred compressing the archive: {err}")
+            if strict:
+                raise
             return self.name()
 
         self.cleanup()
@@ -719,6 +738,14 @@ class TarFileArchive(FileCacheArchive):
 
     method = None
     _with_selinux_context = False
+    # for what sos clean obfuscated: the MemberLedger that traces each
+    # member back to what it was collected as, and writes owner names as
+    # the cleaner does
+    ledger = None
+    # whether a member takes its mode, owner and times from the file of
+    # this host it was collected from; not so for an archive of what
+    # another host collected, whose members take what the ledger has
+    stat_host = True
 
     def __init__(self, name, tmpdir, policy, threads, enc_opts, sysroot,
                  manifest=None):
@@ -748,21 +775,40 @@ class TarFileArchive(FileCacheArchive):
     # tarfile.add() interface to add directory trees.
     def copy_permissions_filter(self, tarinfo):
         orig_path = tarinfo.name[len(os.path.split(self._archive_root)[-1]):]
-        if not orig_path:
-            orig_path = self._archive_root
         skips = ['/version.txt$', '/sos_logs(/.*)?', '/sos_reports(/.*)?']
         if any(re.match(skip, orig_path) for skip in skips):
             return None
+        if self.ledger is not None:
+            rel = orig_path.lstrip('/')
+            if not self.stat_host:
+                return self.ledger.dress(tarinfo, rel)
+            if rel:
+                # the path it was collected from, before it was renamed
+                orig_path = f"/{self.ledger.original(rel)}"
+        if not orig_path:
+            orig_path = self._archive_root
         try:
             fstat = os.stat(orig_path)
         except OSError:
-            return tarinfo
+            return self._own_member(tarinfo)
         if self._with_selinux_context:
             context = self.get_selinux_context(orig_path)
             if context:
                 tarinfo.pax_headers['RHT.security.selinux'] = context
         self.set_tarinfo_from_stat(tarinfo, fstat)
-        return tarinfo
+        return self._own_member(tarinfo)
+
+    def _own_member(self, tarinfo):
+        """A filter for a member that is not given what a file of this host
+        has: with a ledger, as the ledger has it, see ``stat_host``, or
+        with its owner names as the cleaner writes them.
+        """
+        if self.ledger is None:
+            return tarinfo
+        if not self.stat_host:
+            rel = tarinfo.name[len(self._name) + 1:]
+            return self.ledger.dress(tarinfo, rel)
+        return self.ledger.name_only(tarinfo)
 
     def get_selinux_context(self, path):
         try:
@@ -813,7 +859,8 @@ class TarFileArchive(FileCacheArchive):
             if os.path.exists(os.path.join(self._archive_root, _content)):
                 tar.add(
                     os.path.join(self._archive_root, _content),
-                    arcname=f"{self._name}/{_content}"
+                    arcname=f"{self._name}/{_content}",
+                    filter=self._own_member
                 )
         # we need to pass the absolute path to the archive root but we
         # want the names used in the archive to be relative.

@@ -9,7 +9,7 @@
 # See the LICENSE file in the source distribution for further information.
 
 from sos.cleaner.parsers import SoSCleanerParser
-from sos.cleaner.mappings.username_map import SoSUsernameMap
+from sos.cleaner.mappings.username_map import SoSUsernameMap, bare_name
 
 
 class SoSUsernameParser(SoSCleanerParser):
@@ -23,14 +23,25 @@ class SoSUsernameParser(SoSCleanerParser):
     """
 
     name = 'Username Parser'
+    priority = 60
     map_file_key = 'username_map'
+    map_class = SoSUsernameMap
+    cleans_owner_names = True
+    whole_words = True
 
-    def __init__(self, config, workdir, skip_cleaning_files=[],
-                 strict_tokenisation=False, no_update=False):
-        self.mapping = SoSUsernameMap(
-            workdir, strict_tokenisation=strict_tokenisation,
-            no_update=no_update)
-        super().__init__(config, skip_cleaning_files, strict_tokenisation)
+    def take_options(self, opts):
+        """The names given with --usernames: each is replaced wherever it
+        stands however short it is, as is its login name alone, and none
+        is kept as written.
+        """
+        given = set(opts.usernames)
+        given.update(bare_name(name) for name in opts.usernames)
+        # one character is no name to replace wherever it stands
+        self.mapping.given_items = frozenset(
+            name for name in given if len(name) > 1)
+        self.mapping.named = frozenset(
+            name.lower() for name in opts.usernames)
 
-    def _parse_line(self, line):
-        return line, 0
+    def _may_match(self, line):
+        """No line holds a match: the parser has no pattern."""
+        return False

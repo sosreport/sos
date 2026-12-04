@@ -22,17 +22,20 @@ import shutil
 import sys
 
 from datetime import datetime
+# pylint: disable-next=no-name-in-module
 from concurrent.futures import ThreadPoolExecutor
 from getpass import getpass
 from pathlib import Path
 from shlex import quote
-from sos.cleaner import SoSCleaner
+from sos.cleaner import SoSCleaner, TREAT_CERTIFICATES_HELP
+from sos.cleaner.exceptions import (CleanerFatalError, EXIT_FAILED,
+                                    EXIT_INCOMPLETE)
 from sos.collector.sosnode import SosNode
 from sos.options import ClusterOption, str_to_bool
 from sos.component import SoSComponent
 from sos.utilities import bold
 from sos import __version__
-from sos.upload import SoSUpload
+from sos.upload import SoSUpload, incomplete_upload_msg
 
 COLLECTOR_CONFIG_DIR = '/etc/sos/groups.d'
 
@@ -109,6 +112,7 @@ class SoSCollector(SoSComponent):
         'no_local': False,
         'nopasswd_sudo': False,
         'no_pkg_check': False,
+        'no_overlap': False,
         'no_update': False,
         'only_plugins': [],
         'password': False,
@@ -159,6 +163,10 @@ class SoSCollector(SoSComponent):
         self.node_list = []
         self.primary = None
         self.retrieved = 0
+        # whether --clean left something out, see SoSCleaner.incomplete,
+        # and what the cleaner said of it
+        self.clean_incomplete = False
+        self.clean_incomplete_msg = ''
         self.cluster = None
         self.cluster_type = None
 
@@ -517,6 +525,11 @@ class SoSCollector(SoSComponent):
         cleaner_grp.add_argument('--keyword-file', default=None,
                                  dest='keyword_file',
                                  help='Provide a file a keywords to obfuscate')
+        cleaner_grp.add_argument('--no-overlap', action='store_true',
+                                 default=False, dest='no_overlap',
+                                 help=('Clean the collected reports one at '
+                                       'a time, with one extracted at once '
+                                       'instead of two'))
         cleaner_grp.add_argument('--no-update', action='store_true',
                                  default=False, dest='no_update',
                                  help='Do not update the default cleaner map')
@@ -530,12 +543,7 @@ class SoSCollector(SoSComponent):
         cleaner_grp.add_argument('--treat-certificates', default='obfuscate',
                                  choices=['obfuscate', 'keep', 'remove'],
                                  dest='treat_certificates',
-                                 help=(
-                                    'How to treat the certificate files '
-                                    '[.csr .crt .pem]. Defaults to "obfuscate"'
-                                    ' after convert the file to text. '
-                                    '"Key" certificate files are always '
-                                    'removed.'))
+                                 help=TREAT_CERTIFICATES_HELP)
         cleaner_grp.add_argument('--strict-tokenisation', default=False,
                                  action='store_true',
                                  dest='strict_tokenisation',
@@ -565,7 +573,7 @@ class SoSCollector(SoSComponent):
                 newline=False
             )
 
-    def exit(self, msg=None, error=0, force=False):
+    def exit(self, msg=None, error=0, force=False, keep=False):
         """Used to terminate and ensure all cleanup is done, setting the exit
         code as specified if required.
 
@@ -577,6 +585,10 @@ class SoSCollector(SoSComponent):
 
         :param force:   Use os.exit() to break out of nested threads if needed
         :type force:    ``bool``
+
+        :param keep:    Keep the tmp dir and what was collected in it, as a
+                        cancel does, for a run that could not finish with it
+        :type keep:     ``bool``
         """
         if self.cluster:
             self.cluster.cleanup()
@@ -586,7 +598,7 @@ class SoSCollector(SoSComponent):
             self.close_all_connections()
         except Exception:
             self.log_warn("Warning: Failed to close all remote connections")
-        if error != 130:
+        if error != 130 and not keep:
             # keep the tempdir around when a user issues a keyboard interrupt
             # like we do for report
             self.cleanup()
@@ -1248,7 +1260,35 @@ this utility or remote systems that it connects to.
         self.archive.makedirs('sos_logs', 0o755)
 
         self.collect()
+        if self.incomplete:
+            self.exit(self.incomplete_msg(), error=EXIT_INCOMPLETE)
         self.exit()
+
+    def incomplete_nodes(self):
+        """The nodes collected from whose own sos report exited 3: it was
+        written, with items in it left as collected.
+        """
+        return [node for node in self.client_list
+                if node.incomplete and node.retrieved]
+
+    @property
+    def incomplete(self):
+        """Whether what was written holds items left as collected, by
+        --clean or by a node's own sos report.
+        """
+        return self.clean_incomplete or bool(self.incomplete_nodes())
+
+    def incomplete_msg(self):
+        """What to say on exit about what ``incomplete`` found."""
+        said = []
+        if self.clean_incomplete:
+            said.append(self.clean_incomplete_msg)
+        nodes = [node.address for node in self.incomplete_nodes()]
+        if nodes:
+            said.append(
+                f"The sos reports of {', '.join(nodes)} were written with "
+                f"their own obfuscation incomplete (sos report exited 3).")
+        return '\n'.join(said)
 
     def collect(self):
         """ For each node, start a collection thread and then tar all
@@ -1299,9 +1339,10 @@ this utility or remote systems that it connects to.
                         "Aborting...", 1
                     )
 
+            nodes = 'node' if self.report_num == 1 else 'nodes'
             self.ui_log.info("\nBeginning collection of sos reports from "
-                             f"{self.report_num} nodes, collecting a maximum "
-                             f"of {self.opts.jobs} concurrently\n")
+                             f"{self.report_num} {nodes}, collecting a "
+                             f"maximum of {self.opts.jobs} concurrently\n")
 
             npool = ThreadPoolExecutor(self.opts.jobs)
             npool.map(self._finalize_sos_cmd, self.client_list, chunksize=1)
@@ -1323,7 +1364,8 @@ this utility or remote systems that it connects to.
                 self.primary.collect_extra_cmd(files)
         self.log_info(
             f'\nSuccessfully captured {self.retrieved} of '
-            f'{self.report_num} sos reports'
+            f'{self.report_num} sos '
+            f"{'report' if self.report_num == 1 else 'reports'}"
         )
         self.close_all_connections()
         if self.retrieved > 0:
@@ -1334,24 +1376,35 @@ this utility or remote systems that it connects to.
 
         if self.opts.upload or \
                 self.opts.upload_s3_endpoint:
-            try:
-                hook_commons = {
-                    'policy': self.policy,
-                    'tmpdir': self.tmpdir,
-                    'sys_tmp': self.sys_tmp,
-                    'options': self.opts,
-                    'manifest': self.manifest
-                }
-                uploader = SoSUpload(parser=self.parser,
-                                     args=self.args,
-                                     cmdline=self.cmdline,
-                                     in_place=True,
-                                     hook_commons=hook_commons,
-                                     archive=self.arc_name)
-                uploader.execute()
-                self.ui_log.info("Uploaded archive successfully")
-            except Exception as err:
-                self.ui_log.error(f"Upload attempt failed: {err}")
+            self.upload_archive()
+
+    def upload_archive(self):
+        """Upload the archive written, unless its obfuscation is
+        incomplete: then say why, and how to upload it by hand.
+        """
+        if self.incomplete:
+            # the third party would be handed items as collected
+            self.ui_log.warning(
+                f"WARNING: {incomplete_upload_msg(self.arc_name)}")
+            return
+        try:
+            hook_commons = {
+                'policy': self.policy,
+                'tmpdir': self.tmpdir,
+                'sys_tmp': self.sys_tmp,
+                'options': self.opts,
+                'manifest': self.manifest
+            }
+            uploader = SoSUpload(parser=self.parser,
+                                 args=self.args,
+                                 cmdline=self.cmdline,
+                                 in_place=True,
+                                 hook_commons=hook_commons,
+                                 archive=self.arc_name)
+            uploader.execute()
+            self.ui_log.info("Uploaded archive successfully")
+        except Exception as err:
+            self.ui_log.error(f"Upload attempt failed: {err}")
 
     def _finalize_sos_cmd(self, client):
         """Calls finalize_sos_cmd() on each node so that we have the final
@@ -1383,6 +1436,14 @@ this utility or remote systems that it connects to.
                 self.log_debug(f'Closing connection to {client.address}')
                 client.disconnect()
 
+    def kept_msg(self):
+        """Where what was collected is kept when it could not be packaged
+        obfuscated: the reports, some of them perhaps not obfuscated, which
+        sos clean can be run on once the cause is fixed.
+        """
+        return (f"What was collected is kept in {self.tmpdir}, perhaps not "
+                f"obfuscated; once the cause is fixed, run sos clean on it.")
+
     def create_cluster_archive(self):
         """Calls for creation of tar archive then cleans up the temporary
         files created by sos collect"""
@@ -1399,8 +1460,13 @@ this utility or remote systems that it connects to.
                 'tmpdir': self.tmpdir,
                 'sys_tmp': self.sys_tmp,
                 'options': self.opts,
-                'manifest': self.manifest
+                'manifest': self.manifest,
+                'own_root': self.archive.get_archive_path()
             }
+            if self.cluster:
+                # a cancel ends the process in the cleaner, see
+                # SoSCleaner.exit_canceled()
+                hook_commons['on_cancel'] = self.cluster.cleanup
             try:
                 self.ui_log.info('')
                 cleaner = SoSCleaner(in_place=True,
@@ -1408,23 +1474,36 @@ this utility or remote systems that it connects to.
                 cleaner.set_target_path(self.tmpdir)
                 map_file, arc_paths = cleaner.execute()
                 do_clean = True
+                # under its obfuscated name, and with the ledger
+                self.archive.rename_archive_root(cleaner)
+            except CleanerFatalError as err:
+                self.exit(f"Unable to obfuscate the reports: {err}\n"
+                          f"No archive was created. {self.kept_msg()}",
+                          EXIT_FAILED, keep=True)
             except Exception as err:
-                self.ui_log.error(f"ERROR: unable to obfuscate reports: {err}")
+                # reports as they were collected are not packaged in place
+                # of the obfuscated ones that were asked for
+                self.exit("Unable to obfuscate the reports: "
+                          f"{err.__class__.__name__}: {err}\n"
+                          f"No archive was created. {self.kept_msg()}",
+                          EXIT_FAILED, keep=True)
 
+        # where the archive is, once it is written
+        written = None
         try:
             self.log_info('Creating archive of sos reports...')
             for fname in arc_paths:
+                # a cleaned report is packed under its obfuscated name
                 dest = fname.split('/')[-1]
-                if do_clean:
-                    dest = cleaner.obfuscate_string(dest)
                 name = os.path.join(self.tmpdir, fname)
-                self.archive.add_file(name, dest=dest)
-                if map_file:
+                # a report cut short is no report: the collect stops
+                self.archive.add_file(name, dest=dest, strict=True)
+                if do_clean:
                     # regenerate the checksum for the obfuscated archive
                     checksum = cleaner.get_new_checksum(fname)
                     if checksum:
                         name = os.path.join('checksums', fname.split('/')[-1])
-                        name += '.sha256'
+                        name += f".{cleaner.hash_name}"
                         self.archive.add_string(checksum, name)
             self.archive.add_file(self.sos_log_file,
                                   dest=os.path.join('sos_logs', 'sos.log'))
@@ -1448,21 +1527,29 @@ this utility or remote systems that it connects to.
                     os.path.join(_dir, 'sos_reports', 'manifest.json')
                 )
 
-            arc_name = self.archive.finalize(method=None)
-            final_name = os.path.join(self.sys_tmp, os.path.basename(arc_name))
+            arc_name = self.archive.finalize(method=None, strict=True)
+            written = arc_name
+            final_base = os.path.basename(arc_name)
+            map_name = None
             if do_clean:
-                final_name = cleaner.obfuscate_string(
-                    final_name.replace('.tar', '-obfuscated.tar')
-                )
+                # packed under the obfuscated name of its root: obfuscated
+                # again, a value may be another item's, and the directory
+                # it is written to is the user's, as it is
+                final_base = final_base.replace('.tar', '-obfuscated.tar', 1)
+                if map_file:
+                    # named after the collector archive's obfuscated name
+                    map_name = os.path.join(
+                        self.sys_tmp, f"{self.archive._name}_private_map")
+                # commits what was obfuscated after execute(), these names
+                # included
+                cleaner.finalize()
+                self.clean_incomplete = cleaner.incomplete
+                self.clean_incomplete_msg = cleaner.incomplete_msg()
+            final_name = os.path.join(self.sys_tmp, final_base)
             os.rename(arc_name, final_name)
+            written = final_name
 
-            if map_file:
-                # rename the map file to match the collector archive name, not
-                # the temp dir it was constructed in
-                map_name = cleaner.obfuscate_string(
-                    os.path.join(self.sys_tmp,
-                                 f"{self.archive_name}_private_map")
-                )
+            if map_name:
                 os.rename(map_file, map_name)
                 self.ui_log.info("A mapping of obfuscated elements is "
                                  f"available at\n\t{map_name}")
@@ -1472,9 +1559,19 @@ this utility or remote systems that it connects to.
                              'Please provide it to your support team.')
             self.ui_log.info(f'\t{final_name}\n')
             return final_name
+        except CleanerFatalError as err:
+            self.exit(f"Unable to obfuscate the archive: {err}\n"
+                      f"No archive was created. {self.kept_msg()}",
+                      EXIT_FAILED, keep=True)
+            return "Archive error"
         except Exception as err:
-            msg = (f"Could not finalize archive: {err}\n\nData may still be "
-                   f"available uncompressed at {self.archive_path}")
-            self.exit(msg, 2)
+            if written is None:
+                where = ("Data may still be available uncompressed at "
+                         f"{self.archive.get_archive_path()}")
+            else:
+                # its root is removed once it is written
+                where = f"The archive was written to {written}"
+            self.exit(f"Could not finalize archive: {err}\n\n{where}", 2,
+                      keep=True)
             # Never gets here. This is to fix "inconsistent-return-statements
             return "Archive error"

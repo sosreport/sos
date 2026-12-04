@@ -16,11 +16,12 @@ import pickle
 import shutil
 import socket
 import re
+import tarfile
 
 from avocado.core.exceptions import TestSkipError
 from avocado.core.output import LOG_UI
 from avocado import Test
-from avocado.utils import archive, process, distro, software_manager
+from avocado.utils import process, distro, software_manager
 from avocado.utils.cpu import get_arch
 from avocado.utils.software_manager import distro_packages
 
@@ -516,7 +517,11 @@ class BaseSoSReportTest(BaseSoSTest):
             arc_path = self._decrypt_archive(arc_path)
         _extract_path = self._get_extracted_tarball_path()
         try:
-            archive.extract(arc_path, _extract_path)
+            with tarfile.open(arc_path) as tar:
+                # the data filter, the default from Python 3.14, refuses the
+                # fifos and device nodes a report can hold
+                tar.extraction_filter = getattr(tarfile, 'tar_filter', None)
+                tar.extractall(_extract_path)
             self.archive_path = self._get_archive_path()
         except Exception as err:
             self.cancel(f"Could not extract archive: {err}")
@@ -536,8 +541,10 @@ class BaseSoSReportTest(BaseSoSTest):
 
     def _execute_sos_cmd(self):
         super()._execute_sos_cmd()
+        # a path alone: a line may name the report's log or map beside a
+        # word that holds 'tar', as 'start'
         self.archive = re.findall(
-            '/.*sosreport-.*tar.*',
+            r'/\S*sosreport-\S*\.tar(?:\.[a-z0-9]+)*',
             self.cmd_output.stdout
         )
         if self.archive:
@@ -762,13 +769,20 @@ class BaseSoSReportTest(BaseSoSTest):
             raise Exception(f"Manifest for {plugin} not present")
         return self.manifest['components']['report']['plugins'][plugin]
 
-    def setup_isolated_cleaner_cache(self):
-        """Create an isolated mapping file in the test's tmpdir to ensure
-        each test run has its own cleaner_cache directory that doesn't
-        interfere with other test runs or the system's default cache.
+    def get_private_map(self):
+        """The private map of the run, which its output names.
 
-        This ensures cleaner_cache will be at {tmpdir}/cleaner_cache/
-        instead of /etc/sos/cleaner/cleaner_cache/
+        :rtype: ``dict``
+        """
+        map_file = re.findall('/.*sosreport-.*-private_map',
+                              self.cmd_output.stdout)[-1]
+        with open(map_file, encoding='utf-8') as f:
+            return json.load(f)
+
+    def setup_isolated_map_file(self):
+        """Point the run at an empty mapping file in the test's tmpdir, so
+        that every test starts from a fresh map and neither reads nor
+        updates /etc/sos/cleaner/default_mapping.
         """
         map_file = os.path.join(self.tmpdir, 'test_mapping')
         # Create empty mapping file
@@ -846,6 +860,8 @@ class StageOneReportTest(BaseSoSReportTest):
     def test_no_exceptions_during_execution(self):
         self.end_of_test_case = True
         self.assertSosLogNotContains('caught exception in plugin')
+        # a file the cleaner failed on, see sos.cleaner.exceptions
+        self.assertSosLogNotContains('an error in sos')
         self.assertFileGlobNotInArchive('sos_logs/*-plugin-errors.txt')
 
 

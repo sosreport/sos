@@ -18,14 +18,21 @@ class SoSKeywordParser(SoSCleanerParser):
     """
 
     name = 'Keyword Parser'
+    priority = 50
     map_file_key = 'keyword_map'
+    map_class = SoSKeywordMap
+    cleans_owner_names = True
+    whole_words = True
 
-    def __init__(self, config, workdir, skip_cleaning_files=[],
-                 strict_tokenisation=False, no_update=False):
-        self.mapping = SoSKeywordMap(
-            workdir, strict_tokenisation=strict_tokenisation,
-            no_update=no_update)
-        super().__init__(config, skip_cleaning_files, strict_tokenisation)
+    def _may_match(self, line):
+        """No line holds a match: the parser has no pattern."""
+        return False
 
-    def _parse_line(self, line):
-        return line, 0
+    def claim_line(self, claims):
+        """A map that holds no keyword, as in a run given none, has nothing
+        to replace in a line and no miss to note: the parser has no
+        pattern and no finders, and finds only the keywords the map holds.
+        """
+        if not self.mapping.dataset:
+            return 0
+        return super().claim_line(claims)

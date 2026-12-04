@@ -6,6 +6,7 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import glob
 import os
 import re
 import json
@@ -27,17 +28,21 @@ class ExistingArchiveCleanTest(StageTwoReportTest):
     sos_component = 'clean'
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
+
+    def _log_name(self):
+        """The obfuscation log, which is named as the archive is: for its
+        obfuscated name, not the one it was given"""
+        logs = glob.glob(os.path.join(self.tmpdir, '*-obfuscation.log'))
+        self.assertEqual(len(logs), 1, logs)
+        return logs[0]
 
     def test_obfuscation_log_created(self):
-        self.assertFileExists(
-            os.path.join(self.tmpdir, f'{ARCHIVE}-obfuscation.log')
-        )
+        self.assertFileExists(self._log_name())
+        self.assertNotIn('cleanertest', os.path.basename(self._log_name()))
 
     def test_archive_type_correct(self):
-        with open(os.path.join(
-                self.tmpdir,
-                f'{ARCHIVE}-obfuscation.log'), 'r', encoding='utf-8') as log:
+        with open(self._log_name(), 'r', encoding='utf-8') as log:
             for line in log:
                 if f"Loaded {ARCHIVE}" in line:
                     assert \
@@ -46,9 +51,7 @@ class ExistingArchiveCleanTest(StageTwoReportTest):
                     break
 
     def test_from_cmdline_logged(self):
-        with open(os.path.join(
-                self.tmpdir,
-                f'{ARCHIVE}-obfuscation.log'), 'r', encoding='utf-8') as log:
+        with open(self._log_name(), 'r', encoding='utf-8') as log:
             for line in log:
                 if 'From cmdline' in line:
                     assert \
@@ -57,16 +60,13 @@ class ExistingArchiveCleanTest(StageTwoReportTest):
                     break
 
     def test_extraction_completed_successfully(self):
-        with open(os.path.join(
-                self.tmpdir,
-                f'{ARCHIVE}-obfuscation.log'), 'r', encoding='utf-8') as log:
+        with open(self._log_name(), 'r', encoding='utf-8') as log:
             for line in log:
                 if 'Extracted path is' in line:
-                    path = line.split('Extracted path is')[-1].strip()
-                    assert \
-                        path.startswith(self.tmpdir), \
-                        (f"Extracted path appears wrong: {path} "
-                         f"(tmpdir: {self.tmpdir})")
+                    # by its base name alone, as the log may ship in a
+                    # collect's cleaned archive
+                    name = line.split('Extracted path is')[-1].strip()
+                    self.assertEqual(name, ARCHIVE, line)
                     return
             self.fail("Extracted path not logged")
 
@@ -97,8 +97,8 @@ class ExistingArchiveCleanTest(StageTwoReportTest):
         )[-1]
         with open(map_file, 'r', encoding='utf-8') as mf:
             map_json = json.load(mf)
-        for mapping in map_json:
-            for key, val in map_json[mapping].items():
+        for mapping, section in map_json['maps'].items():
+            for key, val in section['entries'].items():
                 assert key, f"Empty key found in {mapping}"
                 assert val, f"{mapping} mapping for '{key}' empty"
 
@@ -133,7 +133,7 @@ class ExistingArchiveCleanTmpTest(StageTwoReportTest):
     sos_component = 'clean'
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     def test_sys_tmp_not_obfuscated(self):
         """ Ensure that keywords avocado and ExistingArchiveCleanTmpTest

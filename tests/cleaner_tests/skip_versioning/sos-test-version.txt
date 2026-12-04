@@ -1,6 +1,8 @@
 This is a test file for skipping version files with the IP parser.
 
-No dotted-quad strings should be changed in this file.
+Dotted-quad strings are given no value in this file: those no other file
+holds are not changed, and one another file holds gets its value there.
 
 10.11.12.13
 6.0.0.1
+192.168.77.88

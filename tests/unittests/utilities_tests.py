@@ -5,6 +5,8 @@
 # version 2 of the GNU General Public License.
 #
 # See the LICENSE file in the source distribution for further information.
+import errno
+import gc
 import lzma
 import os.path
 import shutil
@@ -19,9 +21,11 @@ from unittest import mock
 # PYCOMPAT
 from io import StringIO
 
+from sos import utilities
 from sos.utilities import (grep, is_executable, sos_get_command_output,
                            find, tail, shell_out, tac_logs, StdinWriter,
-                           SoSTimeoutError, BlockXZFile)
+                           SoSTimeoutError, BlockXZFile, file_is_binary,
+                           magic_mod, ProgressBar, reader_gone)
 
 TEST_DIR = os.path.dirname(__file__)
 
@@ -120,6 +124,126 @@ class FindTest(unittest.TestCase):
     def test_not_in_pattern(self):
         leaves = find("leaf", TEST_DIR, path_pattern="tests/path")
         self.assertFalse(any(name.endswith("leaf") for name in leaves))
+
+
+@unittest.skipUnless(magic_mod, 'the magic module is not installed')
+class FileIsBinaryTest(unittest.TestCase):
+
+    def setUp(self):
+        garbage_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, garbage_dir)
+        self.files = {}
+        for name, data in (
+                ('notes.txt', b'relay to mx1.example.com\n'),
+                ('empty', b''),
+                ('garbage.bin', bytes(range(256)) * 16),
+                ('audit.log', b'type=USER_LOGIN msg=audit(1.0:2): \x1d'
+                              b'UID="root"\n'),
+                ('latin1.txt', 'caf\u00e9 cr\u00e8me\n'.encode('latin-1')),
+                ('bom.txt', '\ufeffword\n'.encode('utf-16')),
+                ('utf8.txt', 'caf\u00e9 cr\u00e8me\n'.encode('utf-8')),
+                ('notes.xz', lzma.compress(b'relay to mx1.example.com\n')),
+                ('crash_and_burn', b'\x7fELF\x02\x01\x01' + bytes(57))):
+            path = os.path.join(garbage_dir, name)
+            with open(path, 'wb') as dest:
+                dest.write(data)
+            self.files[name] = path
+
+    def test_libmagic_gives_what_detect_from_filename_does(self):
+        for name, path in self.files.items():
+            with self.subTest(name=name):
+                found = utilities.magic.detect_from_filename(path)
+                self.assertEqual(utilities._magic_mime(path),
+                                 (found.mime_type, found.encoding))
+
+    def test_the_encoding_and_the_type_say_whether_a_file_is_binary(self):
+        found = {name: file_is_binary(path)
+                 for name, path in self.files.items()}
+        self.assertEqual(found, {
+            'notes.txt': False, 'empty': False, 'garbage.bin': True,
+            'audit.log': False, 'latin1.txt': False, 'bom.txt': False,
+            'utf8.txt': False, 'notes.xz': True, 'crash_and_burn': True})
+        # what the type and the encoding together give
+        with mock.patch.object(utilities, '_magic_encoding',
+                               return_value=None):
+            self.assertEqual({name: file_is_binary(path)
+                              for name, path in self.files.items()}, found)
+
+    def test_a_file_libmagic_cannot_read_is_left_to_the_type_check(self):
+        gone = os.path.join(os.path.dirname(self.files['empty']), 'gone')
+        # the error text libmagic gives for the encoding names none
+        self.assertNotIn(utilities._magic_encoding(gone),
+                         utilities._TEXT_ENCODINGS)
+        with self.assertRaises(FileNotFoundError):
+            file_is_binary(gone)
+
+    def test_a_thread_opens_each_libmagic_handle_once(self):
+        # each opened again would keep its database in memory
+        def check():
+            for _ in range(3):
+                for name in ('notes.txt', 'garbage.bin'):
+                    file_is_binary(self.files[name])
+
+        with mock.patch.object(utilities.magic, 'open',
+                               wraps=utilities.magic.open) as opened:
+            thread = threading.Thread(target=check)
+            thread.start()
+            thread.join()
+        self.assertEqual(opened.call_count, 2)
+
+    def test_a_thread_s_libmagic_handles_are_closed_once_it_ends(self):
+        handles = []
+
+        def opened(_flags):
+            handles.append(mock.Mock(**{
+                'load.return_value': 0,
+                'file.return_value': 'text/plain; charset=us-ascii'}))
+            return handles[-1]
+
+        def check():
+            utilities._magic_mime(self.files['notes.txt'])
+
+        with mock.patch.object(utilities.magic, 'open', opened):
+            thread = threading.Thread(target=check)
+            thread.start()
+            thread.join()
+            del thread
+            gc.collect()
+        self.assertEqual(len(handles), 1)
+        handles[0].close.assert_called_once_with()
+
+
+class ProgressBarTest(unittest.TestCase):
+
+    def test_the_bar_stops_once_its_reader_is_gone(self):
+        gone = mock.Mock()
+        gone.write.side_effect = BrokenPipeError(32, 'Broken pipe')
+        progress = ProgressBar('Scanning ', 10)
+        with mock.patch('sys.stdout', gone):
+            progress.update(1)
+            progress.clear()
+            progress.finish()
+        self.assertEqual(gone.write.call_count, 1)
+
+    def test_a_stream_whose_reader_is_gone_goes_to_devnull(self):
+        # as a console piped to 'head' once it has read its lines
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        with open(write_end, 'w', encoding='utf-8') as console:
+            progress = ProgressBar('Scanning ', 10)
+            with mock.patch('sys.stdout', console):
+                progress.update(1)
+                progress.finish()
+            self.assertTrue(os.path.samestat(os.fstat(console.fileno()),
+                                             os.stat(os.devnull)))
+            # what a fork of this process writes at its exit, too
+            console.write('the plague\n')
+            console.flush()
+
+    def test_a_stream_with_no_descriptor_is_left_as_it_is(self):
+        for stream in (StringIO(), mock.Mock()):
+            with self.subTest(stream=type(stream).__name__):
+                self.assertFalse(reader_gone(stream))
 
 
 class TacTest(unittest.TestCase):
@@ -286,6 +410,25 @@ class BlockXZFileTest(unittest.TestCase):
             self.assertEqual(
                 BlockXZFile._read_number(b'x' + written + b'y', 1),
                 (value, 1 + len(written)))
+
+    @unittest.skipUnless(shutil.which('xz'), 'no xz command')
+    def test_the_error_that_stops_the_writing_is_the_one_raised(self):
+        if not os.path.exists('/dev/full'):
+            raise unittest.SkipTest('no /dev/full here')
+        # blocks written, and held by the file until it is closed, which
+        # then fails as a full disk fails it
+        with self.assertRaises(ValueError):
+            with BlockXZFile('/dev/full', 2) as out:
+                out.BLOCK = 1024
+                out.write(self.data[:20000])
+                raise ValueError('acid burn')
+        # a close of its own says why it failed
+        out = BlockXZFile('/dev/full', 2)
+        out.BLOCK = 1024
+        out.write(self.data[:20000])
+        with self.assertRaises(OSError) as err:
+            out.close()
+        self.assertEqual(err.exception.errno, errno.ENOSPC)
 
     @unittest.skipUnless(shutil.which('xz'), 'no xz command')
     def test_xz_command_reads_it_as_one_stream(self):

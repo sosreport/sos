@@ -6,6 +6,10 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
+import ipaddress
+import json
+import re
+
 from sos_tests import StageTwoReportTest
 
 MOCK_FILE = '/tmp/sos-test-ipv6.txt'
@@ -26,7 +30,7 @@ class IPv6Test(StageTwoReportTest):
     files = [('sos-test-ipv6.txt', MOCK_FILE)]
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     def test_valid_ipv6(self):
         self.assertFileCollected(MOCK_FILE)
@@ -42,3 +46,15 @@ class IPv6Test(StageTwoReportTest):
             MOCK_FILE,
             'BAD_IP=505f:505f:505f:505f:505f:505f:505f:505f'
         )
+
+    def test_ipv6_map_values_parse(self):
+        map_file = re.findall(
+            '/.*sosreport-.*-private_map', self.cmd_output.stdout
+        )[-1]
+        with open(map_file, 'r', encoding='utf-8') as mf:
+            section = json.load(mf)['maps']['ipv6_map']
+        self.assertTrue(section['entries'], 'no IPv6 entries were written')
+        for entry in section['entries'].values():
+            ipaddress.IPv6Interface(entry['obfuscated'])
+            for host in entry['hosts'].values():
+                ipaddress.IPv6Address(host)

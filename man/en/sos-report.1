@@ -288,6 +288,14 @@ Additional cleaning/masking options (such as \fB--domains\fR, \fB--keywords\fR,
 \fB--map-file\fR, \fB--usernames\fR, etc.) control the cleaning behavior. For
 documentation of all cleaning options, see \fBsos-clean(1)\fR.
 
+If the report cannot be obfuscated, for any reason, no report is packaged or
+uploaded and the command exits with status 4: a report that was asked for
+obfuscated is never written as it was collected. What was collected is kept in
+the temporary directory, which the error names, so that \fBsos clean\fR can be
+run on it once the cause is fixed. A report that is written with
+items left in it as collected is warned of, and the command exits with status 3.
+See EXIT STATUS in \fBsos-clean(1)\fR.
+
 .TP
 .B \-z, \--compression-type METHOD
 Override the default compression type specified by the active policy.

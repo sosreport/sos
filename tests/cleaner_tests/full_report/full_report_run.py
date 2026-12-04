@@ -29,7 +29,7 @@ class FullCleanTest(StageTwoReportTest):
     physical_or_vm_only = True
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
         # ensure that case-insensitive matching of FQDNs and shortnames work
         from systemd import journal
@@ -82,8 +82,8 @@ class FullCleanTest(StageTwoReportTest):
         )[-1]
         with open(map_file, 'r', encoding='utf-8') as mf:
             map_json = json.load(mf)
-        for mapping in map_json:
-            for key, val in map_json[mapping].items():
+        for mapping, section in map_json['maps'].items():
+            for key, val in section['entries'].items():
                 assert key, f"Empty key found in {mapping}"
                 assert val, f"{mapping} mapping for '{key}' empty"
 

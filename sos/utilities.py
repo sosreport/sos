@@ -61,9 +61,12 @@ recommended to install proper python3-magic package with the module.
 
 
 TIMEOUT_DEFAULT = 300
+# the names of the files file_is_certificate() reads
+CERTIFICATE_SUFFIXES = (".csr", ".crt", ".pem", ".key", ".cert", ".cer")
 
 __all__ = [
     'TIMEOUT_DEFAULT',
+    'CERTIFICATE_SUFFIXES',
     'ImporterHelper',
     'SoSTimeoutError',
     'TempFileUtil',
@@ -151,21 +154,121 @@ def file_is_certificate(fname):
     This is especially helpful for `sos clean`, which cannot obfuscate
     certificate files content and instead, by default, will keep them as is.
 
+    A file that holds a private key is a key whatever else it holds, in any
+    PEM form: PKCS#8 ("PRIVATE KEY"), encrypted, or named for its algorithm.
+
     :param fname:   The full path of the file to check
     :type fname:    ``str``
 
-    :returns:   The type of the certificate or ``None``
+    :returns:   The type of the certificate, 'certificatekey',
+                'certificate' or 'certificaterequest', or ``None``
     :rtype:     ``string`` or ``None``
     """
-    if fname[-4:] in [".csr", ".crt", ".pem"]:
-        with open(fname, 'r', encoding='utf-8') as f:
-            content = f.read()
-            if re.search(r'-----BEGIN CERTIFICATE-----', content):
-                return "certificate"
-            if re.search(r'-----BEGIN [A-Z]+ PRIVATE KEY-----', content):
-                return "certificatekey"
+    if not fname.endswith(CERTIFICATE_SUFFIXES):
         return None
+    # a stray byte must not hide a key
+    with open(fname, 'r', encoding='utf-8', errors='replace') as f:
+        content = f.read()
+    if re.search(r'-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----', content):
+        return "certificatekey"
+    if re.search(r'-----BEGIN (?:[A-Z0-9]+ )?CERTIFICATE-----', content):
+        return "certificate"
+    if re.search(r'-----BEGIN (?:NEW )?CERTIFICATE REQUEST-----', content):
+        return "certificaterequest"
     return None
+
+
+# libmagic's handles are not thread safe: one per thread, as magic keeps
+_magic_handles = threading.local()
+# the checks that give a file its type: libmagic takes a file's MIME
+# encoding from its bytes apart from them all, so with them turned off it
+# gives the same encoding in a small part of the time, see
+# _magic_encoding(). NO_CHECK_BUILTIN would turn off the encoding as well
+_TYPE_CHECKS = ('MAGIC_NO_CHECK_COMPRESS', 'MAGIC_NO_CHECK_TAR',
+                'MAGIC_NO_CHECK_SOFT', 'MAGIC_NO_CHECK_APPTYPE',
+                'MAGIC_NO_CHECK_ELF', 'MAGIC_NO_CHECK_TEXT',
+                'MAGIC_NO_CHECK_CDF', 'MAGIC_NO_CHECK_TOKENS')
+# the MIME encodings libmagic gives a file other than 'binary': a file
+# given one is no binary file whatever its type, see file_is_binary()
+_TEXT_ENCODINGS = frozenset(('us-ascii', 'utf-8', 'utf-7', 'utf-16le',
+                             'utf-16be', 'utf-32le', 'utf-32be',
+                             'iso-8859-1', 'unknown-8bit', 'ebcdic'))
+
+
+class _HeldMagic():
+    """A thread's libmagic handle, closed once the thread is gone and
+    this with it: the magic module's own handle is never closed but by
+    a call, and holds libmagic's database in memory until it is.
+    """
+
+    def __init__(self, handle):
+        self.handle = handle
+
+    def __del__(self):
+        try:
+            self.handle.close()
+        except Exception:  # pylint: disable=broad-except
+            pass
+
+
+def _magic_handle(kind, *flags):
+    """This thread's libmagic handle of ``kind``, opened with the magic
+    module's ``flags``, by name, the first time it is asked for.
+
+    :raises OSError: if libmagic cannot be opened or load its database
+    """
+    held = getattr(_magic_handles, kind, None)
+    if held is None:
+        bits = 0
+        for flag in flags:
+            bits |= getattr(magic, flag, 0)
+        handle = magic.open(bits)
+        if handle is None:
+            raise OSError('libmagic could not be opened')
+        if handle.load() == -1:
+            handle.close()
+            raise OSError('libmagic could not load its database')
+        held = _HeldMagic(handle)
+        setattr(_magic_handles, kind, held)
+    return held.handle
+
+
+def _magic_mime(fname):
+    """The MIME type and encoding libmagic gives ``fname``, as
+    ``magic.detect_from_filename()`` gives them, without the description
+    it also asks libmagic for: sos does not read it, and it takes as long
+    again. Both python3-file-magic and python-magic's compatible layer,
+    which sos needs for ``detect_from_filename()``, have ``open()``.
+
+    :param fname:   The full path of the file to check
+    :type fname:    ``str``
+
+    :returns:   The MIME type and the encoding
+    :rtype:     ``tuple``, ``(str, str)``
+    """
+    handle = _magic_handle('mime', 'MAGIC_MIME_TYPE', 'MAGIC_MIME_ENCODING')
+    mime_type, encoding = handle.file(fname).split('; ')
+    return mime_type, encoding.replace('charset=', '')
+
+
+def _magic_encoding(fname):
+    """The MIME encoding libmagic gives ``fname`` with none of the checks
+    for its type, see _TYPE_CHECKS: the encoding ``_magic_mime()`` gives,
+    in about a twentieth of the time. Where libmagic cannot say, as for a
+    file it cannot read, this is its error text, or None.
+
+    :param fname:   The full path of the file to check
+    :type fname:    ``str``
+
+    :rtype:     ``str``
+    """
+    try:
+        handle = _magic_handle('encoding', 'MAGIC_MIME_ENCODING',
+                               *_TYPE_CHECKS)
+        return handle.file(fname)
+    except Exception:  # pylint: disable=broad-except
+        # whatever fails here leaves the question to _magic_mime()
+        return None
 
 
 def file_is_binary(fname):
@@ -182,14 +285,18 @@ def file_is_binary(fname):
     """
     if magic_mod:
         try:
-            _ftup = magic.detect_from_filename(fname)
+            # most files are text, which their encoding says, and finding
+            # their type as well takes far longer
+            if _magic_encoding(fname) in _TEXT_ENCODINGS:
+                return False
+            mime_type, encoding = _magic_mime(fname)
             _mimes = ['text/', 'inode/']
             # since `magic` (as well as "file" cmd) treats audit logs as
             # binary files due to 0x1d separator, we need to explicitly mark
             # audit.log and audit.log.[1-9]* as non-binary
             return (
-                _ftup.encoding == 'binary' and not
-                any(_ftup.mime_type.startswith(_mt) for _mt in _mimes) and not
+                encoding == 'binary' and not
+                any(mime_type.startswith(_mt) for _mt in _mimes) and not
                 bool(re.search(r'audit\.log(?:\.[1-9]\d*)?$', fname))
             )
         except Exception:
@@ -731,6 +838,39 @@ class StdinWriter(threading.Thread):
                 self.error += str(exc)
 
 
+def reader_gone(stream):
+    """Send ``stream``, a console stream whose reader is gone, as that of
+    one piped to 'head' is once it has read its lines, to os.devnull, with
+    what it holds unwritten: every later write or flush of it, as the one
+    at exit, would fail, in this process and in those forked from it.
+
+    :returns:   Whether it was sent there
+    :rtype:     ``bool``
+    """
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return False
+    if not isinstance(fd, int):
+        return False
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return False
+    try:
+        os.dup2(devnull, fd)
+    except OSError:
+        return False
+    finally:
+        os.close(devnull)
+    try:
+        stream.flush()
+    except (OSError, ValueError):
+        # what is left goes to /dev/null, so a failed flush loses nothing
+        pass
+    return True
+
+
 class ProgressBar:
     """Displays a terminal progress bar that overwrites itself in place."""
 
@@ -746,6 +886,22 @@ class ProgressBar:
         # minus the size of prefix, suffix and surrounding "[]" brackets
         self.bar_width = max(5, min(40, cols - len(prefix) - suffix_width - 2))
         self._last_width = 0
+        self._stopped = False
+
+    def _write(self, text):
+        """Write ``text`` to stdout, where the bar stops once a write
+        fails, as one does when the reader of a pipe is gone: stdout then
+        goes to os.devnull, see ``reader_gone()``.
+        """
+        if self._stopped:
+            return
+        try:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+        except OSError as err:
+            self._stopped = True
+            if isinstance(err, BrokenPipeError):
+                reader_gone(sys.stdout)
 
     def update(self, done):
         filled = done * self.bar_width // self.total
@@ -754,14 +910,22 @@ class ProgressBar:
             f" {self.format_fn(done)} / {self.format_fn(self.total)}"
         )
         padding = ' ' * max(0, self._last_width - len(content))
-        sys.stdout.write(f"\r{content}{padding}")
+        self._write(f"\r{content}{padding}")
         self._last_width = len(content)
-        sys.stdout.flush()
 
-    def finish(self):
-        self.update(self.total)
-        sys.stdout.write('\n')
-        sys.stdout.flush()
+    def clear(self):
+        """Blank the bar's line so that something else can be written
+        there. The next update() draws the bar again.
+        """
+        self._write(f"\r{' ' * self._last_width}\r")
+        self._last_width = 0
+
+    def finish(self, done=None):
+        """Draw the bar a last time, full unless ``done`` says how far
+        the work got, and end its line.
+        """
+        self.update(self.total if done is None else done)
+        self._write('\n')
 
 
 class FakeReader():
@@ -1055,7 +1219,11 @@ class BlockXZFile():
         self._file = open(path, 'wb')
         self._preset = preset
         self._threads = max(threads, 1)
-        self._pool = ThreadPoolExecutor(max_workers=self._threads)
+        try:
+            self._pool = ThreadPoolExecutor(max_workers=self._threads)
+        except BaseException:
+            self._file.close()
+            raise
         # the blocks being compressed, in the order written
         self._pending = deque()
         # what tarfile's small writes leave until there is a chunk of it,
@@ -1081,7 +1249,7 @@ class BlockXZFile():
         else:
             # what failed is not to be hidden by an error from here, and
             # what is left is not worth compressing or waiting for
-            self._release(wait=False)
+            self._release(wait=False, failed=True)
 
     def tell(self):
         """How many bytes have been written, before compression"""
@@ -1209,14 +1377,27 @@ class BlockXZFile():
             while self._pending:
                 self._pump()
             self._end_stream()
-        finally:
-            self._release(wait=True)
+        except BaseException:
+            self._release(wait=True, failed=True)
+            raise
+        self._release(wait=True)
 
-    def _release(self, wait):
-        """Close the file as it is and take no more blocks"""
+    def _release(self, wait, failed=False):
+        """Close the file as it is and take no more blocks. Where what
+        came before ``failed``, closing the file, which writes what it
+        holds, may fail for the same cause, as a full disk: that error is
+        not raised in place of the first.
+        """
         self.closed = True
         self._pool.shutdown(wait=wait, cancel_futures=True)
-        self._file.close()
+        if not failed:
+            self._file.close()
+            return
+        try:
+            self._file.close()
+        except OSError:
+            # the error that ``failed`` stands for is raised instead
+            pass
 
 
 class SoSTimeoutError(OSError):

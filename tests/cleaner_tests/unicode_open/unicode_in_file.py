@@ -22,7 +22,7 @@ class UnicodeOpenTest(StageTwoReportTest):
     install_plugins = ['unicode_test']
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     def test_file_was_collected(self):
         self.assertFileCollected('/tmp/sos-test-unicode.txt')
