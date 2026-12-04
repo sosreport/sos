@@ -73,7 +73,8 @@ class RHELUploadTarget(UploadTarget):
             RHELAuth = DeviceAuthorizationClass(
                 self.client_identifier_url,
                 self.token_endpoint,
-                Path.home()
+                Path.home(),
+                proxies=self.get_proxy_list()
             )
         except Exception as e:
             if "end user denied" in str(e):
@@ -174,7 +175,8 @@ class RHELUploadTarget(UploadTarget):
                 abort_url,
                 headers=self._get_upload_https_auth(),
                 params=abort_data,
-                timeout=TIMEOUT_DEFAULT)
+                timeout=TIMEOUT_DEFAULT,
+                proxies=self.get_proxy_list())
             resp_text = (response_abort.text[:200]
                          if response_abort.text else '')
             self.ui_log.debug(
@@ -209,7 +211,8 @@ class RHELUploadTarget(UploadTarget):
                 complete_url,
                 headers=self._get_upload_https_auth(),
                 json=complete_data,
-                timeout=TIMEOUT_DEFAULT)
+                timeout=TIMEOUT_DEFAULT,
+                proxies=self.get_proxy_list())
             if response_complete.status_code == 200:
                 self.ui_log.info("Upload completed successfully.")
                 return response_complete
@@ -271,7 +274,8 @@ class RHELUploadTarget(UploadTarget):
                 upload_url,
                 headers=headers,
                 json=data,
-                timeout=TIMEOUT_DEFAULT)
+                timeout=TIMEOUT_DEFAULT,
+                proxies=self.get_proxy_list())
             self.ui_log.debug("Upload session response: "
                               f"{response.status_code}")
             status_code = response.status_code
@@ -345,7 +349,8 @@ class RHELUploadTarget(UploadTarget):
                                       data=chunk_data,
                                       headers={'Content-Type':
                                                'application/octet-stream'},
-                                      timeout=chunk_timeout)
+                                      timeout=chunk_timeout,
+                                      proxies=self.get_proxy_list())
                 if result.status_code == 200:
                     etag = result.headers.get("ETag", '').strip('"')
                     if not etag:
@@ -672,7 +677,8 @@ class RHELUploadTarget(UploadTarget):
                                         headers={'Content-Type':
                                                  'application/octet-stream'},
                                         verify=verify,
-                                        timeout=upload_timeout)
+                                        timeout=upload_timeout,
+                                        proxies=self.get_proxy_list())
             except requests.exceptions.RequestException as e:
                 self.ui_log.error(
                     f"Simple upload failed with error: {e}")
@@ -697,7 +703,8 @@ class RHELUploadTarget(UploadTarget):
         RHELAuth = DeviceAuthorizationClass(
                 self.client_identifier_url,
                 self.token_endpoint,
-                Path.home()
+                Path.home(),
+                proxies=self.get_proxy_list()
             )
         self._device_token = RHELAuth.get_access_token()
         self.ui_log.info("Device authorized correctly. Uploading file to "
@@ -777,7 +784,8 @@ class RHELUploadTarget(UploadTarget):
                 RHELAuth = DeviceAuthorizationClass(
                     self.client_identifier_url,
                     self.token_endpoint,
-                    Path.home()
+                    Path.home(),
+                    proxies=self.get_proxy_list()
                 )
             except Exception as e:
                 # We end up here if the user cancels the device
@@ -797,7 +805,8 @@ class RHELUploadTarget(UploadTarget):
         ret = None
         if self._device_token:
             headers = self._get_upload_https_auth()
-            ret = requests.post(url, headers=headers, timeout=10)
+            ret = requests.post(url, headers=headers, timeout=10,
+                                proxies=self.get_proxy_list())
             if ret.status_code == 200:
                 # credentials are valid
                 _user = json.loads(ret.text)['username']
@@ -814,7 +823,8 @@ class RHELUploadTarget(UploadTarget):
                 )
         else:
             adata = {"isAnonymous": True}
-            anon = requests.post(url, data=json.dumps(adata), timeout=10)
+            anon = requests.post(url, data=json.dumps(adata), timeout=10,
+                                 proxies=self.get_proxy_list())
             if anon.status_code == 200:
                 resp = json.loads(anon.text)
                 _user = resp['username']

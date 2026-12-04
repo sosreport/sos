@@ -32,9 +32,11 @@ class DeviceAuthorizationClass:
     Device Authorization Class
     """
 
-    def __init__(self, client_identifier_url, token_endpoint, token_dir):
+    def __init__(self, client_identifier_url, token_endpoint, token_dir,
+                 proxies=None):
 
         self._access_token = None
+        self.proxies = proxies
         self._access_expires_at = None
         self.__device_code = None
         self._token_dir = f"{token_dir}/"
@@ -160,7 +162,8 @@ class DeviceAuthorizationClass:
                 self.client_identifier_url,
                 data=data,
                 headers=headers,
-                timeout=TIMEOUT_DEFAULT)
+                timeout=TIMEOUT_DEFAULT,
+                proxies=self.proxies)
             res.raise_for_status()
             response = res.json()
             self._user_code = response.get("user_code")
@@ -193,7 +196,8 @@ class DeviceAuthorizationClass:
             try:
                 check_auth_completion = requests.post(self.token_endpoint,
                                                       data=token_data,
-                                                      timeout=TIMEOUT_DEFAULT)
+                                                      timeout=TIMEOUT_DEFAULT,
+                                                      proxies=self.proxies)
 
                 status_code = check_auth_completion.status_code
 
@@ -285,7 +289,8 @@ class DeviceAuthorizationClass:
 
         refresh_token_res = requests.post(self.token_endpoint,
                                           data=refresh_token_data,
-                                          timeout=TIMEOUT_DEFAULT)
+                                          timeout=TIMEOUT_DEFAULT,
+                                          proxies=self.proxies)
         try:
             refresh_token_res_json = refresh_token_res.json()
         except ValueError:
