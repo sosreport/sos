@@ -43,6 +43,11 @@ UPLOAD_ARG_DEFAULTS = {
     'upload_threads': 4,
     'upload_url': None,
     'upload_user': None,
+    'proxy_host': None,
+    'proxy_port': None,
+    'proxy_user': None,
+    'proxy_password': None,
+    'proxy_protocol': 'http',
 }
 
 RH_ATTACHMENTS_URL = (
@@ -611,7 +616,8 @@ class UT14PreauthorizeTests(unittest.TestCase):
         device_auth.assert_called_once_with(
             RHELUploadTarget.client_identifier_url,
             RHELUploadTarget.token_endpoint,
-            Path.home())
+            Path.home(),
+            proxies=None)
 
     def test_redhat_target_requires_requests(self):
         target = make_target(RHELUploadTarget)

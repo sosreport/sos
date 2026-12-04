@@ -11,8 +11,12 @@
 import os
 import re
 import logging
+import shlex
+import subprocess
+import sys
 
 from getpass import getpass
+from urllib.parse import quote
 from sos import _sos as _
 from sos.utilities import is_executable, TIMEOUT_DEFAULT
 
@@ -27,6 +31,85 @@ try:
     BOTO3_LOADED = True
 except ImportError:
     BOTO3_LOADED = False
+
+
+def check_netcat_syntax(proxy_host, proxy_port, proxy_user=None,
+                        proxy_password=None, nc_executable='nc'):
+    """
+    Build an ssh ``ProxyCommand`` that tunnels an SFTP connection through
+    an HTTP proxy (via HTTP CONNECT) using the local netcat executable.
+
+    There are two common netcat implementations with incompatible proxy
+    options, so we have to determine which one is installed:
+
+    - Ncat (nmap-ncat, the default ``nc`` on RHEL/Fedora):
+      ``nc --proxy-type http --proxy HOST:PORT [--proxy-auth USER:PASS]``
+    - OpenBSD netcat (the default ``nc`` on Debian/Ubuntu):
+      ``nc -X connect -x HOST:PORT [-P USER]``
+
+    OpenBSD netcat only accepts a proxy username and reads the password
+    interactively from the tty, so authenticated proxies with a password
+    require Ncat.
+
+    Without this detection, the SFTP proxy would only work with one of
+    the two netcat implementations.
+
+    Args:
+        proxy_host (str): The host of the proxy server
+        proxy_port (str): The port to use for the proxy server
+        proxy_user (str): The user to use to access the proxy server
+        proxy_password (str): The password for authenticating the proxy user
+        nc_executable (str): The name of the netcat command (default is 'nc')
+
+    Returns:
+        tuple: (syntax_string, is_successful)
+               - syntax_string: The ProxyCommand to use on success, or a
+                 message describing the problem on failure
+               - is_successful: Boolean indicating if a usable ProxyCommand
+                 was found
+    """
+
+    def _quote(value):
+        # ssh runs ProxyCommand through a shell after expanding '%' tokens,
+        # so quote for the shell and escape literal '%' characters
+        return shlex.quote(str(value)).replace('%', '%%')
+
+    def _help_output(*args):
+        try:
+            result = subprocess.run([nc_executable, *args],
+                                    capture_output=True, timeout=5,
+                                    check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return ''
+        return (result.stdout + result.stderr).decode('utf-8', 'replace')
+
+    proxy = _quote(f"{proxy_host}:{proxy_port}")
+
+    # --- 1. Ncat (nmap) ---
+    if 'Ncat' in _help_output('--version'):
+        cmd = f"{nc_executable} --proxy-type http --proxy {proxy}"
+        if proxy_user:
+            auth = f"{proxy_user}:{proxy_password or ''}"
+            cmd += f" --proxy-auth {_quote(auth)}"
+        return (f"{cmd} %h %p", True)
+
+    # --- 2. OpenBSD netcat ---
+    usage = _help_output('-h')
+    if '-X' in usage and 'proxy' in usage.lower():
+        if proxy_password:
+            return (f"'{nc_executable}' (OpenBSD netcat) cannot use a proxy "
+                    "password non-interactively. Please install ncat "
+                    "(nmap-ncat) to use an authenticated proxy for SFTP "
+                    "uploads.", False)
+        cmd = f"{nc_executable} -X connect -x {proxy}"
+        if proxy_user:
+            cmd += f" -P {_quote(proxy_user)}"
+        return (f"{cmd} %h %p", True)
+
+    # --- 3. No usable netcat found ---
+    return (f"No supported netcat found as '{nc_executable}'. Please "
+            "install ncat (nmap-ncat) to upload via SFTP through a proxy.",
+            False)
 
 
 class UploadTarget():
@@ -72,6 +155,12 @@ class UploadTarget():
     upload_s3_region = None
     upload_s3_object_prefix = None
     upload_target = None
+    proxy_host = None
+    proxy_port = None
+    proxy_user = None
+    proxy_password = None
+    proxy_protocol = 'http'
+    proxy_list = None
 
     arg_defaults = {
         'upload_file': '',
@@ -93,6 +182,11 @@ class UploadTarget():
         'upload_s3_object_prefix': None,
         'upload_target': None,
         'upload_threads': 4,
+        'proxy_host': None,
+        'proxy_port': None,
+        'proxy_user': None,
+        'proxy_password': None,
+        'proxy_protocol': 'http'
     }
 
     def __init__(self, parser=None, args=None, cmdline=None):
@@ -190,6 +284,7 @@ class UploadTarget():
                 self.prompt_for_upload_s3_access_key()
                 self.prompt_for_upload_s3_secret_key()
             self.ui_log.info('')
+        self.configure_proxy(cmdline_opts)
 
     def prompt_for_upload_s3_access_key(self):
         """Should be overridden by targets to determine if an access key needs
@@ -510,8 +605,22 @@ class UploadTarget():
 
         # need to strip the protocol prefix here
         sftp_url = self.get_upload_url().replace('sftp://', '')
-        sftp_cmd = f"sftp -oStrictHostKeyChecking=no {user}@{sftp_url}"
-        ret = pexpect.spawn(sftp_cmd, encoding='utf-8')
+        sftp_args = ['-oStrictHostKeyChecking=no']
+        if self.get_proxy_list():
+            if self.get_proxy_protocol() != 'http':
+                raise Exception("SFTP uploads through a proxy use HTTP "
+                                "CONNECT and require --proxy-protocol "
+                                "http.")
+            proxy_cmd, success = check_netcat_syntax(
+                self.get_proxy_host(),
+                self.get_proxy_port(),
+                self.get_proxy_user(),
+                self.get_proxy_password())
+            if not success:
+                raise Exception(proxy_cmd)
+            sftp_args.insert(0, f"-oProxyCommand={proxy_cmd}")
+        sftp_args.append(f"{user}@{sftp_url}")
+        ret = pexpect.spawn('sftp', args=sftp_args, encoding='utf-8')
 
         sftp_expects = [
             'sftp>',
@@ -631,7 +740,8 @@ class UploadTarget():
         """
         return requests.put(self.get_upload_url(), data=archive,
                             auth=self.get_upload_https_auth(),
-                            verify=verify, timeout=TIMEOUT_DEFAULT)
+                            verify=verify, timeout=TIMEOUT_DEFAULT,
+                            proxies=self.get_proxy_list())
 
     def _get_upload_headers(self):
         """Define any needed headers to be passed with the POST request here
@@ -651,7 +761,8 @@ class UploadTarget():
         }
         return requests.post(self.get_upload_url(), files=files,
                              auth=self.get_upload_https_auth(),
-                             verify=verify, timeout=TIMEOUT_DEFAULT)
+                             verify=verify, timeout=TIMEOUT_DEFAULT,
+                             proxies=self.get_proxy_list())
 
     def upload_https(self):
         """Attempts to upload the archive to an HTTPS location.
@@ -818,5 +929,156 @@ class UploadTarget():
             return True
         except Exception as e:
             raise Exception(f"Failed to upload to S3: {str(e)}") from e
+
+    def configure_proxy(self, cmdline_opts):
+        """Read the proxy options from the command line options and, if a
+        proxy host was given, build the proxy list used for uploads.
+
+        This is separate from pre_work() so that flows that do not run
+        pre_work(), such as --preauth, can still use the proxy.
+
+        :param cmdline_opts: The options of the calling sos component
+        :type cmdline_opts: ``SoSOptions``
+        """
+        # Not every component that hooks into sos upload (e.g. sos collect)
+        # defines the proxy options, so don't assume they are present
+        self.proxy_protocol = getattr(cmdline_opts, 'proxy_protocol',
+                                      None) or 'http'
+        self.proxy_host = getattr(cmdline_opts, 'proxy_host', None)
+        self.proxy_port = getattr(cmdline_opts, 'proxy_port', None)
+        self.proxy_user = getattr(cmdline_opts, 'proxy_user', None)
+        self.proxy_password = getattr(cmdline_opts, 'proxy_password', None)
+        self.proxy_list = None
+        if self.get_proxy_host():
+            self.generate_proxy_list(
+                use_prompts=not (getattr(cmdline_opts, 'batch', False) or
+                                 getattr(cmdline_opts, 'quiet', False)))
+
+    def get_proxy_protocol(self):
+        """Helper function to return the proxy protocol
+
+        :returns: The protocol (http/https) used to connect to the proxy
+        :rtype: ``str``
+        """
+        return self.proxy_protocol
+
+    def get_proxy_host(self):
+        """Helper function to return the proxy host
+
+        :returns: The proxy host to use for upload
+        :rtype: ``str``
+        """
+        return self.proxy_host
+
+    def get_proxy_port(self):
+        """Helper function to return the proxy port
+
+        :returns: The proxy port to use for upload
+        :rtype: ``str``
+        """
+        return self.proxy_port
+
+    def get_proxy_user(self):
+        """Helper function to return the proxy user
+
+        :returns: The proxy user to use for upload
+        :rtype: ``str``
+        """
+        return self.proxy_user
+
+    def get_proxy_password(self):
+        """Helper function to return the proxy password
+
+        :returns: The proxy password to use for upload
+        :rtype: ``str``
+        """
+        return self.proxy_password
+
+    def prompt_for_proxy_user(self):
+        """Should be overridden by targets to determine if a proxy user
+        needs to be provided or not
+        """
+        if not self.get_proxy_user():
+            msg = (f"Please provide a proxy user (if required) for proxy "
+                   f"{self.get_proxy_host()}: ")
+            self.proxy_user = input(_(msg)) or None
+
+    def prompt_for_proxy_password(self):
+        """Should be overridden by targets to determine if a proxy password
+        needs to be provided for upload or not
+        """
+        if not self.get_proxy_password():
+            msg = ("Please provide the proxy password for "
+                   f"{self.get_proxy_user()}: ")
+            self.proxy_password = getpass(msg) or None
+
+    def get_proxy_list(self):
+        """Return the proxies mapping to pass to ``requests``
+
+        :returns: A dict of proxies keyed by scheme, or None if no proxy
+                  is configured
+        :rtype: ``dict`` or ``None``
+        """
+        return self.proxy_list
+
+    def generate_proxy_list(self, use_prompts):
+        """Build the proxies mapping (one entry per URL scheme) used by the
+        ``requests`` calls when uploading, prompting for proxy credentials
+        if needed and allowed.
+
+        :param use_prompts: Whether the user may be prompted for credentials
+        :type use_prompts: ``bool``
+
+        :returns: The proxies mapping, or None if the proxy cannot be used
+        :rtype: ``dict`` or ``None``
+        """
+        if self.proxy_list:
+            return self.proxy_list
+
+        if not (self.get_proxy_host() and self.get_proxy_port()):
+            self.ui_log.error(
+                "Both proxy host and proxy port must be specified."
+                " Proxy server will be ignored."
+            )
+            return None
+
+        # Batch or Quiet runs should not prompt for user/pass
+        if use_prompts:
+            self.prompt_for_proxy_user()
+            if self.get_proxy_user():
+                self.prompt_for_proxy_password()
+            if self.get_proxy_user() and not self.get_proxy_password():
+                answer = input(_("Warning! You have entered a proxy user "
+                                 "without an accompanying password. It is "
+                                 "highly recommended to avoid this usage. "
+                                 "Do you wish to proceed? (y/N) "))
+                if answer.strip().upper() != "Y":
+                    sys.exit(1)
+        elif self.get_proxy_user() and not self.get_proxy_password():
+            self.ui_log.warning(
+                "A proxy user was specified without a proxy password."
+                " Proxy authentication will be attempted without a"
+                " password."
+            )
+
+        if self.get_proxy_password() and not self.get_proxy_user():
+            self.ui_log.info("Proxy password entered without proxy user."
+                             " Proxy password will be ignored.")
+            self.proxy_password = None
+
+        # Credentials must be URL-encoded, as they may contain characters
+        # such as '@', ':' or '/' that are meaningful in a URL
+        proxy_creds = ""
+        if self.get_proxy_user():
+            proxy_creds = quote(self.get_proxy_user(), safe='')
+            if self.get_proxy_password():
+                proxy_creds += f":{quote(self.get_proxy_password(), safe='')}"
+            proxy_creds += "@"
+
+        proxy = (f"{self.get_proxy_protocol()}://{proxy_creds}"
+                 f"{self.get_proxy_host()}:{self.get_proxy_port()}")
+        self.proxy_list = {'http': proxy, 'https': proxy}
+        return self.proxy_list
+
 
 # vim: set et ts=4 sw=4 :
