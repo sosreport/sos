@@ -11,6 +11,7 @@ import tempfile
 import shutil
 import random
 
+from datetime import datetime
 from io import StringIO
 from string import ascii_lowercase
 from unittest.mock import patch
@@ -122,6 +123,7 @@ class MockOptions:
     dry_run = False
     since = None
     log_size = 25
+    arg_defaults = {'log_size': 25}
     allow_system_changes = False
     no_postproc = False
     skip_files = []
@@ -447,6 +449,30 @@ class AddCopySpecTests(unittest.TestCase):
             'tests/unittests/test.txt',
         ], 1)
         self.assertEqual(len(self.mp.copy_paths), 2)
+
+    def _collect_with_since(self, default, log_size, sizelimit=None):
+        opts = self.mp.commons['cmdlineopts']
+        opts.since = datetime(2000, 1, 1)
+        opts.arg_defaults = {'log_size': default}
+        opts.log_size = log_size
+        self.mp.sysroot = '/'
+        fn = create_file(2)
+        self.addCleanup(os.unlink, fn)
+        self.mp.add_copy_spec(fn, sizelimit)
+        return fn
+
+    def test_since_lifts_default_log_size(self):
+        fn = self._collect_with_since(default=1, log_size=1)
+        self.assertEqual(self.mp.copy_paths, {fn})
+        self.assertEqual(self.mp._tail_files_list, [])
+
+    def test_since_keeps_changed_log_size(self):
+        fn = self._collect_with_since(default=25, log_size=1)
+        self.assertEqual(self.mp._tail_files_list[0][0], fn)
+
+    def test_since_keeps_plugin_sizelimit(self):
+        fn = self._collect_with_since(default=25, log_size=25, sizelimit=1)
+        self.assertEqual(self.mp._tail_files_list[0][0], fn)
 
     def _make_sibling_dirs(self, tmpdir):
         files = set()
