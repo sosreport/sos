@@ -210,7 +210,8 @@ causes sos to capture the last X amount of the file or command output collected.
 
 By default, this is set to 25 MiB and applies to all files and command output collected
 with the exception of journal collections, which are limited by the \fB--journal-size\fR
-option instead.
+option instead. When \fB--since\fR is used and this option is left at its default,
+the limit is not applied to file collections.
 
 Setting this value to 0 removes all size limitations, and any files or commands
 collected will be collected in their entirety, which may drastically increase the
@@ -245,6 +246,12 @@ archive is any file not found in /etc, that has either a numeric or a
 compression-type file extension for example ".zip". ".1", ".gz" etc.).
 This also affects \--all-logs. The date string will be padded with zeros
 if HHMMSS is not specified.
+
+Unless \fB--log-size\fR is set to a non-default value, \--since also removes
+the \fB--log-size\fR limit from file collections, so that logs newer than this
+date are collected in their entirety. Command output and journals keep their
+size limits. This may drastically increase the size of the final sos report
+tarball.
 .TP
 .B \--skip-commands COMMANDS
 A comma delimited list of commands to skip execution of, but still allowing the
