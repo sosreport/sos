@@ -1,11 +1,21 @@
 name: PR Triage
 
-# pull_request_target is needed so that PRs from forks can be labeled. It
-# runs the workflow and checkout from the default branch with a write token,
-# so code from the pull request must never be checked out or run here.
+# Labels new pull requests from a schedule rather than pull_request_target, so
+# that opening a PR from a fork does not start a job holding a write token.
+# Code from a pull request must never be checked out or run here.
 on:
-  pull_request_target:
-    types: [opened, reopened, ready_for_review]
+  schedule:
+    - cron: '3,13,23,33,43,53 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Only report what would be changed'
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 # Only used when the sos-bot app is not configured, e.g. on forks
 permissions:
@@ -36,4 +46,10 @@ jobs:
       - name: Apply labels
         env:
           GITHUB_TOKEN: ${{ steps.sos-bot.outputs.token || github.token }}
-        run: python3 .github/scripts/sos_bot.py triage
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            python3 .github/scripts/sos_bot.py --dry-run triage
+          else
+            python3 .github/scripts/sos_bot.py triage
+          fi
