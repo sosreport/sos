@@ -60,7 +60,7 @@ underscores:
 
 
            limit = self.get_option("log_size")
-           self.add_copy_spec_limit("/var/log/foo.log", sizelimit=limit)
+           self.add_copy_spec("/var/log/foo.log", sizelimit=limit)
            if self.get_option("all_logs"):
                self.add_copy_spec("/var/log/foo.log*")
 
@@ -76,7 +76,7 @@ See the existing plugins for more examples of plugin options in use:
        if self.get_option("rpmva"):
            self.add_cmd_output("rpm -Va", root_symlink = "rpm-Va", timeout = 3600)
        else:
-           pkgs_by_regex = self.policy().package_manager.all_pkgs_by_name_regex
+           pkgs_by_regex = self.policy.package_manager.all_pkgs_by_name_regex
            verify_list = map(pkgs_by_regex, self.verify_list)
            verify_pkgs = ""
            for pkg_list in verify_list:
