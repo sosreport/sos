@@ -76,7 +76,7 @@ class Opensvc(Plugin, IndependentPlugin):
         else:
             header = None
             cmd = f"om {kind} ls --color=no"
-        res = self.collect_cmd_output(cmd, suggest_filename=f"{kind}-ls")
+        res = self.collect_cmd_output(cmd)
         if res['status'] != 0:
             return []
         objs = []
@@ -87,25 +87,9 @@ class Opensvc(Plugin, IndependentPlugin):
             objs.append(line)
         return objs
 
-    @staticmethod
-    def split_object_path(path, kind):
-        """ Split an object path [[<ns>/]<kind>/]<name> into its
-        namespace, kind and name """
-        parts = path.split('/')
-        name = parts[-1]
-        kind = parts[-2] if len(parts) > 1 else kind
-        namespace = parts[-3] if len(parts) > 2 else "root"
-        return namespace, kind, name
-
     def add_object_cmd(self, kind, obj, cmd, suffix):
-        """ Run an om command on an object, saved as
-        <kind>_<suffix>/<ns>/<kind>/<name>-<suffix> """
-        namespace, obj_kind, name = self.split_object_path(obj, kind)
-        self.add_cmd_output(
-            f"om {obj} {cmd}",
-            suggest_filename=f"{name}-{suffix}",
-            subdir=f"{kind}_{suffix}/{namespace}/{obj_kind}"
-        )
+        """ Run an om command on an object, saved in <kind>_<suffix>/ """
+        self.add_cmd_output(f"om {obj} {cmd}", subdir=f"{kind}_{suffix}")
 
     def get_status(self, kind, om_version):
         """ Get the status of the objects of the given kind """
@@ -127,8 +111,7 @@ class Opensvc(Plugin, IndependentPlugin):
             "/var/lib/opensvc/*.stack*",
             "/var/lib/opensvc/cni/net.d/*.conf",
         ])
-        self.add_dir_listing("/dev/shm/opensvc", recursive=True,
-                             suggest_filename="ls-dev-shm-opensvc")
+        self.add_dir_listing("/dev/shm/opensvc", recursive=True)
 
         def supported(min_rc):
             return min_rc is None or rc is None or rc >= min_rc
@@ -180,24 +163,16 @@ class Opensvc(Plugin, IndependentPlugin):
                 self._log_debug(f"om {cmd} needs v3.0.0-rc{min_rc}, "
                                 f"skipped")
                 continue
-            name = cmd.replace('** ', '').replace(' ', '-')
             if cmd in crash_override and not supported(33):
                 cmd = crash_override[cmd]
             if not fmts:
-                self.add_cmd_output(f"om {cmd} --color=no",
-                                    suggest_filename=name)
+                self.add_cmd_output(f"om {cmd} --color=no")
             for fmt in fmts:
-                self.add_cmd_output(
-                    f"om {cmd} --color=no --output {fmt}",
-                    suggest_filename=name if fmt == "auto" else f"{name}.{fmt}"
-                )
+                self.add_cmd_output(f"om {cmd} --color=no --output {fmt}")
 
         if supported(33):
             for cmd in ("node config show", "ccfg config show"):
-                self.add_cmd_output(
-                    f"om {cmd} --color=no --redact-secrets",
-                    suggest_filename=cmd.replace(' ', '-')
-                )
+                self.add_cmd_output(f"om {cmd} --color=no --redact-secrets")
             self.get_config_v3("sec")
             self.get_config_v3("usr")
         else:
@@ -209,16 +184,15 @@ class Opensvc(Plugin, IndependentPlugin):
     def setup_v2(self):
         self.add_journal(units="opensvc-agent")
         cmds = [
-            ("pool status --verbose", "pool-status"),
-            ("net status --verbose", "net-status"),
-            ("mon", "mon"),
-            ("daemon dns dump", "daemon-dns-dump"),
-            ("daemon relay status", "daemon-relay-status"),
-            ("daemon status --format flat_json", "daemon-status"),
+            "pool status --verbose",
+            "net status --verbose",
+            "mon",
+            "daemon dns dump",
+            "daemon relay status",
+            "daemon status --format flat_json",
         ]
-        for cmd, name in cmds:
-            self.add_cmd_output(f"om {cmd} --color=no",
-                                suggest_filename=name)
+        for cmd in cmds:
+            self.add_cmd_output(f"om {cmd} --color=no")
 
     def setup(self):
         # these configs hold secrets. A glob must match the files, not
@@ -251,8 +225,7 @@ class Opensvc(Plugin, IndependentPlugin):
             "/var/lib/opensvc/svc/*",
             "/var/lib/opensvc/vol/*",
         ])
-        self.add_dir_listing('/var/lib/opensvc', recursive=True,
-                             suggest_filename="ls-var-lib-opensvc")
+        self.add_dir_listing('/var/lib/opensvc', recursive=True)
 
         om_version, rc = self.get_om_version()
         if om_version == 3:
