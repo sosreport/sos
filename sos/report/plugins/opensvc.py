@@ -19,7 +19,7 @@ class Opensvc(Plugin, IndependentPlugin):
     networks and the scheduled tasks.
 
     Both the v2 agent and the v3 server are supported. The version is
-    detected from /usr/bin/om, an ELF binary for v3 and a script for v2.
+    read from 'om node --version', which both of them implement.
     With v3, commands that the installed release does not support are
     skipped.
 
@@ -37,35 +37,34 @@ class Opensvc(Plugin, IndependentPlugin):
     profiles = ('cluster', 'services', 'system')
     packages = ('opensvc', 'opensvc-server')
 
-    def detect_om_version(self):
-        """ Detect om version: ELF binary => v3, script => v2 """
-        om_path = self.path_join("/usr/bin/om")
-        try:
-            with open(om_path, 'rb') as om_file:
-                magic = om_file.read(4)
-        except OSError as error:
-            self._log_debug(f"Error while reading {om_path}: {error}")
-            return None
-        if magic == b'\x7fELF':
-            return 3
-        if magic.startswith(b'#!'):
-            return 2
-        self._log_debug(f"Unable to detect om version from {om_path}")
-        return None
+    def get_om_version(self):
+        """ Return the om major version and the v3.0.0 release candidate
+        number, from 'om node --version', which both agents support:
 
-    def get_v3_rc(self):
-        """ Return the v3 release candidate number, 0 for alpha and beta
-        releases, None for a final release or an unparsable version """
-        res = self.collect_cmd_output("om --version",
-                                      suggest_filename="version")
+            om node version 2.1-2090                   => (2, None)
+            om node version v3.0.0-rc76-0-g8630ef605   => (3, 76)
+            om node version v3.0.0-beta3               => (3, 0)
+            om node version v3.0.0                     => (3, None)
+
+        The rc is 0 for the alpha and beta releases, and None for a final
+        or later release. (None, None) if the version can not be read.
+        """
+        res = self.collect_cmd_output("om node --version")
         if res['status'] != 0:
-            return None
-        if re.search(r"3\.0\.0-(alpha|beta)", res['output']):
-            return 0
-        match = re.search(r"3\.0\.0-rc(\d+)", res['output'])
-        if match:
-            return int(match.group(1))
-        return None
+            return None, None
+        match = re.search(r"version v?(\d+)\.", res['output'])
+        if not match:
+            self._log_debug(f"Unable to parse om version: {res['output']}")
+            return None, None
+        major = int(match.group(1))
+        rc = None
+        if re.search(r"v?3\.0\.0-(alpha|beta)", res['output']):
+            rc = 0
+        else:
+            match = re.search(r"v?3\.0\.0-rc(\d+)", res['output'])
+            if match:
+                rc = int(match.group(1))
+        return major, rc
 
     def list_objects(self, kind, om_version):
         """ Return the names of the objects of the given kind """
@@ -122,7 +121,7 @@ class Opensvc(Plugin, IndependentPlugin):
                 kind, obj, "config show --color=no --redact-secrets", "config"
             )
 
-    def setup_v3(self):
+    def setup_v3(self, rc):
         self.add_journal(units="opensvc-server")
         self.add_copy_spec([
             "/var/lib/opensvc/*.stack*",
@@ -130,8 +129,6 @@ class Opensvc(Plugin, IndependentPlugin):
         ])
         self.add_dir_listing("/dev/shm/opensvc", recursive=True,
                              suggest_filename="ls-dev-shm-opensvc")
-
-        rc = self.get_v3_rc()
 
         def supported(min_rc):
             return min_rc is None or rc is None or rc >= min_rc
@@ -257,9 +254,9 @@ class Opensvc(Plugin, IndependentPlugin):
         self.add_dir_listing('/var/lib/opensvc', recursive=True,
                              suggest_filename="ls-var-lib-opensvc")
 
-        om_version = self.detect_om_version()
+        om_version, rc = self.get_om_version()
         if om_version == 3:
-            self.setup_v3()
+            self.setup_v3(rc)
         elif om_version == 2:
             self.setup_v2()
 
