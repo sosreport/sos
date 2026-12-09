@@ -65,6 +65,10 @@ class CharmedZooKeeper(Plugin, UbuntuPlugin):
 
         all_logs = self.get_option("all_logs")
         since = self.get_option("since")
+        if since:
+            # log files are named for the hour they start in, so keep the
+            # file that holds the cutoff
+            since = since.replace(minute=0, second=0, microsecond=0)
 
         for file in glob.glob(f"{PATHS['LOGS']}/*"):
             date = re.search(
@@ -80,7 +84,7 @@ class CharmedZooKeeper(Plugin, UbuntuPlugin):
             if (
                 since
                 and not all_logs
-                and file_dt < datetime.strptime(str(since), DATE_FORMAT)
+                and file_dt < since
             ):
                 # skip files outside given range
                 self.add_forbidden_path(file)
@@ -157,7 +161,7 @@ class CharmedZooKeeper(Plugin, UbuntuPlugin):
                 if (
                     since
                     and not all_logs
-                    and log_dt < datetime.strptime(str(since), DATE_FORMAT)
+                    and log_dt < since
                 ):
                     continue
 
