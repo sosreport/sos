@@ -1,0 +1,2 @@
+10.0.0.1 - - [11/Nov/2026:09:18:51 -0500] "GET /wait-token?did=0123abcd HTTP/1.1" 200 292 "" "Go-http-client/1.1"
+10.0.0.1 - - [11/Nov/2026:09:18:58 -0500] "POST /discharge?caveat64=CAVEATSECRETVALUE&id64=AwA&token-kind=macaroon&token64=TOKENSECRETVALUE HTTP/1.1" 200 225 "" "Go-http-client/1.1"
