@@ -1,0 +1,17 @@
+listen-address: :8081
+location: http://candid.example.com:8081
+private-addr: 127.0.0.1
+storage:
+  type: mongodb
+  connection-string: mongodb://candid:DBCONNSTRINGSECRET@localhost:27017
+  address: mongodb://candid:URLPASSWORDVALUE@localhost:27017/candid
+identity-providers:
+  - type: static
+    name: static
+    users:
+      admin:
+        name: admin
+        email: admin@example.com
+        password: ADMINPASSWORDVALUE
+private-key: PRIVATEKEYVALUE0123456789abcdefghijklmnopqrstuv=
+public-key: PUBLICKEYVALUE0123456789abcdefghijklmnopqrstuvw=
