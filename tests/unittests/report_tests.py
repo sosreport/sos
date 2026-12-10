@@ -6,13 +6,18 @@
 #
 # See the LICENSE file in the source distribution for further information.
 import logging
+import os
+import tempfile
 import unittest
+from argparse import ArgumentParser
 
 try:
     import json
 except ImportError:
     import simplejson as json
 
+from sos.options import SoSOptions, SosListOption
+from sos.presets import PresetDefaults
 from sos.report import SoSReport
 from sos.report.plugins import Plugin, PluginOpt
 from sos.report.reporting import (Report, Section, Command, CopiedFile,
@@ -219,6 +224,25 @@ class SetTunablesPresetSpacesTest(unittest.TestCase):
         # be reported as unknown rather than silently mis-stripped.
         with self.assertRaises(SystemExit):
             self.set_tunables(['mock.bogus = True'])
+
+
+class SincePresetTest(unittest.TestCase):
+
+    def test_relative_since_is_saved_as_given(self):
+        parser = ArgumentParser()
+        parser.register('action', 'extend', SosListOption)
+        SoSReport.add_parser_options(parser)
+        args = parser.parse_args(['--since=-2h'])
+        opts = SoSOptions.from_args(args, arg_defaults=SoSReport.arg_defaults)
+        preset = PresetDefaults(name='since_test', desc='--since test',
+                                opts=opts)
+        preset.builtin = False
+        with tempfile.TemporaryDirectory() as tmpdir:
+            preset.write(tmpdir)
+            with open(os.path.join(tmpdir, 'since_test'),
+                      encoding='utf-8') as pfile:
+                saved = json.load(pfile)
+        self.assertEqual(saved['since_test']['args']['since'], '-2h')
 
 
 if __name__ == "__main__":

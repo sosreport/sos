@@ -17,6 +17,7 @@ gettext to internationalize messages.
 __version__ = "4.12.1"
 
 import os
+import re
 import sys
 import gettext
 
@@ -33,6 +34,36 @@ def _default(msg):
 
 
 _sos = _default
+
+
+def join_since_values(args):
+    """Join each ``--since`` and a following value that starts with a dash
+    and a digit, such as ``-1days``, into the single ``--since=-1days``.
+
+    On Python 3.12 and older, argparse takes such a value for an option, and
+    fails with "expected one argument". Arguments after ``--`` are left as
+    they are.
+
+    :param args:    The command line arguments
+    :type args:     ``list``
+
+    :returns:       The arguments, with those values joined to ``--since``
+    :rtype:         ``list``
+    """
+    joined = []
+    idx = 0
+    while idx < len(args):
+        if args[idx] == '--':
+            joined.extend(args[idx:])
+            break
+        look_ahead = args[idx + 1] if idx + 1 < len(args) else ''
+        if args[idx] == '--since' and re.match(r'-[0-9]', look_ahead):
+            joined.append(f"--since={look_ahead}")
+            idx += 2
+            continue
+        joined.append(args[idx])
+        idx += 1
+    return joined
 
 
 class SoS():
@@ -52,6 +83,7 @@ class SoS():
             from sos.completion import SoSCompleter
             self._component = SoSCompleter(self, self.cmdline[1:])
             return
+        self.cmdline = join_since_values(self.cmdline)
         self.args = self.parser.parse_args(self.cmdline)
         self._init_component()
 

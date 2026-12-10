@@ -130,6 +130,16 @@ To disable rpm package verification in the RPM plugin:
 .br
 rpm.rpmva = off
 .br
+.sp
+To limit log archives and journal output to the last two days:
+.LP
+[report]
+.br
+since = \-2days
+.br
+.sp
+A since value that is not valid stops sos report, including when it only
+lists plugins, profiles, or presets, or deletes a preset.
 .SH FILES
 .sp
 /etc/sos/sos.conf

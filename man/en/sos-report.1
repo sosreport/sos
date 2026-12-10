@@ -31,7 +31,7 @@ sos_report \- Collect and package diagnostic and support data
           [--journal-size]\fR
           [--no-env-vars]\fR
           [--all-logs]\fR
-          [--since YYYYMMDD[HHMMSS]]\fR
+          [--since TIME]\fR
           [--skip-commands commands]\fR
           [--skip-files files]\fR
           [--pack-dir directories]\fR
@@ -239,12 +239,60 @@ sensitive information. Use this option to exclude environment variable collectio
 privacy or security reasons. Note that this may limit the usefulness of the report for
 debugging environment-related issues.
 .TP
-.B \--since YYYYMMDD[HHMMSS]
-Limits the collection of log archives to those newer than this date. A log
-archive is any file not found in /etc, that has either a numeric or a
-compression-type file extension for example ".zip". ".1", ".gz" etc.).
-This also affects \--all-logs. The date string will be padded with zeros
-if HHMMSS is not specified.
+.B \--since TIME
+Limits the collection of log archives, and of journal output, to what is
+newer than TIME. A log archive is any file not found in /etc, that has either
+a numeric or a compression-type file extension, for example ".zip", ".1", or
+".gz". Current log files are not filtered by TIME, though \--log-size still
+applies to them unless \--all-logs is given. The TIME filter also applies when
+\--all-logs is given.
+.IP
+TIME can be given in any of these forms:
+.RS
+.TP
+.B YYYYMMDD[HH[MM[SS]]]
+A local date and time, for example 20261201 or 2026120113. It is padded with
+zeros if HH, MM, or SS are not given.
+.TP
+.B \-N<unit>
+A time span before now, for example \-1days, \-12h, or \-1d12h. A span can
+combine several units, in any order, and spaces are allowed between the
+numbers and units, as in "\-1d 12h".
+.TP
+.B "N<unit> ago"
+The same time span, written as for example "1 day ago" or "1d 12h ago".
+.TP
+.B today, yesterday
+Local midnight at the start of the current or the previous day.
+.RE
+.IP
+The units, and their meanings, are those of systemd.time(7): s, sec, second,
+seconds; m, min, minute, minutes; h, hr, hour, hours; d, day, days; w, week,
+weeks; M, month, months (30.44 days); and y, year, years (365.25 days). Units
+are case-sensitive: m is minutes and M is months.
+.IP
+These are rejected: a number without a unit (\-1, or \-1d12 where \-1d12h
+was meant), a unit given twice (\-1h1h), decimals (\-1.5h), units smaller
+than a second (\-500ms), a leading '+', and any time before 1970-01-01 00:00
+UTC or more than 26 hours in the future. A time up to 26 hours ahead is accepted with a
+warning, because local times differ by up to 26 hours between timezones; until
+that time, little or no log archive or journal output is collected.
+.IP
+A value with spaces must be quoted on the command line, as in
+\--since "2 hours ago" or \--since "\-1 days". Otherwise the shell splits
+it into separate arguments. In sos.conf, spaces are removed from option
+values, so values with spaces aren't supported there. The "N<unit> ago" form
+can't be used; write since = \-1days instead. today and yesterday work as
+is. Do not quote the value in sos.conf.
+.IP
+A relative TIME, today, or yesterday is resolved once, when sos starts, and
+that time is used for all filtering. The names of journal output files in the
+archive show that resolved time, not the value as given.
+.IP
+The cutoff is computed in the timezone that sos runs in, but journalctl reads
+it in the timezone of the system being collected from. When sos runs in a
+container whose timezone differs from the host's, the window for journal
+output is shifted by the difference. Files on disk are not affected.
 .TP
 .B \--skip-commands COMMANDS
 A comma delimited list of commands to skip execution of, but still allowing the
