@@ -1,0 +1,46 @@
+name: Feature request
+description: Suggest a new feature or enhancement for sos
+labels: ["Kind/Enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For requests to collect more data with an existing plugin, or for a new
+        plugin, use the "Plugin or collection request" template instead.
+        Please title the issue `[component] short description`, matching our
+        commit subject convention.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: What is missing, or what is hard to do today?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - cleaner
+        - collect
+        - completion
+        - documentation
+        - help
+        - plugin
+        - policies
+        - presets
+        - report
+        - upload
+        - other
+    validations:
+      required: true
