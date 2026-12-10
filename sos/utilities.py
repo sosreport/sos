@@ -182,6 +182,10 @@ def file_is_binary(fname):
     """
     if magic_mod:
         try:
+            # pylint only reads the code and does not import it, but the
+            # python-magic compat layer adds detect_from_filename() at import
+            # time, so no-member is a false positive here
+            # pylint: disable-next=no-member
             _ftup = magic.detect_from_filename(fname)
             _mimes = ['text/', 'inode/']
             # since `magic` (as well as "file" cmd) treats audit logs as
