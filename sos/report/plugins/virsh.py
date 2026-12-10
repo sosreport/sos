@@ -52,6 +52,12 @@ class LibvirtClient(Plugin, IndependentPlugin):
                             "--state-paused", foreground=True)
         if vms['status'] == 0:
             for vm in vms['output'].splitlines():
+                # get cpu and pinning per-vm
+                self.add_cmd_output([
+                    f"virsh -r vcpuinfo {vm}",
+                    f"virsh -r emulatorpin {vm}",
+                    f"virsh -r iothreadinfo {vm}"
+                ], foreground=True)
                 pid = self.exec_cmd(f"pgrep -f {vm}")
                 if pid['status'] == 0:
                     # We're grabbing the first item, as the second one is the

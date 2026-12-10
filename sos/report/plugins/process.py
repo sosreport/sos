@@ -36,6 +36,7 @@ class Process(Plugin, IndependentPlugin):
         ps_group_opts = "pid,ppid,user,group,lwp,nlwp,start_time,comm,cgroup"
         ps_sched_opts = "flags,state,uid,pid,ppid,pgid,sid,cls,pri,psr,addr,"
         ps_sched_opts += "sz,wchan:20,lstart,tty,time,cmd"
+        ps_thread_opts = "pid,tid,psr,cls,rtprio,ni,pcpu,stat,comm"
 
         self.add_copy_spec([
             "/proc/sched_debug",
@@ -83,6 +84,8 @@ class Process(Plugin, IndependentPlugin):
         self.add_cmd_output([
             f"{ps_axo} {ps_group_opts}",
             f"{ps_axo} {ps_sched_opts}",
+            # e instead of a to get thread-level
+            f"ps -eLo {ps_thread_opts}",
         ])
 
         if self.get_option("samples"):
