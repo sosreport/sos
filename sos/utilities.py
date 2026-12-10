@@ -809,6 +809,11 @@ def parse_since(value, now=None):
     ``today`` and ``yesterday``, which mean local midnight. Relative times
     use systemd's unit names, so each means what it does to journalctl.
 
+    sos collect sends a value unchanged to nodes running
+    ``RELATIVE_SINCE_VERSION`` or later (``sos.collector.sosnode``), so a new
+    form also needs its own version check in
+    ``SosNode._get_since_value()``.
+
     :param value:   The --since value
     :type value:    ``str``
 

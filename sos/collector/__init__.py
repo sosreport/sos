@@ -20,6 +20,7 @@ import string
 import socket
 import shutil
 import sys
+import time
 
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
@@ -30,7 +31,7 @@ from sos.cleaner import SoSCleaner
 from sos.collector.sosnode import SosNode
 from sos.options import ClusterOption, str_to_bool
 from sos.component import SoSComponent
-from sos.utilities import bold
+from sos.utilities import bold, parse_since, since_arg, SINCE_FORMS
 from sos import __version__
 from sos.upload import SoSUpload
 
@@ -187,6 +188,7 @@ class SoSCollector(SoSComponent):
             )
             self.ip_addrs = ['127.0.0.1']
 
+        self._resolve_since()
         self._parse_options()
         self.clusters = self.load_clusters()
 
@@ -345,10 +347,12 @@ class SoSCollector(SoSComponent):
                              help='Set the global plugin timeout value')
         sos_grp.add_argument('--cmd-timeout', type=int, default=None,
                              help='Set the global command timeout value')
-        sos_grp.add_argument('--since', default=None,
-                             help=('Escapes archived files older than date. '
-                                   'This will also affect --all-logs. '
-                                   'Format: YYYYMMDD[HHMMSS]'))
+        sos_grp.add_argument('--since', default=None, type=since_arg,
+                             metavar='TIME',
+                             help=('Limit log archives and journal output to '
+                                   'what is newer than TIME. This will also '
+                                   'affect --all-logs. Format: '
+                                   f'{SINCE_FORMS}'))
         sos_grp.add_argument('--skip-commands', default=[], action='extend',
                              dest='skip_commands',
                              help="do not execute these commands")
@@ -595,6 +599,26 @@ class SoSCollector(SoSComponent):
         else:
             os._exit(error)
 
+    def _resolve_since(self):
+        """Check the --since value, which sos.conf can also set, and resolve
+        it once, for nodes whose sos can't resolve relative values itself
+        """
+        self.since_cutoff = None
+        if not self.opts.since:
+            return
+        try:
+            cutoff = parse_since(self.opts.since)
+            self.since_cutoff = cutoff
+            if cutoff.timestamp() > time.time():
+                self.log_warn(f"since cutoff {cutoff} is in the future here. "
+                              "Each node reads an absolute time in its own "
+                              "local time, so it may be past on some nodes; "
+                              "where it is still in the future, little or no "
+                              "log archive or journal output is collected")
+        except ValueError as err:
+            # argparse has already checked a value from the command line
+            self.exit(f"since value from sos.conf or a preset: {err}", 1)
+
     def _parse_options(self):
         """From commandline options, defaults, etc... build a set of commons
         to hand to other collector mechanisms
@@ -604,7 +628,8 @@ class SoSCollector(SoSComponent):
             'need_sudo': self.opts.ssh_user != 'root',
             'tmpdir': self.tmpdir,
             'hostlen': max(len(self.opts.primary), len(self.hostname)),
-            'policy': self.policy
+            'policy': self.policy,
+            'since_cutoff': self.since_cutoff
         }
 
     def parse_cluster_options(self):
