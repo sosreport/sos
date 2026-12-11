@@ -28,8 +28,10 @@ import zlib
 
 # pylint: disable-next=no-name-in-module
 from concurrent.futures import ThreadPoolExecutor
+from argparse import ArgumentTypeError
 from contextlib import closing
 from collections import deque
+from datetime import date, datetime, timedelta
 
 try:
     import lzma
@@ -76,6 +78,7 @@ __all__ = [
     'import_module',
     'is_executable',
     'listdir',
+    'parse_since',
     'parse_version',
     'path_exists',
     'path_isdir',
@@ -84,6 +87,9 @@ __all__ = [
     'path_join',
     'recursive_dict_values_by_key',
     'shell_out',
+    'since_arg',
+    'SINCE_FORMS',
+    'SINCE_FUTURE_MARGIN',
     'sos_get_command_output',
     'tac_logs',
     'tail',
@@ -689,6 +695,178 @@ def recursive_dict_values_by_key(dobj, keys=[]):
         _items.extend(dobj)
 
     return [d for d in _items if d not in _filt]
+
+
+# The unit names a relative --since value accepts, and their length in
+# seconds. These are systemd's names and values, see systemd.time(7), less
+# its units smaller than a second.
+SINCE_UNITS = {
+    's': 1, 'sec': 1, 'second': 1, 'seconds': 1,
+    'm': 60, 'min': 60, 'minute': 60, 'minutes': 60,
+    'h': 3600, 'hr': 3600, 'hour': 3600, 'hours': 3600,
+    'd': 86400, 'day': 86400, 'days': 86400,
+    'w': 604800, 'week': 604800, 'weeks': 604800,
+    'M': 2629800, 'month': 2629800, 'months': 2629800,
+    'y': 31557600, 'year': 31557600, 'years': 31557600,
+}
+_SINCE_SUBSECOND_UNITS = ('ms', 'msec', 'us', 'usec')
+_SINCE_PARTS = r'((?:\s*\d+\s*[a-zA-Z]+)+)'
+_SINCE_DASH_RE = re.compile(r'-' + _SINCE_PARTS + r'\s*', re.ASCII)
+_SINCE_AGO_RE = re.compile(_SINCE_PARTS + r'\s+ago', re.ASCII)
+_SINCE_PART_RE = re.compile(r'(\d+)\s*([a-zA-Z]+)', re.ASCII)
+SINCE_FORMS = ('YYYYMMDD[HH[MM[SS]]], a relative time such as -1days, '
+               '-1d12h or "1 day ago", or today or yesterday')
+# local times differ by up to 26 hours (UTC-12 to UTC+14), so an absolute
+# --since time that is past on one host can be this far ahead on another
+SINCE_FUTURE_MARGIN = 26 * 3600
+# journalctl refuses a time before the epoch, which is still 1969 in local
+# time east of UTC
+_SINCE_BEFORE_EPOCH = "the cutoff would be before 1970-01-01 00:00 UTC"
+
+
+def _since_error(value, reason):
+    return ValueError(f"invalid time '{value}': {reason}")
+
+
+def _since_absolute(value):
+    """Parse an all-digit --since value as YYYYMMDD[HH[MM[SS]]]"""
+    if len(value) < 8:
+        raise _since_error(value, "a date needs 8, 10, 12 or 14 digits, as "
+                                  "in YYYYMMDD[HH[MM[SS]]], and a time span "
+                                  "needs a unit, as in -1days; on the "
+                                  "command line, quote values with spaces")
+    if len(value) not in (8, 10, 12, 14):
+        raise _since_error(value, "a date needs 8, 10, 12 or 14 digits, as "
+                                  "in YYYYMMDD[HH[MM[SS]]]")
+    try:
+        return datetime.strptime(f"{value:<014s}", '%Y%m%d%H%M%S')
+    except ValueError as err:
+        raise _since_error(value, "not a valid date and time") from err
+
+
+def _since_seconds(value):
+    """Return the length in seconds of a relative --since value, written
+    either as -1d12h or as 1d12h ago
+    """
+    match = _SINCE_DASH_RE.fullmatch(value) or _SINCE_AGO_RE.fullmatch(value)
+    if not match:
+        if value.startswith('+'):
+            raise _since_error(value, "a leading '+' would put the cutoff in "
+                                      "the future")
+        if value[:1] in ('"', "'"):
+            raise _since_error(value, "remove the quotes around the value")
+        if re.fullmatch(_SINCE_PARTS + 'ago', value, re.ASCII):
+            raise _since_error(value, "the 'ago' form needs a space before "
+                                      "'ago', as in \"1 day ago\"; sos.conf "
+                                      "removes spaces, so use -1days there")
+        if re.search(r'\d\.\d+\s*[a-zA-Z]', value, re.ASCII):
+            raise _since_error(value, "decimals aren't supported, use a "
+                                      "smaller unit, as in -1h30m")
+        body = value[1:] if value.startswith('-') else value
+        if body.endswith('ago'):
+            body = body[:-3].rstrip()
+        if re.fullmatch(r'-[0-9]+', value):
+            raise _since_error(value, "every number needs a unit, as in "
+                                      "-1days; on the command line, quote "
+                                      "values with spaces")
+        if re.fullmatch(r'[0-9a-zA-Z\s]*[0-9]\s*', body, re.ASCII):
+            raise _since_error(value, "every number needs a unit, as in "
+                                      "-1d12h")
+        if re.fullmatch('-' + _SINCE_PARTS + r'\s+ago', value, re.ASCII):
+            raise _since_error(value, "use either a leading '-' or a trailing "
+                                      "' ago', not both")
+        if re.fullmatch(_SINCE_PARTS + r'\s*', value, re.ASCII):
+            raise _since_error(value, "a time span needs a leading '-' or a "
+                                      "trailing ' ago', as in -24h")
+        raise _since_error(value, f"expected {SINCE_FORMS}")
+    seconds = 0
+    seen = set()
+    for count, unit in _SINCE_PART_RE.findall(match.group(1)):
+        if unit in _SINCE_SUBSECOND_UNITS:
+            raise _since_error(value, "the smallest unit is seconds")
+        if unit not in SINCE_UNITS:
+            raise _since_error(value, f"unknown unit '{unit}', use s, m or "
+                                      "min, h, d, w, M (months) or y")
+        if SINCE_UNITS[unit] in seen:
+            raise _since_error(value, f"'{unit}' repeats a unit given "
+                                      "earlier")
+        seen.add(SINCE_UNITS[unit])
+        try:
+            seconds += int(count) * SINCE_UNITS[unit]
+        except ValueError as err:
+            # int() refuses numbers of more than 4300 digits
+            raise _since_error(value, _SINCE_BEFORE_EPOCH) from err
+    if not seconds:
+        raise _since_error(value, "the time span must be greater than zero")
+    return seconds
+
+
+def parse_since(value, now=None):
+    """Resolve a --since value to the naive local ``datetime`` it names
+
+    Accepted forms are an absolute YYYYMMDD[HH[MM[SS]]], a relative time
+    such as ``-1days``, ``-1d12h`` or ``1 day ago``, and the keywords
+    ``today`` and ``yesterday``, which mean local midnight. Relative times
+    use systemd's unit names, so each means what it does to journalctl.
+
+    sos collect sends a value unchanged to nodes running
+    ``RELATIVE_SINCE_VERSION`` or later (``sos.collector.sosnode``), so a new
+    form also needs its own version check in
+    ``SosNode._get_since_value()``.
+
+    :param value:   The --since value
+    :type value:    ``str``
+
+    :param now:     The time to resolve relative values against, in seconds
+                    since the epoch. Defaults to the current time
+    :type now:      ``float``
+
+    :returns:       The cutoff, to the second
+    :rtype:         ``datetime``
+
+    :raises:        ``ValueError`` if the value is not valid, or the cutoff
+                    is before 1970-01-01 00:00 UTC or more than
+                    ``SINCE_FUTURE_MARGIN`` seconds in the future
+    """
+    if now is None:
+        now = time.time()
+    value = str(value).strip()
+    if re.fullmatch(r'[0-9]+', value):
+        cutoff = _since_absolute(value)
+    elif value in ('today', 'yesterday'):
+        day = date.fromtimestamp(now)
+        if value == 'yesterday':
+            day -= timedelta(days=1)
+        cutoff = datetime.combine(day, datetime.min.time())
+    else:
+        seconds = _since_seconds(value)
+        try:
+            cutoff = datetime.fromtimestamp(now - seconds)
+        except (OverflowError, OSError, ValueError) as err:
+            raise _since_error(value, _SINCE_BEFORE_EPOCH) from err
+    try:
+        epoch = cutoff.timestamp()
+    except (OverflowError, OSError, ValueError) as err:
+        raise _since_error(value, _SINCE_BEFORE_EPOCH) from err
+    if epoch < 0:
+        raise _since_error(value, _SINCE_BEFORE_EPOCH)
+    if epoch > now + SINCE_FUTURE_MARGIN:
+        raise _since_error(value, "the cutoff would be more than "
+                                  f"{SINCE_FUTURE_MARGIN // 3600} hours in "
+                                  "the future")
+    return cutoff.replace(microsecond=0)
+
+
+def since_arg(value):
+    """The argparse type for --since: check that the value is valid, but
+    keep it as the string given, so that a relative value stays relative
+    in presets and when passed on to other nodes
+    """
+    try:
+        parse_since(value)
+    except ValueError as err:
+        raise ArgumentTypeError(str(err)) from err
+    return value.strip()
 
 
 class StdinWriter(threading.Thread):

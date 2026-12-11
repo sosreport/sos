@@ -38,6 +38,10 @@ TRANSPORTS = {
     'juju': JujuSSH,
 }
 
+# the first sos release that accepts every --since form that parse_since()
+# accepts; a new form needs its own check in _get_since_value()
+RELATIVE_SINCE_VERSION = '4.13.0'
+
 
 class SosNode():
 
@@ -442,6 +446,22 @@ class SosNode():
             self.log_error(f"Error checking sos version: {err}")
             return False
 
+    def _get_since_value(self):
+        """Return the --since value to give this node's sos: the value as
+        given when it is absolute or the node's sos resolves relative values
+        itself, otherwise the cutoff that the collect host resolved it to
+        """
+        since = self.opts.since
+        if since.isdigit() or self.check_sos_version(RELATIVE_SINCE_VERSION):
+            return since
+        cutoff = self.commons['since_cutoff']
+        msg = (f"sos {self.sos_info['version']} is older than "
+               f"{RELATIVE_SINCE_VERSION}, sending the collect host's cutoff "
+               f"{cutoff} instead of --since '{self.opts.since}'")
+        self.ui_msg(msg)
+        self.log_info(msg)
+        return cutoff.strftime('%Y%m%d%H%M%S')
+
     def is_installed(self, pkg):
         """Checks if a given package is installed on the node"""
         if not self.host:
@@ -629,7 +649,7 @@ class SosNode():
                 sos_opts.append('--no-env-vars')
 
             if self.opts.since:
-                sos_opts.append(f'--since={quote(self.opts.since)}')
+                sos_opts.append(f'--since={quote(self._get_since_value())}')
 
         if self.check_sos_version('4.1'):
             if self.opts.skip_commands:

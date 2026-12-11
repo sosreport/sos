@@ -49,7 +49,7 @@ sos_collect \- Collect sos reports from multiple (cluster) nodes
     [\-\-password]
     [\-\-password\-per\-node]
     [\-\-preset PRESET]
-    [\-\-since YYYYMMDD[HHMMSS]]
+    [\-\-since TIME]
     [\-\-skip-commands COMMANDS]
     [\-\-skip-files FILES]
     [\-s|\-\-sysroot SYSROOT]
@@ -442,9 +442,27 @@ The plugin-specific timeout option will override this option.
 \fB\-p\fR SSH_PORT, \fB\-\-ssh\-port\fR SSH_PORT
 Specify SSH port for all nodes. Use this if SSH runs on any port other than 22.
 .TP
-\fB\-\-since\fR YYYYMMDD[HHMMSS]
-Report option. Limits the collection of log archives to those newer than this
-date. This also affects \fB\-\-all\-logs\fR.
+\fB\-\-since\fR TIME
+Report option. Limits the collection of log archives, and of journal output, to
+what is newer than TIME. This also affects \fB\-\-all\-logs\fR. TIME takes
+the forms described in \fBsos-report\fR(1): YYYYMMDD[HH[MM[SS]]], a relative
+time such as \-1days, \-1d12h, or "1 day ago", or today or yesterday. Values with
+spaces must be quoted.
+.IP
+An absolute time is sent to every node as given, and each node reads it as its
+own local time. The host running sos collect, and each node running sos 4.13.0
+or later, reject a time more than 26 hours in the future, and accept one up to
+26 hours ahead with a warning, so that nodes in other timezones still run.
+Older nodes accept any time, as before.
+.IP
+A relative value, or today or yesterday, is sent as given to nodes running sos
+4.13.0 or later, and each such node resolves it itself, on its own clock and in
+its own timezone. For nodes running older versions of sos, the host running sos
+collect resolves the value once, at startup, on its own clock, and sends those
+nodes the result as an absolute YYYYMMDDHHMMSS time, which each node reads as
+its own local time. Older nodes in another timezone, or whose clock differs
+from that host's, then collect over a shifted window, so a message names each
+node that was sent the resolved time.
 .TP
 \fB\-\-skip-commands\fR COMMANDS
 A comma delimited list of commands to skip execution of, but still allowing the

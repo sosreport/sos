@@ -1617,8 +1617,13 @@ class Plugin():
 
         global_options = (
             'all_logs', 'allow_system_changes', 'cmd_timeout', 'journal_size',
-            'log_size', 'plugin_timeout', 'since', 'verify'
+            'log_size', 'plugin_timeout', 'verify'
         )
+
+        if optionname == 'since':
+            # the --since cutoff, resolved once by sos report, not the value
+            # as given
+            return self.commons.get('since')
 
         if optionname in global_options:
             return getattr(self.commons['cmdlineopts'], optionname)
@@ -1845,8 +1850,8 @@ class Plugin():
                (configfile_pattern.search(path) is not None)):
                 return True
             filetime = getmtime(path)
-            filedatetime = datetime.fromtimestamp(filetime)
-            if ((since and filedatetime < since) or
+            # epoch seconds, as naive local times repeat when clocks go back
+            if ((since and filetime < since.timestamp()) or
                (maxage and (time()-filetime > maxage*3600))):
                 return False
             return True

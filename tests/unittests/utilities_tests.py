@@ -14,14 +14,16 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import date, datetime, timedelta
 from unittest import mock
 
 # PYCOMPAT
 from io import StringIO
 
+from sos import join_since_values
 from sos.utilities import (grep, is_executable, sos_get_command_output,
                            find, tail, shell_out, tac_logs, StdinWriter,
-                           SoSTimeoutError, BlockXZFile)
+                           SoSTimeoutError, BlockXZFile, parse_since)
 
 TEST_DIR = os.path.dirname(__file__)
 
@@ -589,5 +591,107 @@ class CommandSizelimitTest(unittest.TestCase):
                                         binary=True, sizelimit=1)
         self.assertEqual(len(result['output']), 1048576)
         self.assertFalse(result['truncated'])
+
+
+# A fixed "now" for the --since tests, 2026-06-15 12:00 UTC: well clear of
+# 1970 and of the absolute dates the tests use, in any timezone
+SINCE_NOW = 1781524800.0
+
+
+class ParseSinceTest(unittest.TestCase):
+
+    def since(self, value):
+        return parse_since(value, now=SINCE_NOW)
+
+    def before_now(self, seconds):
+        return datetime.fromtimestamp(SINCE_NOW - seconds).replace(
+            microsecond=0)
+
+    def assert_rejected(self, value, reason):
+        with self.subTest(value=value):
+            with self.assertRaisesRegex(ValueError, reason):
+                self.since(value)
+
+    def test_absolute_dates(self):
+        for value, expected in [
+            ('20260101', datetime(2026, 1, 1)),
+            ('2026010113', datetime(2026, 1, 1, 13)),
+            ('202601011330', datetime(2026, 1, 1, 13, 30)),
+            ('20260101133059', datetime(2026, 1, 1, 13, 30, 59)),
+        ]:
+            with self.subTest(value=value):
+                self.assertEqual(self.since(value), expected)
+
+    def test_absolute_dates_need_whole_fields(self):
+        for value in ('2026011', '202601011', '2026010113300',
+                      '202601011330599'):
+            self.assert_rejected(value, '8, 10, 12 or 14 digits')
+
+    def test_future_cutoff_within_the_margin(self):
+        ahead = datetime.fromtimestamp(SINCE_NOW + 25 * 3600)
+        self.assertEqual(self.since(ahead.strftime('%Y%m%d%H%M%S')), ahead)
+        too_far = datetime.fromtimestamp(SINCE_NOW + 27 * 3600)
+        self.assert_rejected(too_far.strftime('%Y%m%d%H%M%S'),
+                             'more than 26 hours in the future')
+
+    def test_invalid_absolute_dates(self):
+        for value in ('20261301', '20260230', '2026010125'):
+            self.assert_rejected(value, 'not a valid date and time')
+
+    def test_combined_units(self):
+        for value in ('-1d12h', '-12h1d', '-1d 12h', '-1 d 12 h',
+                      '1d12h ago', '1d 12h ago'):
+            self.assertEqual(self.since(value), self.before_now(129600),
+                             value)
+        self.assertEqual(self.since('1d  ago'), self.before_now(86400))
+
+    def test_keywords_are_local_midnight(self):
+        today = datetime.combine(date.fromtimestamp(SINCE_NOW),
+                                 datetime.min.time())
+        self.assertEqual(self.since('today'), today)
+        self.assertEqual(self.since('yesterday'), today - timedelta(days=1))
+
+    def test_rejected_values(self):
+        for value in ('-1h1h', '-1hour2h', '-500ms', '-1msec', '-1us',
+                      '-1usec', '-1D', '-1ns', '-1mins', '+1d', '-0d',
+                      '0d ago', '1dayago', '2hoursago', '1d12hago', '1dago',
+                      '1 dayago', '"-1days"', "'1dayago'", '-1.5h',
+                      '1.5 hours ago', '24h', '1d', '2 hours', '-1d ago',
+                      '-1days ago', '2026.12.01', '-1d -12h', 'chicago',
+                      'ago', '1d ago ago', 'Today', 'YESTERDAY', 'now',
+                      'tomorrow', 'yesterday 12:00', '-\u0661d', '-1\xa0d',
+                      ''):
+            with self.subTest(value=value):
+                self.assertRaises(ValueError, self.since, value)
+        reasons = {
+            'every number needs a unit': ('-1', '-1d12', '1 ago'),
+            'before 1970-01-01 00:00 UTC': ('-57y', '19650101',
+                                            '-99999999999y'),
+            'more than 26 hours in the future': ('20301201',),
+        }
+        for reason, values in reasons.items():
+            for value in values:
+                self.assert_rejected(value, reason)
+
+
+class JoinSinceValuesTest(unittest.TestCase):
+
+    def test_dash_values_are_joined(self):
+        self.assertEqual(
+            join_since_values(['report', '--since', '-1days', '-o', 'logs']),
+            ['report', '--since=-1days', '-o', 'logs']
+        )
+        self.assertEqual(join_since_values(['report', '--since', '-1 days']),
+                         ['report', '--since=-1 days'])
+
+    def test_other_values_are_left_alone(self):
+        for args in (['report', '--since', '20261201'],
+                     ['report', '--since', 'yesterday'],
+                     ['report', '--since', '-v'],
+                     ['report', '--since=-1d'],
+                     ['report', '--since'],
+                     ['report', '-k', 'logs.since=-1d'],
+                     ['report', '--', '--since', '-1d']):
+            self.assertEqual(join_since_values(args), args)
 
 # vim: set et ts=4 sw=4 :
