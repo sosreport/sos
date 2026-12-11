@@ -1,0 +1,60 @@
+name: Plugin or collection request
+description: Request new collections in an existing plugin, or a new plugin
+labels: ["Kind/Collection"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to request new collections for an existing plugin, or
+        a new plugin. Please title the issue `[plugin] short description`,
+        matching our commit subject convention.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Request type
+      options:
+        - New collections for an existing plugin
+        - New plugin
+    validations:
+      required: true
+  - type: input
+    id: plugin
+    attributes:
+      label: Plugin name
+      description: The existing plugin this applies to, or a name for the new one.
+      placeholder: "e.g. nfs, mysql-router"
+    validations:
+      required: true
+  - type: textarea
+    id: collect
+    attributes:
+      label: What should be collected?
+      description: Commands, config files, or log paths. Be as concrete as possible.
+      placeholder: |
+        /var/lib/mysql/<app>-mysql-router/log/mysqlrouter.log*
+        /var/lib/mysql/<app>-mysql-router/mysqlrouter.conf
+        `nfsdctl threads | grep ^scope`
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why is this useful for troubleshooting?
+      description: The failure scenario this data helps diagnose.
+    validations:
+      required: true
+  - type: textarea
+    id: trigger
+    attributes:
+      label: How should sos enable this?
+      description: >
+        For a new plugin: which packages, files, or services indicate the
+        component is installed. For new collections in an existing plugin,
+        leave blank if it should always run.
+  - type: input
+    id: distro
+    attributes:
+      label: Distribution(s) where this applies
+      placeholder: "e.g. RHEL 10, Fedora 45, Ubuntu 26.04, or all"
+    validations:
+      required: true
