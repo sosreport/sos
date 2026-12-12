@@ -51,6 +51,9 @@ class Ssh(Plugin, IndependentPlugin):
         # Capture the output of extended test mode
         self.add_cmd_output("sshd -T")
 
+        # Capture the output of query for key exchange algorithms
+        self.add_cmd_output("ssh -Q kex")
+
     def included_configs(self, sshcfgs):
         """ Include subconfig files """
         # Read configs for any includes and copy those
