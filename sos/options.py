@@ -173,13 +173,15 @@ class SoSOptions():
             return int(val)
         return val
 
-    def update_from_conf(self, config_file, component):
+    def update_from_conf(self, config_file, component, skip=()):
         """Read the provided config_file and update options from that.
 
         Positional arguments:
 
             :param config_file:             Filepath to the config file
             :param component:               Which component (section) to load
+            :param skip:                    Options of that section to leave
+                                            unread, by attribute name
         """
 
         def _update_from_section(section, config):
@@ -203,6 +205,8 @@ class SoSOptions():
                         odict[rename_opts[key]] = odict.pop(key)
                 # set the values according to the config file
                 for key, val in odict.items():
+                    if section == component and key in skip:
+                        continue
                     # most option values do not tolerate spaces, special
                     # exception however for --keywords which we do want to
                     # support phrases, and thus spaces, for

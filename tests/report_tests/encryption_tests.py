@@ -44,7 +44,7 @@ class EncryptedCleanedReportTest(EncryptedReportTest):
     sos_cmd = f"-o host,networking --clean --encrypt-pass {encrypt_pass}"
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     def test_hostname_obfuscated(self):
         self.assertFileHasContent('hostname', 'host0')

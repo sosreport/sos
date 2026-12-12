@@ -40,3 +40,8 @@ disable=
     W0102, # dangerous-default-value
     W0212, # protected-access
     W1509, # subprocess-popen-preexec-fn
+
+[TYPECHECK]
+# python-magic, the magic module of Debian and Ubuntu, adds these as it is
+# imported, where pylint cannot see them
+generated-members=(.*\.)?magic\.(open|detect_from_filename)

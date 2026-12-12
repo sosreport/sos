@@ -7,9 +7,16 @@
 # See the LICENSE file in the source distribution for further information.
 
 from os import stat
+from stat import S_IMODE
+import json
 import re
+import tarfile
 
 from sos_tests import StageOneReportTest, StageTwoReportTest
+
+# multicast groups name no host and are kept as written, apart from IPv6
+# solicited-node groups, which end in part of a host's address
+MULTICAST_GROUP = re.compile(r'01:00:5e:|33:33:(?!ff:)|01:80:c2:')
 
 
 class ReportWithMask(StageOneReportTest):
@@ -31,7 +38,7 @@ class ReportWithMask(StageOneReportTest):
             self.warning(f"Unable to process /etc/hosts: {e}")
         if self.hosts_obfuscated:
             self.sos_cmd += f' --keywords={self.hosts_obfuscated}'
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     def test_mask_was_run(self):
         self.assertOutputContains('Beginning obfuscation')
@@ -69,11 +76,17 @@ class ReportWithMask(StageOneReportTest):
         content = self.get_file_content(
             'sos_commands/networking/ip_maddr_show'
         )
+        # a solicited-node group, 33:33:ff and the end of an address,
+        # takes the end of its host's value where the map knows the host
+        values = set(
+            self.get_private_map()['maps']['mac_map']['entries'].values())
         for line in content.splitlines():
             if line.strip().startswith('link'):
                 mac = line.strip().split()[1]
+                if MULTICAST_GROUP.match(mac):
+                    continue
                 assert \
-                    mac.startswith('53:4f:53'), \
+                    mac in values, \
                     f"Found unobfuscated mac addr {mac}"
 
     def test_perms_unchanged_on_modified_file(self):
@@ -97,7 +110,7 @@ class ReportWithUserCustomisations(StageOneReportTest):
                'proc/cmdline,sos_commands/*/sysctl* --no-update')
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     # Will the 'tmp' be properly treated in path to working dir without
     # raising an error?
@@ -117,6 +130,27 @@ class ReportWithUserCustomisations(StageOneReportTest):
 
     def test_keyword_obfuscated_in_file(self):
         self.assertFileNotHasContent('sos_commands/kernel/uname_-a', 'Linux')
+
+    def test_renamed_file_keeps_its_mode_owner_and_mtime(self):
+        try:
+            host = stat('/etc/fstab')
+        except FileNotFoundError:
+            # as in a container image without one
+            self.cancel('this host has no /etc/fstab to collect')
+        map_file = re.findall(
+            '/.*sosreport-.*-private_map', self.cmd_output.stdout)[-1]
+        with open(map_file, encoding='utf-8') as f:
+            words = json.load(f)['maps']['keyword_map']['entries']
+        # as the tarball holds it: the harness extracts under tar_filter,
+        # which drops group and other write
+        top = self.archive_path.split('/')[-1]
+        with tarfile.open(self.archive) as tar:
+            renamed = tar.getmember(f"{top}/etc/{words['fstab']}")
+        self.assertEqual(
+            (renamed.isfile(), renamed.mode, renamed.uid, renamed.gid,
+             int(renamed.mtime)),
+            (True, S_IMODE(host.st_mode), host.st_uid, host.st_gid,
+             int(host.st_mtime)))
 
     def test_skip_cleaning_single_file(self):
         self.assertFileHasContent('proc/cmdline', 'BOOT_IMAGE')
@@ -139,13 +173,19 @@ class DefaultRemoveBinaryFilesTest(StageTwoReportTest):
     sos_cmd = '--clean -o binary_test,kernel,host'
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     def test_binary_removed(self):
         self.assertFileNotCollected('var/log/binary_test.tar.xz')
 
     def test_binaries_removed_reported(self):
-        self.assertOutputContains(r'\[removed .* unprocessable files\]')
+        self.assertOutputContains(r'\[removed [0-9]+ unprocessable files?[],]')
+
+    def test_compressed_files_removed_named(self):
+        self.assertOutputContains(
+            r'\[removed [0-9]+ unprocessable files?, '
+            r'(?:[0-9]+ of them |all )?compressed: '
+            r'[^]]*var/log/binary_test\.tar\.xz')
 
 
 class KeepBinaryFilesTest(StageTwoReportTest):
@@ -159,7 +199,7 @@ class KeepBinaryFilesTest(StageTwoReportTest):
     sos_cmd = '--clean --keep-binary-files -o binary_test,kernel,host'
 
     def pre_sos_setup(self):
-        self.setup_isolated_cleaner_cache()
+        self.setup_isolated_map_file()
 
     def test_warning_message_shown(self):
         self.assertOutputContains(
@@ -172,4 +212,5 @@ class KeepBinaryFilesTest(StageTwoReportTest):
         self.assertFileCollected('var/log/binary_test.tar.xz')
 
     def test_no_binaries_reported_removed(self):
-        self.assertOutputNotContains(r'\[removed .* unprocessable files\]')
+        self.assertOutputNotContains(
+            r'\[removed [0-9]+ unprocessable files?[],]')

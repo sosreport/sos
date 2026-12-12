@@ -102,6 +102,19 @@ Additional cleaning/masking options (such as \fB--domains\fR, \fB--keywords\fR,
 \fB--map-file\fR, \fB--usernames\fR, etc.) control the cleaning behavior. For
 documentation of all cleaning options, see \fBsos-clean(1)\fR.
 
+If the reports cannot be obfuscated, for any reason, no archive is created or
+uploaded and the command exits with status 4: an archive that was asked for
+obfuscated is never written with the reports as they were collected. The
+reports collected are kept in the temporary directory, which the error names, so
+that \fBsos clean\fR can be run on it once the cause is fixed. A single
+node's report that cannot be obfuscated is left out of the archive, and the
+command exits with status 3 after writing the rest, as it does when items are
+left in the archive as collected. See EXIT STATUS in \fBsos-clean(1)\fR.
+
+A node's configuration can have its own sos report obfuscate the report it makes.
+When that sos report exits with status 3, its report is still collected, a warning
+names the node, and the command exits with status 3, with or without \fB\-\-clean\fR.
+
 .TP
 \fB\-\-all\-logs\fR
 Report option. Collects all logs regardless of size. 
@@ -514,7 +527,8 @@ The types of transports supported are currently as follows:
 .TP
 \fB\-\-tmp\-dir\fR TMP_DIR
 Specify a temporary directory to save sos archives to. By default one will be created in
-/tmp and then removed after sos collect has finished running.
+/tmp and then removed after sos collect has finished running. It is kept when sos collect is
+canceled or cannot create its archive, so that what was collected is not lost.
 
 This is NOT the same as specifying a temporary directory for sos report on the remote nodes.
 .TP

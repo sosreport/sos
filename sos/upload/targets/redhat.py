@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 import threading
 import time
+# pylint: disable-next=no-name-in-module
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from urllib.parse import urlparse

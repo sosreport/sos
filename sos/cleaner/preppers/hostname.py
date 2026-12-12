@@ -8,10 +8,12 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
-import glob
-import os
+import ipaddress
 import re
 
+from sos.cleaner.exceptions import error_text
+from sos.cleaner.mappings.hostname_map import (COUNTRY_SECOND_LEVELS,
+                                               PUBLIC_TLDS, VENDOR_DOMAINS)
 from sos.cleaner.preppers import SoSPrepper
 
 
@@ -42,40 +44,29 @@ class HostnamePrepper(SoSPrepper):
 
     name = 'hostname'
 
-    vendor_domains = [
-        'almalinux.org',
-        'canonical.com',
-        'centos.org',
-        'debian.org',
-        'fedoraproject.org',
-        'opensuse.org',
-        'oracle.com',
-        'redhat.com',
-        'redhat.io',
-        'rockylinux.org',
-        'suse.com',
-        'ubuntu.com',
-    ]
+    vendor_domains = VENDOR_DOMAINS
 
     hostname_re = re.compile(
         r'(?=\S*[a-zA-Z])[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)+'
     )
     audit_logs_re = r'\shostname=(' + hostname_re.pattern + r')'
+    audit_kind = 'audit'
 
-    local_hostnames = []
+    # one label, as resolv.conf may name a domain: elsewhere, as in sssd's
+    # 'domains = default', such a word names no domain
+    label_re = re.compile(r'[a-zA-Z][a-zA-Z0-9-]*')
 
-    sssd_conf_patterns = [
-        'etc/sssd/sssd.conf*',
-        'etc/sssd/conf.d/*'
-    ]
-
-    sssd_config_keys = {
+    # the sssd settings that name domains and realms, and those that name
+    # hosts, the servers
+    sssd_domain_keys = {
         'domains',
         'krb5_realm',
         'ad_domain',
         'ipa_domain',
         'dns_discovery_domain',
         'default_domain_suffix',
+    }
+    sssd_config_keys = sssd_domain_keys | {
         'ad_server',
         'ipa_server',
         'krb5_server',
@@ -86,24 +77,11 @@ class HostnamePrepper(SoSPrepper):
         'dyndns_server'
     }
 
-    def _get_conf_files(self, archive):
-        paths = set()
-        archive_root = None
-        if getattr(archive, 'is_extracted', False):
-            archive_root = archive.extracted_path
-        elif os.path.isdir(getattr(archive, 'archive_path', '')):
-            archive_root = archive.archive_path
-
-        if archive_root:
-            for pattern in self.sssd_conf_patterns:
-                full_pattern = os.path.join(archive_root, pattern.lstrip('/'))
-                for full_path in glob.glob(full_pattern):
-                    if os.path.isfile(full_path):
-                        paths.add(
-                            os.path.relpath(full_path, start=archive_root)
-                        )
-
-        return paths
+    def __init__(self, options):
+        super().__init__(options)
+        # of each archive in turn, see _get_items_for_hostname()
+        self.local_hostnames = []
+        self.single_labels = set()
 
     def _sssd_value_to_name(self, value):
         """Reduce one sssd configuration value to the DNS name it holds.
@@ -130,37 +108,35 @@ class HostnamePrepper(SoSPrepper):
 
     def _get_items_from_sssd_conf(self, archive):
         items = []
-
-        paths = self._get_conf_files(archive)
-
-        for path in sorted(paths):
-            content = archive.get_file_content(path)
-            if not content:
-                continue
-            for line in content.splitlines():
-                line = line.lstrip()
-
-                # Commented lines may contain sensitive data, so we should
-                # still process them to extract any domains or hostnames
-                # but we need to strip the comment character first.
-                while line.startswith('#') or line.startswith(';'):
-                    line = line[1:].lstrip()
-
-                # Inline comment after directives are not likely to contain
-                # sensitive data and may be unstructured, so we can ignore them
-                line = line.split('#', 1)[0].split(';', 1)[0].strip()
-
-                if not line or line.startswith('[') or '=' not in line:
-                    continue
-                key, value = [x.strip() for x in line.split('=', 1)]
-                key = key.lower()
-                if key in self.sssd_config_keys:
-                    for domain in value.split(','):
-                        domain = self._sssd_value_to_name(domain)
-                        if domain and not self.is_vendor_domain(domain):
-                            items.append(domain)
-                            self.regex_items['hostname'].add(domain)
+        for value in self._sssd_values(archive, self.sssd_config_keys):
+            for domain in value.split(','):
+                domain = self._sssd_value_to_name(domain)
+                if domain and not self.is_vendor_domain(domain):
+                    items.append(domain)
+                    self.regex_items['hostname'].add(domain)
+        for value in self._sssd_values(archive, self.sssd_domain_keys):
+            for domain in value.split(','):
+                self._domain(self._sssd_value_to_name(domain))
+        # the domain an LDAP search base writes as a DN
+        for value in self._sssd_values(archive, {'ldap_search_base'}):
+            domain = self._dn_domain(value)
+            if domain and not self.is_vendor_domain(domain):
+                items.append(self._domain(domain))
         return items
+
+    def _domain(self, name):
+        """Note ``name`` as a domain, see ``domains``, and return it."""
+        if name:
+            self.domains['hostname'].add(name)
+        return name
+
+    @staticmethod
+    def _dn_domain(value):
+        """The domain the dc= components of the DN ``value`` write, as
+        'ad.initech.com' for 'ou=People,dc=ad,dc=initech,dc=com', else ''.
+        """
+        return '.'.join(re.findall(r'\bdc=([a-zA-Z0-9_-]+)', value,
+                                   flags=re.I))
 
     def is_vendor_domain(self, name):
         """Is ``name`` a vendor or public project domain, or a host or realm
@@ -169,6 +145,13 @@ class HostnamePrepper(SoSPrepper):
         name = name.lower().rstrip('.')
         return any(name == _dom or name.endswith(f'.{_dom}')
                    for _dom in self.vendor_domains)
+
+    def get_audit_items(self, line):
+        """A name under a vendor's domain, as a client 'access.redhat.com'
+        in a login record, is not seeded, as from the configuration.
+        """
+        return [item for item in super().get_audit_items(line)
+                if not self.is_vendor_domain(item)]
 
     def _get_items_from_resolv_conf(self, archive):
         """Extract search domains and domain directives from /etc/resolv.conf.
@@ -192,11 +175,17 @@ class HostnamePrepper(SoSPrepper):
                 directive = parts[0].lower()
                 if directive in ('domain', 'search'):
                     for domain in parts[1:]:
-                        if self.hostname_re.fullmatch(domain.strip()):
-                            items.append(domain.strip())
+                        domain = domain.strip().rstrip('.')
+                        if self.hostname_re.fullmatch(domain):
+                            items.append(self._domain(domain))
+                        elif self.label_re.fullmatch(domain):
+                            # 'search lan': the hosts are named 'x.lan'
+                            self.single_labels.add(domain.lower())
+                            items.append(self._domain(domain))
         except Exception as pump_up_the_jam:
             self.log_debug(
-                f"Failed to parse etc/resolv.conf: {pump_up_the_jam}"
+                f"Failed to parse etc/resolv.conf: "
+                f"{error_text(pump_up_the_jam)}"
             )
         return items
 
@@ -215,22 +204,14 @@ class HostnamePrepper(SoSPrepper):
         krb5_files = ['etc/krb5.conf']
 
         # Collect supplementary drop-in files
-        archive_root = None
-        if getattr(archive, 'is_extracted', False):
-            archive_root = archive.extracted_path
-        elif os.path.isdir(getattr(archive, 'archive_path', '')):
-            archive_root = archive.archive_path
-
-        if archive_root:
-            drop_in_dir = os.path.join(archive_root, 'etc', 'krb5.conf.d')
-            if os.path.isdir(drop_in_dir):
-                for fname in sorted(os.listdir(drop_in_dir)):
-                    krb5_files.append(
-                        os.path.join('etc', 'krb5.conf.d', fname)
-                    )
+        krb5_files.extend(sorted(
+            self.glob_archive(archive, ['etc/krb5.conf.d/*'])))
 
         kdc_keys = {'kdc', 'admin_server', 'kpasswd_server'}
         realm_keys = {'default_realm'}
+        # a KDC's transport, as Heimdal writes 'kdc = tcp/kdc1.example.com',
+        # or the URL of a KDC proxy
+        transport = re.compile(r'^(?:[a-z]+://|(?:tcp|udp|http)/)', re.I)
 
         for path in krb5_files:
             try:
@@ -252,29 +233,34 @@ class HostnamePrepper(SoSPrepper):
                         continue
                     key, _, value = line.partition('=')
                     key = key.strip().lower()
+                    # no realm or host name holds a space: what follows one
+                    # is a comment
                     value = value.strip().strip('"').strip("'")
                     if not value:
                         continue
+                    value = value.split()[0]
                     if in_domain_realm:
                         # Values are realm names (customer Kerberos realms)
                         # Keys starting with '.' are domain suffixes – seed
                         # both with and without the leading dot.
                         domain = value.strip()
                         if domain:
-                            items.append(domain)
+                            items.append(self._domain(domain))
                         key_part = key.lstrip('.')
                         if self.hostname_re.fullmatch(key_part):
                             items.append(key_part)
+                            if key.startswith('.'):
+                                self._domain(key_part)
                     elif key in realm_keys:
-                        items.append(value)
+                        items.append(self._domain(value))
                     elif key in kdc_keys:
                         # Strip optional port suffix (host:port)
-                        host = value.split(':')[0].strip()
+                        host = re.split(r'[:/]', transport.sub('', value))[0]
                         if self.hostname_re.fullmatch(host):
                             items.append(host)
             except Exception as hackers:
                 self.log_debug(
-                    f"Failed to parse {path}: {hackers}"
+                    f"Failed to parse {path}: {error_text(hackers)}"
                 )
         return items
 
@@ -301,7 +287,6 @@ class HostnamePrepper(SoSPrepper):
         uri_re = re.compile(
             r'ldaps?://([a-zA-Z0-9._-]+)', re.IGNORECASE
         )
-        dc_re = re.compile(r'\bdc=([a-zA-Z0-9_-]+)', re.IGNORECASE)
 
         for path in ldap_files:
             try:
@@ -323,14 +308,12 @@ class HostnamePrepper(SoSPrepper):
                             if self.hostname_re.fullmatch(host):
                                 items.append(host)
                     elif directive == 'base':
-                        dc_parts = dc_re.findall(value)
-                        if dc_parts:
-                            domain = '.'.join(dc_parts)
-                            if self.hostname_re.fullmatch(domain):
-                                items.append(domain)
+                        domain = self._dn_domain(value)
+                        if self.hostname_re.fullmatch(domain):
+                            items.append(self._domain(domain))
             except Exception as exc:
                 self.log_debug(
-                    f"Failed to parse {path}: {exc}"
+                    f"Failed to parse {path}: {error_text(exc)}"
                 )
         return items
 
@@ -356,13 +339,16 @@ class HostnamePrepper(SoSPrepper):
                 key = key.strip().lower()
                 value = value.strip().strip('"').strip("'")
                 if key == 'realm' and value:
-                    items.append(value)
-                elif key == 'password server' and \
-                        self.hostname_re.fullmatch(value):
-                    items.append(value)
+                    items.append(self._domain(value))
+                elif key == 'password server':
+                    # a list, as 'dc1.example.com, dc2.example.com:389 *'
+                    for host in re.split(r'[\s,]+', value):
+                        host = host.split(':')[0]
+                        if self.hostname_re.fullmatch(host):
+                            items.append(host)
         except Exception as exc:
             self.log_debug(
-                f"Failed to parse etc/samba/smb.conf: {exc}"
+                f"Failed to parse etc/samba/smb.conf: {error_text(exc)}"
             )
         return items
 
@@ -374,6 +360,7 @@ class HostnamePrepper(SoSPrepper):
         """
         items = []
         ipa_keys = {'domain', 'server', 'realm'}
+        ipa_domain_keys = {'domain', 'realm'}
         try:
             content = archive.get_file_content('etc/ipa/default.conf')
             if not content:
@@ -390,9 +377,11 @@ class HostnamePrepper(SoSPrepper):
                 value = value.strip().strip('"').strip("'")
                 if key in ipa_keys and value:
                     items.append(value)
+                    if key in ipa_domain_keys:
+                        self._domain(value)
         except Exception as exc:
             self.log_debug(
-                f"Failed to parse etc/ipa/default.conf: {exc}"
+                f"Failed to parse etc/ipa/default.conf: {error_text(exc)}"
             )
         return items
 
@@ -429,7 +418,7 @@ class HostnamePrepper(SoSPrepper):
                     items.append(value)
         except Exception as exc:
             self.log_debug(
-                f"Failed to parse etc/rhsm/rhsm.conf: {exc}"
+                f"Failed to parse etc/rhsm/rhsm.conf: {error_text(exc)}"
             )
         return items
 
@@ -438,54 +427,211 @@ class HostnamePrepper(SoSPrepper):
         else so the reporting host is always host0 and its domain is always
         obfuscateddomain0, then the rest in sorted order.
         """
-        local = [i for i in self.local_hostnames if i in items]
-        rest = sorted(set(items) - set(local))
-        return local + rest
+        # a domain of one label, which takes no value, before them: a name
+        # under one, as the host's own 'gibson.lan', is a host's only once
+        # the map holds it
+        single = list(dict.fromkeys(
+            i for i in items if i.lower() in self.single_labels))
+        local = [i for i in self.local_hostnames
+                 if i in items and i not in single]
+        rest = sorted(set(items) - set(local) - set(single))
+        return single + local + rest
+
+    # where a report holds its host's own name, most telling first
+    own_name_files = (
+        'sos_commands/host/hostname_-f',
+        'sos_commands/host/hostname',
+        'etc/hostname',
+    )
+    # where it is when the host plugin did not run
+    kernel_name_files = (
+        'sos_commands/kernel/uname_-a',
+        'proc/sys/kernel/hostname',
+    )
+    # one host name: labels of letters, digits, '-' and '_', with a letter
+    # somewhere, which an address or a version number has not
+    name_re = re.compile(
+        r'(?=.*[a-zA-Z])[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*\.?')
+    country_second_levels = COUNTRY_SECOND_LEVELS
+    # names every hosts file may give its loopback and multicast lines
+    stock_host_names = frozenset((
+        'broadcasthost', 'ip6-allhosts', 'ip6-allnodes', 'ip6-allrouters',
+        'ip6-localhost', 'ip6-localnet', 'ip6-loopback', 'ip6-mcastprefix',
+        # a Google Cloud instance's metadata server
+        'metadata', 'metadata.google.internal'))
+    # the names a cluster's resolver gives its services, which an
+    # OpenShift node's hosts file holds: no host of the site's, and their
+    # labels name the cluster's own components
+    cluster_suffixes = ('.svc', '.cluster.local')
+
+    def _is_host_name(self, name):
+        """Whether ``name`` could be a host's name, and is not the local
+        host's stock one.
+        """
+        return bool(self.name_re.fullmatch(name)) and \
+            'localhost' not in name.lower() and \
+            name.lower() not in self.stock_host_names
+
+    def _host_names(self, given):
+        """Those of ``given`` that could be a host's name, each once."""
+        return list(dict.fromkeys(name for name in (
+            name.rstrip('.') for name in given) if self._is_host_name(name)))
+
+    def _own_names(self, archive):
+        """The reporting host's own names, as its report gives them. The
+        output of 'hostname -f' is used when it is a name: sos keeps what a
+        command prints on failure too, and "hostname: Name or service not
+        known" is no name. The other files then say what the host is
+        called.
+
+        Where none of them gives a name, as in a report made without the
+        host plugin, the kernel's is taken, then the one in the name of the
+        report itself.
+
+        :returns:   The names, the fully qualified one first if there is
+                    one
+        :rtype:     ``list``
+        """
+        files = self.own_name_files
+        fallback = self.kernel_name_files
+        if archive.is_insights:
+            files = ('data/insights_commands/hostname_-f',) + files[1:]
+            fallback = ('data/insights_commands/uname_-a',) + fallback[1:]
+        elif not archive.is_sos:
+            files, fallback = ('hostname',), ()
+        given = [words[0] for words in (
+            archive.get_file_content(_file).split() for _file in files)
+            if len(words) == 1]
+        names = self._host_names(given)
+        if not names:
+            for _file in fallback:
+                # 'Linux gibson 6.1.0 #1 SMP ...', or the name alone
+                words = archive.get_file_content(_file).split()
+                if words[:1] == ['Linux']:
+                    given.extend(words[1:2])
+                elif len(words) == 1:
+                    given.extend(words)
+            names = self._host_names(given)
+        in_name = getattr(archive, 'host_in_name', None)
+        if not names and in_name:
+            given.extend(name for name in [in_name()] if name)
+            names = self._host_names(given)
+            if not given and not archive.cleaned_before:
+                self.warnings.append(
+                    f"{archive.ui_name}: nothing in the report gives its "
+                    f"host's own name, which is obfuscated only where "
+                    f"something else tells it is a name. Name the host with "
+                    f"--keywords, and its domain with --domains.")
+        # a name with dots says more than one without
+        return sorted(names, key=lambda name: '.' not in name)
+
+    def node_items(self, names):
+        """The items for the hostname map, and the short names for its
+        regexes, of the names a collect gives its nodes: each host name
+        among them as a report's own is taken.
+        """
+        items = []
+        shorts = set()
+        for name in names:
+            name = name.rstrip('.')
+            if not self._is_host_name(name):
+                continue
+            labels = name.split('.')
+            shorts.add(labels[0])
+            if len(labels) > 1:
+                items.append(labels[0])
+            items.append(name)
+        return {'hostname': (list(dict.fromkeys(items)), shorts)}
+
+    def _organization_domain(self, labels):
+        """The domain a host's organization registered, from the labels of
+        its fully qualified name: the last two, or the last three under a
+        country's second-level domain, such as ellingson.co.uk. A domain of
+        one label, as 'lan' or 'io', is its own.
+        """
+        size = 2
+        if len(labels) > 1 and len(labels[-1]) == 2 and \
+                labels[-2].lower() in self.country_second_levels:
+            size = 3
+        return '.'.join(labels[-size:])
+
+    def _names_from_hosts(self, content):
+        """The host names an /etc/hosts file gives real hosts: the fields
+        after the address of each line that has one. The loopback lines
+        are read too, as a host's own name is often on one, but not the
+        lines that send a name to 0.0.0.0 or ::, which are block lists of
+        other people's names.
+        """
+        names = []
+        for line in content.splitlines():
+            # strip comments before anything else
+            fields = line.split('#')[0].split()
+            if len(fields) < 2:
+                continue
+            try:
+                address = ipaddress.ip_address(fields[0].split('%')[0])
+            except ValueError:
+                continue
+            if address.is_unspecified:
+                continue
+            # 'razor.ellingson.com.' is the name 'razor.ellingson.com'
+            names.extend(name for name in (
+                field.rstrip('.') for field in fields[1:]
+                if self._is_host_name(field))
+                if not name.lower().endswith(self.cluster_suffixes))
+        return names
 
     def _get_items_for_hostname(self, archive):
         items = []
         self.local_hostnames = []
-        _file = 'hostname'
-        if archive.is_sos:
-            _file = 'sos_commands/host/hostname_-f'
-        elif archive.is_insights:
-            _file = 'data/insights_commands/hostname_-f'
-
-        content = archive.get_file_content(_file)
-        if content and content != 'localhost':
-            domains = content.split('.')
-            if len(domains) > 1:
-                items.append(domains[0])
-                self.regex_items['hostname'].add((domains[0]))
-            if len(domains) > 3:
+        self.single_labels = set()
+        own_labels = []
+        for name in self._own_names(archive):
+            labels = name.split('.')
+            # the short name, which is the whole of a name without a domain
+            self.regex_items['hostname'].add(labels[0])
+            if len(labels) > 1:
+                items.append(labels[0])
+            if len(labels) == 2 and self.label_re.fullmatch(labels[1]):
+                # 'gibson.lan': the other hosts are named 'x.lan' too
+                self.single_labels.add(labels[1].lower())
+                own_labels.append(self._domain(labels[1]))
+            org = self._organization_domain(labels)
+            if len(labels) > 3 or (len(labels) > org.count('.') + 1 and
+                                   not self.is_vendor_domain(org)):
                 # make sure we get example.com if the system's hostname
-                # is something like foo.bar.example.com
-                top_domain = '.'.join(domains[-2:])
-                items.append(top_domain.strip())
-            items.append(content.strip())
-            self.local_hostnames = list(items)
+                # is something like foo.example.com, so that its label is
+                # replaced where it stands alone, see _add_organization()
+                items.append(self._domain(org))
+            items.append(name)
+        # a short name may come from two of the files
+        items = list(dict.fromkeys(items))
+        self.local_hostnames = list(items)
+        items.extend(own_labels)
 
-        _hosts = archive.get_file_content('etc/hosts')
-        for line in _hosts.splitlines():
-            if line.startswith('#'):
-                continue
-            # strip inline comments before processing
-            line = line.split('#')[0].strip()
-            if not line:
-                continue
-            hostln = line.split()[1:]
-            for host in hostln:
-                if host.split('.')[0] in ('localhost', 'localhost4',
-                                          'localhost6'):
-                    continue
-                if len(host.split('.')) == 1:
-                    self.regex_items['hostname'].add(host)
-                # unconditionally append host to items to avoid
-                # missing short hostnames like 'my-computer'
-                items.append(host)
+        for host in self._names_from_hosts(
+                archive.get_file_content('etc/hosts')):
+            # with or without a domain, its short name is a host's: the
+            # map takes it as any other, so that one that is a common word
+            # is not replaced wherever it stands, see common_words
+            short = host.split('.')[0]
+            # unconditionally append host to items to avoid
+            # missing short hostnames like 'my-computer'
+            items.append(host)
+            tld = host.rsplit('.', 1)[-1].lower()
+            if host.count('.') == 1 and len(tld) > 2 and \
+                    tld not in PUBLIC_TLDS:
+                # the map takes a name of two labels, as 'pbx.lan', for a
+                # domain, which gives its first label no value. Under a
+                # public top-level domain, as 'github.com' pinned to a
+                # proxy, it is an organization's, whose label stays
+                items.append(short)
 
         for domain in self.opts.domains:
-            items.append(domain)
+            if '.' not in domain:
+                # 'ellingson', as a site may name its hosts 'x.ellingson'
+                self.single_labels.add(domain.lower())
+            items.append(self._domain(domain))
 
         for _source in (self._get_items_from_sssd_conf,
                         self._get_items_from_resolv_conf,
@@ -497,4 +643,18 @@ class HostnamePrepper(SoSPrepper):
             items.extend(i for i in _source(archive)
                          if not self.is_vendor_domain(i))
 
-        return items
+        for name in [name for name in self.domains['hostname']
+                     if '.' not in name.rstrip('.') and
+                     name.lower() not in self.single_labels]:
+            self.domains['hostname'].discard(name)
+            items = [item for item in items if item != name]
+        # a domain longer than the one its organization registered, such
+        # as corp.example.com, names that one too: its other hosts are the
+        # organization's as well. It is loaded whole, as its own
+        for domain in sorted(self.domains['hostname']):
+            labels = domain.rstrip('.').split('.')
+            parent = self._organization_domain(labels)
+            if len(labels) > parent.count('.') + 1 and \
+                    not self.is_vendor_domain(parent):
+                items.append(self._domain(parent))
+        return [item.rstrip('.') for item in items if item.rstrip('.')]
