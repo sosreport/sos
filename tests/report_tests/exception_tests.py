@@ -43,6 +43,19 @@ class InvalidReportOptionTest(StageOneReportExceptionTest):
         self.assertOutputContains(r'unrecognized arguments\: --magic')
 
 
+class InvalidSinceValueTest(StageOneReportExceptionTest):
+    """Ensure that a --since value with a number that has no unit is
+    rejected with a message that says so
+
+    :avocado: tags=stageone
+    """
+
+    sos_cmd = '--since=-1d12'
+
+    def test_caught_invalid_since_value(self):
+        self.assertOutputContains('every number needs a unit')
+
+
 class InvalidPluginDisableTest(StageOneReportTest):
     """Ensure passing an invalid plugin name for skipping does not stop the
     execution, see PR#2517
