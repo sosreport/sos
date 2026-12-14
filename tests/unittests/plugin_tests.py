@@ -451,8 +451,8 @@ class AddCopySpecTests(unittest.TestCase):
         self.assertEqual(len(self.mp.copy_paths), 2)
 
     def _collect_with_since(self, default, log_size, sizelimit=None):
+        self.mp.commons['since'] = datetime(2000, 1, 1)
         opts = self.mp.commons['cmdlineopts']
-        opts.since = datetime(2000, 1, 1)
         opts.arg_defaults = {'log_size': default}
         opts.log_size = log_size
         self.mp.sysroot = '/'

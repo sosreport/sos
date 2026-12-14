@@ -17,6 +17,7 @@ import errno
 import logging
 import hashlib
 import pdb
+import time
 from datetime import datetime
 import glob
 
@@ -27,7 +28,8 @@ from shutil import rmtree
 import sos.report.plugins
 from sos.utilities import (ImporterHelper, SoSTimeoutError, bold,
                            sos_get_command_output, TIMEOUT_DEFAULT, listdir,
-                           is_executable, scrub_url_credential)
+                           is_executable, scrub_url_credential, parse_since,
+                           since_arg, SINCE_FORMS)
 
 from sos import _sos as _
 from sos import __version__
@@ -59,14 +61,6 @@ def _format_list(first_line, items, indent=False, sep=", "):
         line = line[:-len(sep)]
     lines.append(line)
     return lines
-
-
-def _format_since(date):
-    """ This function will format --since arg to append 0s if enduser
-    didn't. It's used in the _get_parser.
-    This will also be a good place to add human readable and relative
-    date parsing (like '2 days ago') in the future """
-    return datetime.strptime(f"{date:<014s}", '%Y%m%d%H%M%S')
 
 
 # valid modes for --chroot
@@ -191,6 +185,16 @@ class SoSReport(SoSComponent):
             self.tempfile_util.clean()
             self._exit(1)
 
+        try:
+            self._resolve_since()
+        except ValueError as err:
+            self.soslog.error(str(err))
+            self.cleanup()
+            self._exit(1)
+        if self.since:
+            self.soslog.info(f"--since '{self.opts.since}' resolved to "
+                             f"{self.since}")
+
         self._check_container_runtime()
         self._get_namespaces()
         self._get_hardware_devices()
@@ -208,11 +212,12 @@ class SoSReport(SoSComponent):
                                 dest="all_logs", default=False,
                                 help="collect all available logs regardless "
                                      "of size")
-        report_grp.add_argument("--since", action="store",
-                                dest="since", default=None, type=_format_since,
-                                help="Escapes archived files older than date. "
-                                     "This will also affect --all-logs. "
-                                     "Format: YYYYMMDD[HHMMSS]")
+        report_grp.add_argument("--since", action="store", metavar="TIME",
+                                dest="since", default=None, type=since_arg,
+                                help="Limit log archives and journal output "
+                                     "to what is newer than TIME. This will "
+                                     "also affect --all-logs. Format: "
+                                     f"{SINCE_FORMS}")
         report_grp.add_argument("--build", action="store_true",
                                 dest="build", default=False,
                                 help="preserve the temporary directory and do "
@@ -751,6 +756,25 @@ class SoSReport(SoSComponent):
             _dev_fstypes[helper[0]].append(helper[1])
         return _dev_fstypes
 
+    def _resolve_since(self):
+        """Resolve the --since value, from the command line, sos.conf or a
+        preset, to the fixed cutoff that every plugin uses
+        """
+        self.since = None
+        if not self.opts.since:
+            return
+        try:
+            self.since = parse_since(self.opts.since)
+        except ValueError as err:
+            # argparse has already checked a value from the command line
+            raise ValueError(
+                f"since value from sos.conf or a preset: {err}"
+            ) from err
+        if self.since.timestamp() > time.time():
+            self.soslog.warning(f"since cutoff {self.since} is in the future, "
+                                "so little or no log archive or journal "
+                                "output will be collected")
+
     def get_commons(self):
         return {
             'cmddir': self.cmddir,
@@ -763,7 +787,8 @@ class SoSReport(SoSComponent):
             'verbosity': self.opts.verbosity,
             'cmdlineopts': self.opts,
             'devices': self.devices,
-            'namespaces': self.namespaces
+            'namespaces': self.namespaces,
+            'since': self.since
         }
 
     def get_temp_file(self):
@@ -1819,6 +1844,9 @@ class SoSReport(SoSComponent):
         self.report_md.add_field('preset', self.preset.name if self.preset else
                                  'unset')
         self.report_md.add_list('profiles', self.opts.profiles)
+        self.report_md.add_field('since', self.opts.since or '')
+        self.report_md.add_field('since_cutoff', self.since.isoformat()
+                                 if self.since else '')
 
         _io_class = 'unknown'
         if is_executable('ionice'):
