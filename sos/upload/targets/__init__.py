@@ -487,6 +487,10 @@ class UploadTarget():
 
         Do not override this method with one that uses python-paramiko, as the
         upstream sos team will reject any PR that includes that dependency.
+
+        Servers with unseen or changed host keys are confirmed by the user
+        in interactive runs. Batch and quiet runs cannot prompt, and will
+        refuse the connection instead.
         """
         # if we somehow don't have sftp available locally, fail early
         if not is_executable('sftp'):
@@ -508,20 +512,53 @@ class UploadTarget():
         if not password:
             password = self.get_upload_password()
 
+        # Interactive runs get the "trust on first use" prompt so that the
+        # user can verify the sftp server's fingerprint before trusting it.
+        # Batch and quiet runs cannot prompt, and instead refuse to connect
+        # to any server whose host key is not already known.
+        cmdline_opts = self.commons['cmdlineopts']
+        if cmdline_opts.batch or cmdline_opts.quiet:
+            host_key_policy = 'yes'
+        else:
+            host_key_policy = 'ask'
+
         # need to strip the protocol prefix here
         sftp_url = self.get_upload_url().replace('sftp://', '')
-        sftp_cmd = f"sftp -oStrictHostKeyChecking=no {user}@{sftp_url}"
+        sftp_cmd = (f"sftp -oStrictHostKeyChecking={host_key_policy} "
+                    f"{user}@{sftp_url}")
         ret = pexpect.spawn(sftp_cmd, encoding='utf-8')
 
         sftp_expects = [
             'sftp>',
             'password:',
+            'Are you sure you want to continue connecting',
+            'Host key verification failed',
             'Connection refused',
             pexpect.TIMEOUT,
             pexpect.EOF
         ]
 
-        idx = ret.expect(sftp_expects, timeout=15)
+        # verifying a fingerprint out-of-band takes longer than the 15
+        # seconds allowed for the machine-speed exchanges
+        timeout = 15 if host_key_policy == 'yes' else 120
+
+        while True:
+            idx = ret.expect(sftp_expects, timeout=timeout)
+            if idx != 2:
+                break
+            # the prompt is written to pexpect's pty, not the user's
+            # terminal, so relay it here and collect the answer
+            self.ui_log.info(ret.before)
+            try:
+                answer = input(
+                    "Verify the fingerprint shown above against a trusted "
+                    "source, then type 'yes' to trust this server or 'no' "
+                    "to abort the upload: "
+                )
+            except EOFError:
+                answer = 'no'
+            ret.sendline(answer)
+            timeout = 15
 
         if idx == 0:
             sftp_connected = True
@@ -538,13 +575,20 @@ class UploadTarget():
                 ret.close()
                 raise Exception("Incorrect username or password for "
                                 f"{self.get_upload_url_string()}")
-        elif idx == 2:
+        elif idx == 3:
+            raise Exception(
+                "Host key verification failed for "
+                f"{self.get_upload_url_string()}. Connect once "
+                "interactively to accept the server's host key, or add it "
+                "to known_hosts before uploading in batch mode"
+            )
+        elif idx == 4:
             raise Exception("Connection refused by "
                             f"{self.get_upload_url_string()}. Incorrect port?")
-        elif idx == 3:
+        elif idx == 5:
             raise Exception("Timeout hit trying to connect to "
                             f"{self.get_upload_url_string()}")
-        elif idx == 4:
+        elif idx == 6:
             raise Exception("Unexpected error trying to connect to sftp: "
                             f"{ret.before}")
 
