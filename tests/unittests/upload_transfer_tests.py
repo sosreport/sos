@@ -272,19 +272,19 @@ class S203SftpTransferTests(TransferTestCase):
     def test_connection_refused_raises(self):
         target = self._target()
         with self.assertRaisesRegex(Exception, 'Connection refused by'):
-            self._run(target, [2])
+            self._run(target, [4])
 
     def test_connection_timeout_raises(self):
         target = self._target()
         with self.assertRaisesRegex(Exception,
                                     'Timeout hit trying to connect to'):
-            self._run(target, [3])
+            self._run(target, [5])
 
     def test_unexpected_eof_raises(self):
         target = self._target()
         with self.assertRaisesRegex(
                 Exception, 'Unexpected error trying to connect to sftp'):
-            self._run(target, [4])
+            self._run(target, [6])
 
     def test_upload_timeout_raises(self):
         target = self._target()
@@ -327,6 +327,102 @@ class S203SftpTransferTests(TransferTestCase):
                                                user_dir='/users/bob'))
         child.sendline.assert_any_call(
             f'put {self.archive} {self.archive_name}')
+
+
+# Stand-in for the fingerprint ssh shows the user at "trust on first use"
+# time. The relay is under test, not the value, so it is never verified.
+CRASH_OVERRIDE_FINGERPRINT = \
+    'SHA256:x5lNCaeb8H//sLL2XIegar3Cw97zxoR1HAw/LhJs4Sk'
+
+
+@unittest.skipUnless(PEXPECT_LOADED, 'python3-pexpect is not installed')
+class S203bSftpHostKeyTests(TransferTestCase):
+    """S2-03 - SFTP host key policy and TOFU prompt relay."""
+
+    # What ret.before holds when ssh shows the "trust on first use"
+    # prompt, as captured from a live sftp session.
+    TOFU_BLOCK = (
+        "The authenticity of host 'sftp.example.com' can't be "
+        f"established.\nED25519 key fingerprint is "
+        f"{CRASH_OVERRIDE_FINGERPRINT}.\n"
+        "This key is not known by any other names\n"
+    )
+
+    def _target(self, opts=None, **attrs):
+        return make_target(UploadTarget, opts=opts,
+                           upload_url='sftp://sftp.example.com',
+                           upload_archive_name=self.archive,
+                           upload_user='sftpuser',
+                           upload_password='sftppass', **attrs)
+
+    def _run(self, target, expects, answer='yes', input_error=None):
+        """Drive upload_sftp() with a scripted pexpect conversation."""
+        child = MagicMock()
+        child.expect.side_effect = expects
+        child.before = self.TOFU_BLOCK
+        input_mock = MagicMock(return_value=answer, side_effect=input_error)
+        with patch('sos.upload.targets.is_executable', return_value=True), \
+                patch('pexpect.spawn', return_value=child) as spawn, \
+                patch('builtins.input', new=input_mock):
+            result = target.upload_sftp()
+        return result, child, spawn, input_mock
+
+    def test_interactive_run_asks_for_host_key_confirmation(self):
+        target = self._target(opts=make_opts(batch=False))
+        result, child, spawn, _ = self._run(target, [1, 0, 0])
+        self.assertTrue(result)
+        spawn.assert_called_once_with(
+            'sftp -oStrictHostKeyChecking=ask sftpuser@sftp.example.com',
+            encoding='utf-8')
+        # the user gets ample time to verify the fingerprint out-of-band
+        self.assertEqual(child.expect.call_args_list[0].kwargs['timeout'],
+                         120)
+
+    def test_batch_run_uses_strict_policy(self):
+        target = self._target()
+        result, _, spawn, _ = self._run(target, [1, 0, 0])
+        self.assertTrue(result)
+        spawn.assert_called_once_with(
+            'sftp -oStrictHostKeyChecking=yes sftpuser@sftp.example.com',
+            encoding='utf-8')
+
+    def test_quiet_run_uses_strict_policy(self):
+        target = self._target(opts=make_opts(batch=False, quiet=True))
+        result, _, spawn, _ = self._run(target, [1, 0, 0])
+        self.assertTrue(result)
+        spawn.assert_called_once_with(
+            'sftp -oStrictHostKeyChecking=yes sftpuser@sftp.example.com',
+            encoding='utf-8')
+
+    def test_batch_run_refuses_unseen_host_key(self):
+        target = self._target()
+        with self.assertRaisesRegex(
+                Exception, 'Host key verification failed.*known_hosts'):
+            self._run(target, [3])
+
+    def test_tofu_prompt_is_relayed_to_the_user(self):
+        target = self._target(opts=make_opts(batch=False))
+        result, child, _, input_mock = self._run(target, [2, 1, 0, 0])
+        self.assertTrue(result)
+        target.ui_log.info.assert_any_call(self.TOFU_BLOCK)
+        input_mock.assert_called_once()
+        child.sendline.assert_any_call('yes')
+        child.sendline.assert_any_call('sftppass')
+        child.sendline.assert_any_call(
+            f'put {self.archive} {self.archive_name}')
+        child.sendline.assert_any_call('bye')
+
+    def test_declined_tofu_prompt_refuses_connection(self):
+        target = self._target(opts=make_opts(batch=False))
+        with self.assertRaisesRegex(Exception,
+                                    'Host key verification failed'):
+            self._run(target, [2, 3], answer='no')
+
+    def test_missing_stdin_at_tofu_prompt_declines_safely(self):
+        target = self._target(opts=make_opts(batch=False))
+        with self.assertRaisesRegex(Exception,
+                                    'Host key verification failed'):
+            self._run(target, [2, 3], input_error=EOFError())
 
 
 @unittest.skipUnless(REQUESTS_LOADED, 'python3-requests is not installed')
