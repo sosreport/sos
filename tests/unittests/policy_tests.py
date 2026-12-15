@@ -14,8 +14,8 @@ from unittest.mock import patch, mock_open, MagicMock
 from avocado.utils import distro
 
 from sos.policies import Policy, import_policy, load
-from sos.policies.distros import (LinuxPolicy, ENV_HOST_SYSROOT,
-                                  OS_RELEASE)
+from sos.policies.distros import (LinuxPolicy, ENV_CONTAINER,
+                                  ENV_HOST_SYSROOT, OS_RELEASE)
 from sos.policies.distros.cos import CosPolicy
 from sos.policies.distros.redhat import (FedoraPolicy, RedHatCoreOSPolicy,
                                          RHELPolicy)
@@ -44,6 +44,10 @@ class FauxLinuxPolicy(LinuxPolicy):
     @classmethod
     def set_forbidden_paths(cls):
         return ['/etc/secret']
+
+
+class FauxContainerPolicy(FauxLinuxPolicy):
+    _tmp_dir = '/var/tmp'
 
 
 class FauxPlugin(Plugin, IndependentPlugin):
@@ -222,6 +226,21 @@ class CheckPrimaryTests(unittest.TestCase):
         self.assertTrue(
             RedHatCoreOSPolicy.check_primary(remote=self.COREOS_RELEASE)
         )
+
+
+class LinuxPolicySysrootTests(unittest.TestCase):
+    """The sysroot that a policy uses when it is given one and is also
+    running in a container that names one
+    """
+
+    def test_given_sysroot_used_over_the_one_of_the_container(self):
+        # the environment of a container that has the host mounted at /host
+        mainframe = {ENV_CONTAINER: 'oci', ENV_HOST_SYSROOT: '/host'}
+        with patch.dict('os.environ', mainframe):
+            policy = FauxContainerPolicy(sysroot='/', probe_runtime=False)
+        self.assertEqual(policy.sysroot, '/')
+        # the sysroot that was given does not hide the container
+        self.assertTrue(policy.in_container())
 
 
 class PackageManagerTests(unittest.TestCase):

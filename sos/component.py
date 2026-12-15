@@ -95,13 +95,15 @@ class SoSComponent():
         except Exception as err:
             sys.stdout.write(f"Notice: Could not set SIGTERM handler: {err}\n")
 
-        self.opts = SoSOptions(arg_defaults=self._arg_defaults)
-        if self.load_policy:
-            self.load_local_policy()
-
         # update args from component's arg_defaults definition
         self._arg_defaults.update(self.arg_defaults)
         self.opts = self.load_options()  # lgtm [py/init-calls-subclass]
+
+        # the policy is loaded for the sysroot that the options give, and it
+        # is then the policy that has the preset to finish the options with
+        if self.load_policy:
+            self.load_local_policy()
+            self.opts = self.load_preset_options(self.opts)
 
         if self.configure_logging:
             tmpdir = self.get_tmpdir_default()
@@ -264,7 +266,11 @@ class SoSComponent():
     def load_options(self):
         """Compile arguments loaded from defaults, config files, and the
         command line into a usable set of options
+
+        The preset is not applied here, as it comes from the policy, and the
+        policy is loaded with these options. See ``load_preset_options()``.
         """
+        self.preset = None
         # load the defaults defined by the component and the shared options
         opts = SoSOptions(arg_defaults=self._arg_defaults)
 
@@ -286,10 +292,21 @@ class SoSComponent():
             if os.path.exists(userconf):
                 opts.update_from_conf(userconf, self.args.component)
 
-        opts = self.apply_options_from_cmdline(opts)
+        return self.apply_options_from_cmdline(opts)
 
+    def load_preset_options(self, opts):
+        """Update a set of options with those of the preset that applies to
+        them, for a component that uses presets. That is the preset named by
+        the options, or else the one that the policy probes the host for.
+
+        :param opts:    The options loaded by ``load_options()``
+        :type opts:     ``SoSOptions``
+
+        :returns:   The options, with those of the preset merged in and the
+                    command line applied over them
+        :rtype:     ``SoSOptions``
+        """
         # user specified command line preset
-        self.preset = None
         if hasattr(opts, 'preset'):
             if opts.preset != self._arg_defaults["preset"]:
                 self.preset = self.policy.find_preset(opts.preset)
