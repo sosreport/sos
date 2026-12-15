@@ -62,10 +62,11 @@ class LinuxPolicy(Policy):
                          probe_runtime=probe_runtime,
                          remote_exec=remote_exec)
 
-        if sysroot:
-            self.sysroot = sysroot
-        else:
-            self.sysroot = self._container_init() or '/'
+        # look for a container whether or not a sysroot was given, as more
+        # than the sysroot depends on running in one. A sysroot that was
+        # given is used over the one that the container names
+        container_sysroot = self._container_init()
+        self.sysroot = sysroot or container_sysroot or '/'
 
         self.init_kernel_modules()
 
