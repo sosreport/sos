@@ -123,7 +123,7 @@ class SoSUpload(SoSComponent):
         upload_grp.add_argument("--upload-no-ssl-verify", default=False,
                                 action='store_true',
                                 help="Disable SSL verification for upload url")
-        upload_grp.add_argument("--upload-target", default='local',
+        upload_grp.add_argument("--upload-target", default=None,
                                 choices=[
                                     'redhat',
                                     'canonical',
@@ -307,6 +307,13 @@ this utility.
                 )
             cmdline_target = self.opts.upload_target
             if cmdline_target and cmdline_target != 'local':
+                if cmdline_target not in self.upload_targets:
+                    # a config file can name a target that the choices of
+                    # the command line option would have refused
+                    self.ui_log.error(
+                        f"Unknown upload target '{cmdline_target}'."
+                    )
+                    sys.exit(1)
                 self.upload_target = self.upload_targets[cmdline_target]
             else:
                 self.determine_upload_target()
