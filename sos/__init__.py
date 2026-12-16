@@ -14,7 +14,7 @@
 This module houses the i18n setup and message function. The default is to use
 gettext to internationalize messages.
 """
-__version__ = "4.12.1"
+__version__ = "4.12.2"
 
 import os
 import re
