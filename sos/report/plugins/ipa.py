@@ -19,9 +19,6 @@ class Ipa(Plugin, RedHatPlugin):
     plugin_name = 'ipa'
     profiles = ('identity', 'webserver')
 
-    ipa_server = False
-    ipa_client = False
-
     files = ('/etc/ipa',)
     packages = ('ipa-server', 'ipa-client', 'freeipa-server', 'freeipa-client')
 

@@ -86,7 +86,6 @@ CB_OPTS = SoSOptions(
           )
 CB_NOTE = "Data collection will be limited to a boot-affecting scope"
 
-NOTE_SIZE = "This preset may increase report size"
 NOTE_TIME = "This preset may increase report run time"
 NOTE_SIZE_TIME = "This preset may increase report size and run time"
 
