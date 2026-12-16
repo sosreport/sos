@@ -22,6 +22,11 @@ UNKNOWN_TARGET_CONFIG = os.path.join(
     SOS_TEST_DIR, 'upload_tests/sos_upload_unknown_target.conf'
 )
 
+# Leaves the choice of an upload target to sos
+AUTO_TARGET_CONFIG = os.path.join(
+    SOS_TEST_DIR, 'upload_tests/sos_upload_auto_target.conf'
+)
+
 # Every flag documented under the 'Upload Options' group by
 # SoSUpload.add_parser_options().
 UPLOAD_OPTIONS = [
@@ -72,7 +77,7 @@ class UploadHelpOutputTest(StageOneOutputTest):
     def test_option_choices_documented(self):
         self.assertOutputContains(r'\{auto,put,post\}')
         self.assertOutputContains(r'\{auto,https,ftp,sftp,s3\}')
-        self.assertOutputContains(r'\{redhat,canonical,generic,local\}')
+        self.assertOutputContains(r'\{redhat,canonical,generic,auto\}')
 
 
 class UploadInvalidMethodTest(StageOneOutputTest):
@@ -139,6 +144,21 @@ class UploadUnknownConfigTargetTest(StageOneOutputTest):
         self.assertOutputContains("Unknown upload target 'nosuchtarget'")
         self.assertOutputNotContains('Traceback')
         self.assertOutputNotContains('Upload target set to')
+
+
+class UploadAutoConfigTargetTest(StageOneOutputTest):
+    """An upload target of auto in a config file leaves the choice of a
+    target to sos, and is not taken for the name of a target.
+
+    :avocado: tags=stageone
+    """
+
+    sos_cmd = (f'upload --batch --config-file {AUTO_TARGET_CONFIG} '
+               f'{MISSING_ARCHIVE}')
+
+    def test_target_is_detected(self):
+        self.assertOutputContains('Upload target set to')
+        self.assertOutputNotContains('Unknown upload target')
 
 
 class UploadMissingFileTest(StageOneOutputTest):

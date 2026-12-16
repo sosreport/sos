@@ -39,7 +39,7 @@ UPLOAD_ARG_DEFAULTS = {
     'upload_s3_object_prefix': None,
     'upload_s3_region': None,
     'upload_s3_secret_key': None,
-    'upload_target': None,
+    'upload_target': 'auto',
     'upload_threads': 4,
     'upload_url': None,
     'upload_user': None,
