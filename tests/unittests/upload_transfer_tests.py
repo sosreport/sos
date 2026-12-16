@@ -67,7 +67,7 @@ class S201HttpsTransferTests(TransferTestCase):
             self.assertTrue(target.upload_https())
         requests.put.assert_called_once_with(
             'https://example.com/api', data=ANY, auth=ANY, verify=True,
-            timeout=TIMEOUT_DEFAULT)
+            timeout=TIMEOUT_DEFAULT, proxies=None)
         self.assertFalse(requests.post.called)
 
     def test_post_upload_succeeds_on_201(self):
@@ -370,7 +370,8 @@ class S203aRedHatSftpTokenTests(TransferTestCase):
             self.assertTrue(target.upload_sftp())
         requests.post.assert_called_once_with(
             RH_SFTP_TOKEN_URL,
-            headers={'Authorization': 'Bearer devtoken'}, timeout=10)
+            headers={'Authorization': 'Bearer devtoken'}, timeout=10,
+            proxies=None)
         base.assert_called_once_with(user='rhuser', password='rhtoken',
                                      user_dir='/users/rhuser')
 
@@ -414,7 +415,7 @@ class S203aRedHatSftpTokenTests(TransferTestCase):
             self.assertTrue(target.upload_sftp())
         requests.post.assert_called_once_with(
             RH_SFTP_TOKEN_URL, data=json.dumps({'isAnonymous': True}),
-            timeout=10)
+            timeout=10, proxies=None)
         base.assert_called_once_with(user='anon-user', password='anon-token',
                                      user_dir=None)
 
