@@ -23,8 +23,6 @@ class OpenStackBarbican(Plugin, DebianPlugin, UbuntuPlugin):
         'barbican-worker'
     )
 
-    requires_root = False
-
     def setup(self):
         self.add_copy_spec("/etc/barbican/")
 

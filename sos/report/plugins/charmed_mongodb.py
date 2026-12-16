@@ -19,8 +19,6 @@ import yaml
 from sos.report.plugins import Plugin, PluginOpt, UbuntuPlugin
 from sos.utilities import is_executable
 
-DATE_FORMAT = "%Y-%m-%d-%H"
-
 
 class Substrate(Enum):
     VM = "vm"

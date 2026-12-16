@@ -45,7 +45,6 @@ class LinuxPolicy(Policy):
     os_release_id = ''
     _upload_url = None
     default_container_runtime = 'docker'
-    _preferred_hash_name = None
     # collector-focused class attrs
     containerized = False
     container_image = None

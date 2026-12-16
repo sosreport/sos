@@ -16,7 +16,7 @@ class Fail2Ban(Plugin, IndependentPlugin):
     plugin_name = "fail2ban"
     profiles = ('security',)
     packages = ('fail2ban', 'fail2ban-server')
-    servicess = ('fail2ban',)
+    services = ('fail2ban',)
 
     def setup(self):
 
