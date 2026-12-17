@@ -1,0 +1,86 @@
+name: Bug report
+description: Report a problem with sos
+labels: ["Kind/Bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the problem in enough detail for us to try to reproduce it.
+        Please title the issue `[component] short description`, matching our
+        commit subject convention.
+        Note: sos archives may contain sensitive data. If you attach
+        one, consider obfuscating it first with `sos clean`, or paste only
+        the relevant excerpts.
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `sudo sos report --only-plugins <plugin>` (or the full command you used)
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: "Include relevant errors: console output, or the sos_logs directory if you cannot attach the full archive."
+    validations:
+      required: true
+  - type: input
+    id: sos-version
+    attributes:
+      label: sos version
+      description: Output of `sos --version`.
+      placeholder: "e.g. sos version 4.12.1"
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distribution and version
+      placeholder: "e.g. RHEL 10, Fedora 45, Ubuntu 26.04"
+    validations:
+      required: true
+  - type: input
+    id: install-source
+    attributes:
+      label: How was sos installed?
+      description: Leave blank if it came with the distribution's default install.
+      placeholder: "e.g. distro package (dnf/apt), snap, nightly build, from source"
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - cleaner
+        - collect
+        - completion
+        - documentation
+        - help
+        - plugin (name it in the description)
+        - policies
+        - presets
+        - report
+        - upload
+        - other
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Relevant command output
+      description: Console output, contents of the sos_logs directory, or tracebacks.
+      render: shell

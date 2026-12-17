@@ -1,0 +1,17 @@
+name: Blank issue
+description: For anything that does not fit the other templates (proposals, RFCs)
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please describe your issue as clearly as you can. If it turns out to be
+        a bug or a plugin request, we may ask you for the details the matching
+        template would have collected.
+        Please title the issue `[component] short description` when the
+        component is clear, matching our commit subject convention.
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+    validations:
+      required: true

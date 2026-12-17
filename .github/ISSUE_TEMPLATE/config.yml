@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: sos documentation
+    url: https://sos.readthedocs.io/en/main/
+    about: User and development documentation for sos.
+  - name: Ask a question
+    url: https://github.com/sosreport/sos/discussions
+    about: Usage questions and general discussion belong in Discussions, not in the issue tracker.
