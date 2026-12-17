@@ -23,8 +23,10 @@ class Fwupd(Plugin, IndependentPlugin):
         self.add_cmd_output([
             "fwupdmgr get-approved-firmware",
             "fwupdmgr get-devices --no-unreported-check",
+            "fwupdmgr get-devices --show-all-devices",
             "fwupdmgr get-history",
             "fwupdmgr get-remotes",
+            "fwupdmgr get-updates",
             # collect json format using fwupdagent
             "/usr/libexec/fwupd/fwupdagent get-devices",
             "/usr/libexec/fwupd/fwupdagent get-updates",
@@ -43,6 +45,15 @@ class Fwupd(Plugin, IndependentPlugin):
             "/etc/fwupd/redfish.conf",
             r"(Password)=(.*)",
             r"\1=********"
+        )
+
+        # fwupdmgr reports a per-device serial number for attached hardware
+        # (disks, displays, USB devices). Match only horizontal whitespace
+        # so the expression cannot run past the end of the line.
+        self.do_cmd_output_sub(
+            "fwupdmgr",
+            r"(Serial Number:)[ \t]*.*",
+            r"\1 ********"
         )
 
 
