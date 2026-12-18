@@ -65,6 +65,6 @@ class Bird(Plugin, IndependentPlugin):
     def postproc(self):
         self.do_path_regex_sub('/etc/bird(.*)?.conf',
                                r"((.*password)\s\"(.*)\"(.*))",
-                               r"\2 *******\4")
+                               r"\2 ********\4")
 
 # vim: set et ts=4 sw=4 :

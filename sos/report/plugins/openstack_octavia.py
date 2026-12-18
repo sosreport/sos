@@ -119,10 +119,10 @@ class OpenStackOctavia(Plugin):
         ]
         regexp = fr"(^\s*({'|'.join(protect_keys)})\s*=\s*)(.*)"
 
-        self.do_path_regex_sub("/etc/octavia/*", regexp, r"\1*********")
+        self.do_path_regex_sub("/etc/octavia/*", regexp, r"\1********")
         self.do_path_regex_sub(
             self.var_puppet_gen + "/etc/octavia/*",
-            regexp, r"\1*********"
+            regexp, r"\1********"
         )
 
 

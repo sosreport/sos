@@ -56,9 +56,9 @@ class OpenStackHorizon(Plugin):
         for regpath in [r"/etc/openstack-dashboard/.*\.json",
                         "/etc/openstack-dashboard/local_settings$",
                         "/etc/openstack-dashboard/local_settings.py$"]:
-            self.do_path_regex_sub(regpath, regexp, r"\1*********")
+            self.do_path_regex_sub(regpath, regexp, r"\1********")
             self.do_path_regex_sub(var_puppet_gen + regpath,
-                                   regexp, r"\1*********")
+                                   regexp, r"\1********")
 
 
 class DebianHorizon(OpenStackHorizon, DebianPlugin):

@@ -341,7 +341,7 @@ class RedHatNetworking(Networking, RedHatPlugin):
         self.do_path_regex_sub(
             "/etc/nmstate",
             r"(\s+(mka-cak|private-key-password|psk|password):).*",
-            r"\1 ******"
+            r"\1 ********"
         )
 
 
@@ -391,7 +391,7 @@ class UbuntuNetworking(Networking, UbuntuPlugin, DebianPlugin):
         self.do_path_regex_sub(
             r"/(etc|lib|run)/netplan/.*",
             rf"^(\s+(?:{netplan_secret_keys})\s*:\s*).+$",
-            r"\1******"
+            r"\1********"
         )
 
 

@@ -449,5 +449,5 @@ class CharmedMongoDB(Plugin, UbuntuPlugin):
         self.do_path_regex_sub(
             f"{base_conf}/*",
             regexp=r'("queryPassword": ")[^"]*"',
-            subst=r"\1*********",
+            subst=r"\1********",
         )

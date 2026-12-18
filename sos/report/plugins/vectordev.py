@@ -33,7 +33,7 @@ class VectorDev(Plugin, IndependentPlugin):
 
         # Redact yaml and ini style "key (:|=) value".
         keys_regex = fr"(^\s*({'|'.join(protect_keys)})\s*(:|=)\s*)(.*)"
-        sub_regex = r"\1*********"
+        sub_regex = r"\1********"
         self.do_path_regex_sub(vector_config_path, keys_regex, sub_regex)
         # Redact certificates
         self.do_file_private_sub(vector_config_path)

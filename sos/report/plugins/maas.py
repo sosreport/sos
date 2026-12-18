@@ -189,7 +189,7 @@ class MAAS(Plugin, UbuntuPlugin):
         self.do_path_regex_sub(
             r"(.*)\.(conf|yaml|yml|toml)$",
             r"((?:.*secret|.*password|.*pass)(?::\s*|=\s*))(.*)",
-            r"\1*****"
+            r"\1********"
         )
 
 # vim: set et ts=4 sw=4 :

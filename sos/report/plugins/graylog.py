@@ -35,14 +35,14 @@ class Graylog(Plugin, IndependentPlugin):
         self.do_path_regex_sub(
             r"/etc/graylog/.*\.conf$",
             r"(?i)^(\s*[^#\n]*(password|secret|token|key|_sha\d*)\s*=\s*).*$",
-            r"\1******"
+            r"\1********"
         )
 
         # Obfuscate credentials embedded in URLs (user:password@host)
         self.do_cmd_output_sub(
             "systemctl status graylog-server",
             r"(://)[^:@/\s]+:[^@/\s]+@",
-            r"\1******:******@"
+            r"\1********:********@"
         )
 
 # vim: set et ts=4 sw=4 :

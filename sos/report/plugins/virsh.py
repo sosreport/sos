@@ -116,7 +116,7 @@ class LibvirtClient(Plugin, IndependentPlugin):
             #
             #   passwd="hackme"
             # To:
-            #   passwd="******"
+            #   passwd="********"
             #
-            self.do_path_regex_sub(path_exp, match_exp, r"\1******\3")
+            self.do_path_regex_sub(path_exp, match_exp, r"\1********\3")
 # vim: et ts=4 sw=4

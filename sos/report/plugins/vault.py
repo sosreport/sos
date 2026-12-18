@@ -48,7 +48,7 @@ class Vault(Plugin, UbuntuPlugin):
         self.do_file_sub(
             "/var/snap/vault/common/vault.hcl",
             r"(password\s?=\s?).*",
-            r"\1******"
+            r"\1********"
         )
 
 # vim: set et ts=4 sw=4 :

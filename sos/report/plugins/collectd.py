@@ -55,8 +55,8 @@ class Collectd(Plugin, IndependentPlugin):
         regexp = fr"(^[#]*\s*({'|'.join(protect_keys)})\s* \s*)(.*)"
         self.do_path_regex_sub(
             "/etc/collectd.d/*.conf",
-            regexp, r'\1"*********"'
+            regexp, r'\1"********"'
         )
-        self.do_file_sub("/etc/collectd.conf", regexp, r'\1"*********"')
+        self.do_file_sub("/etc/collectd.conf", regexp, r'\1"********"')
 
 # vim: set et ts=4 sw=4 :

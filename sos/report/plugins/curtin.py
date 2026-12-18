@@ -47,11 +47,11 @@ class Curtin(Plugin, IndependentPlugin):
         for file in curtin_files:
             self.do_file_sub(
                 file, match_exp_multil,
-                r"\1\2*********"
+                r"\1\2********"
             )
             self.do_file_sub(
                 file, match_exp,
-                r"\1\2*********"
+                r"\1\2********"
             )
 
 # vim: set et ts=4 sw=4 :

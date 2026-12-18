@@ -41,7 +41,7 @@ class OpenStackEDPM(Plugin, RedHatPlugin):
         regexp = r'(".*(key|password|pass|secret|database_connection))' \
                  r'([":\s]+)(.*[^"])([",]+)'
         for path in self.edpm_log_paths:
-            self.do_path_regex_sub(path, regexp, r'\1\3*********\5')
+            self.do_path_regex_sub(path, regexp, r'\1\3********\5')
 
         protect_keys = [
             ".*_key",
@@ -57,12 +57,12 @@ class OpenStackEDPM(Plugin, RedHatPlugin):
         self.do_path_regex_sub(
             r"/var/lib/openstack/.*",
             fr"(^\s*({'|'.join(protect_keys)})\s*=\s*)(.*)",
-            r"\1*********"
+            r"\1********"
         )
         self.do_path_regex_sub(
             r"/var/lib/openstack/.*",
             fr"(^\s*({join_con_keys})\s*=\s*(.*)://(\w*):)(.*)(@(.*))",
-            r"\1*********\6"
+            r"\1********\6"
         )
 
 # vim: set et ts=4 sw=4 :

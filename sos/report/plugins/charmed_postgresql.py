@@ -187,7 +187,7 @@ class CharmedPostgreSQL(Plugin, UbuntuPlugin):
         self.do_path_regex_sub(
             f"{PATHS['PATRONI_CONF']}/*",
             r'(password: )"?.*"?',
-            r'\1"*********"',
+            r'\1"********"',
         )
 
         # https://pgbackrest.org/configuration.html#section-repository/option-repo-s3-key
@@ -195,12 +195,12 @@ class CharmedPostgreSQL(Plugin, UbuntuPlugin):
         self.do_path_regex_sub(
             f"{PATHS['PGBACKREST_CONF']}/pgbackrest.conf",
             r'(.*s3-key.*=).*',
-            r'\1*********',
+            r'\1********',
         )
 
         # https://www.pgbouncer.org/config.html#authentication-file-format
         self.do_path_regex_sub(
             f"{PATHS['PGBOUNCER_CONF']}/pgbouncer/userlist.txt",
             r'(".*" )".*"',
-            r'\1"*********"',
+            r'\1"********"',
         )

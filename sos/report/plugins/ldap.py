@@ -22,7 +22,7 @@ class Ldap(Plugin):
         self.add_copy_spec("/etc/ldap.conf")
 
     def postproc(self):
-        self.do_file_sub("/etc/ldap.conf", r"(\s*bindpw\s*)\S+", r"\1******")
+        self.do_file_sub("/etc/ldap.conf", r"(\s*bindpw\s*)\S+", r"\1********")
 
 
 class RedHatLdap(Ldap, RedHatPlugin):

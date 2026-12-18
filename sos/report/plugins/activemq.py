@@ -35,7 +35,7 @@ class ActiveMq(Plugin, DebianPlugin):
         self.do_file_sub(
             '/etc/activemq/activemq.xml',
             r'(\s*password=")[^"]*(".*)',
-            r"\1******\2"
+            r"\1********\2"
         )
 
 

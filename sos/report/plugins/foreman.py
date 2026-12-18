@@ -455,7 +455,7 @@ class Foreman(Plugin):
         self.do_cmd_output_sub(
             "from settings where",
             r"(http(s)?://)\S+:\S+(@.*)",
-            r"\1******:******\3")
+            r"\1********:********\3")
 
 # Let the base Foreman class handle the string substitution of the apachepkg
 # attr so we can keep all log definitions centralized in the main class

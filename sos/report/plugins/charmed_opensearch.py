@@ -142,5 +142,5 @@ class CharmedOpenSearch(Plugin, UbuntuPlugin):
         self.do_path_regex_sub(
             f"{opensearch_config_file}",
             r"(\s*plugins\.security\.ssl\..+password\s*:\s+).*",
-            r'\1"*********"',
+            r'\1"********"',
         )

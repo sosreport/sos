@@ -126,7 +126,7 @@ class Microk8s(Plugin, UbuntuPlugin):
 
     def postproc(self):
         rsub = r'(certificate-authority-data:|token:)\s.*'
-        self.do_cmd_output_sub(self.microk8s_cmd, rsub, r'\1 "**********"')
+        self.do_cmd_output_sub(self.microk8s_cmd, rsub, r'\1 "********"')
 
         protect_keys = [
             "certificate-authority-data",
@@ -139,7 +139,7 @@ class Microk8s(Plugin, UbuntuPlugin):
 
         self.do_path_regex_sub(
             "/var/snap/microk8s/current/credentials/client.config",
-            key_regex, r"\1*********"
+            key_regex, r"\1********"
         )
 
 # vim: set et ts=4 sw=4

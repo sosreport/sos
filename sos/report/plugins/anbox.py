@@ -120,12 +120,12 @@ class Anbox(Plugin, IndependentPlugin):
         self.do_cmd_output_sub(
             "amc config show",
             r"(?i)(\s*.*(?:fingerprint|token|secret|password|key)\s*:\s*)(.*)",
-            r"\1******"
+            r"\1********"
         )
 
         self.do_cmd_output_sub(
             "amc info",
             r"(?i)(\s*.*(?:fingerprint|token|secret|password|key)\s*:\s*)(.*)",
-            r"\1******"
+            r"\1********"
         )
 # vim: set et ts=4 sw=4 :

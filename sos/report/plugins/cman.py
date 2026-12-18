@@ -59,7 +59,7 @@ class Cman(Plugin, RedHatPlugin):
         self.do_path_regex_sub(
             r"/var/lib/luci/etc/.*\.ini",
             r"(.*secret\s*=\s*)\S+",
-            r"\1******"
+            r"\1********"
         )
 
 # vim: et ts=4 sw=4

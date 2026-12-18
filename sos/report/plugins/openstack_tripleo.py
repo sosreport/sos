@@ -39,6 +39,6 @@ class OpenStackTripleO(Plugin, IndependentPlugin):
         regexp = r'(".*(key|password|pass|secret|database_connection))' \
                  r'([":\s]+)(.*[^"])([",]+)'
         for path in self.tripleo_log_paths:
-            self.do_path_regex_sub(path, regexp, r'\1\3*********\5')
+            self.do_path_regex_sub(path, regexp, r'\1\3********\5')
 
 # vim: set et ts=4 sw=4 :

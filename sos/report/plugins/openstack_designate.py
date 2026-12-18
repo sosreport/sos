@@ -93,10 +93,10 @@ class OpenStackDesignate(Plugin):
         ]
         regexp = fr"(^\s*({'|'.join(protect_keys)})\s*=\s*)(.*)"
 
-        self.do_path_regex_sub("/etc/designate/*", regexp, r"\1*********")
+        self.do_path_regex_sub("/etc/designate/*", regexp, r"\1********")
         self.do_path_regex_sub(
             self.var_puppet_gen + "/etc/designate/*",
-            regexp, r"\1*********"
+            regexp, r"\1********"
         )
 
 

@@ -33,6 +33,6 @@ class OvirtProviderOvn(Plugin, RedHatPlugin):
     def postproc(self):
         self.do_file_sub(self.provider_conf,
                          r'(ovirt-sso-client-secret\s*=\s*)(.*)',
-                         r'\1*************')
+                         r'\1********')
 
 # vim: set et ts=4 sw=4 :

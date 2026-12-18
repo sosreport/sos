@@ -52,7 +52,7 @@ class Telegraf(Plugin, IndependentPlugin):
         # Obfuscate passwords and keys
         self.do_path_regex_sub(fr"({'|'.join(telegraf_path_exps)})",
                                match_exp,
-                               r"\1*********")
+                               r"\1********")
 
         # Obfuscate certs
         self.do_file_private_sub(telegraf_path_exps[0])

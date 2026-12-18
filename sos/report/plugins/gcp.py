@@ -262,15 +262,15 @@ class GCP(Plugin, IndependentPlugin):
                         self.safe_redact_key(attrs, key)
 
     def postproc(self):
-        # e.g. password: my_secret_password -> password: ******
-        #      credentials: bearer_token_xyz -> credentials: ******
+        # e.g. password: my_secret_password -> password: ********
+        #      credentials: bearer_token_xyz -> credentials: ********
         self.do_file_sub(
             "/etc/google-cloud-ops-agent/config.yaml",
             r'([a-zA-Z0-9_.-]*'
             r'(?:password|secret|token|api_key|access_key|private_key'
             r'|credentials)'
             r'[a-zA-Z0-9_.-]*[ \t]*:[ \t]*)[^\s#]+',
-            r'\1******',
+            r'\1********',
         )
         self.do_paths_http_sub([
             "/etc/google-cloud-ops-agent/config.yaml",

@@ -63,12 +63,12 @@ class OpenStackMasakari(Plugin, UbuntuPlugin):
         self.do_path_regex_sub(
             f"{self.config_dir}/*",
             fr"(^\s*({'|'.join(protect_keys)})\s*=\s*)(.*)",
-            r"\1*********"
+            r"\1********"
         )
         self.do_path_regex_sub(
             f"{self.config_dir}/*",
             fr"(^\s*({join_con_keys})\s*=\s*(.*)://(\w*):)(.*)(@(.*))",
-            r"\1*********\6"
+            r"\1********\6"
         )
 
 

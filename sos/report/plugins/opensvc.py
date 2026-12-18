@@ -86,7 +86,7 @@ class Opensvc(Plugin, IndependentPlugin):
         # to
         #
         # [hb#2]
-        # secret = ****************************
+        # secret = ********
         # type = relay
         # timeout = 30
 
@@ -94,7 +94,7 @@ class Opensvc(Plugin, IndependentPlugin):
         self.do_file_sub(
             "/etc/opensvc/cluster.conf",
             regexp,
-            r"\1****************************"
+            r"\1********"
         )
 
 # vim: set et ts=4 sw=4 :

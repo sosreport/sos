@@ -109,6 +109,6 @@ class Systemd(Plugin, IndependentPlugin):
             self.do_cmd_output_sub(
                 cmd,
                 r"(http(s)?://)\S+:\S+(@.*)",
-                r"\1******:******\3")
+                r"\1********:********\3")
 
 # vim: set et ts=4 sw=4 :

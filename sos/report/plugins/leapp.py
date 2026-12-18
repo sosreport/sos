@@ -41,7 +41,7 @@ class Leapp(Plugin, RedHatPlugin):
         # repo files such as leapp_upgrade_repositories.repo
         self.do_path_regex_sub(r"/etc/leapp/files/",
                                r"(password[ \t]*=[ \t]*)[^\r\n]*",
-                               r"\1******")
+                               r"\1********")
         self.do_paths_http_sub([
             "/etc/leapp/files/",
             "/etc/leapp/actor_conf.d/"

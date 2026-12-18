@@ -308,7 +308,7 @@ class CephMON(Plugin, RedHatPlugin, UbuntuPlugin):
             for key in keys:
                 creg = fr'(((.*)({key}\\\": ))((\\\"(.*?)\\\")(.*)))'
                 self.do_cmd_output_sub(
-                        'ceph config-key dump', creg, r'\2\"******\"\8'
+                        'ceph config-key dump', creg, r'\2\"********\"\8'
                 )
         else:
             keys = [
@@ -322,7 +322,7 @@ class CephMON(Plugin, RedHatPlugin, UbuntuPlugin):
 
             creg = fr"((\".*({'|'.join(keys)})\":) \")(.*)(\".*)"
             self.do_cmd_output_sub(
-                    'ceph config-key dump', creg, r'\1*******\5'
+                    'ceph config-key dump', creg, r'\1********\5'
             )
 
         self.do_cmd_private_sub('ceph config-key dump')
