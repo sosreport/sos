@@ -43,7 +43,7 @@ These instructions apply when writing new plugins, or modifying collections for 
   - See the `unpackaged` plugin (`sos.report.plugins.unpackaged`) for an example.
 - When operating with host filesystem paths, use the `Plugin.path_*()` methods instead of the analogous `os` module functions where possible to account for differing sysroots.
 - If a collection contains sensitive information, you _must_ obfuscate that information. Use the `Plugin.postproc()` method as the entrypoint for doing so.
-  - The sos-style standard for obfuscations is to replace the sensitive values with "******", regardless of the length of the sensitive value.
+  - The sos-style standard for obfuscations is to replace the sensitive values with "********", regardless of the length of the sensitive value.
   - In the case of key-value obfuscations, you can obfuscate the value only, leaving the key in plaintext to assist reviewers with context.
 - All new Plugins should include a docstring that describes the use and collections performed by the Plugin, so that the `sos help` output for the plugin is useful.
   - See the `kernel` plugin (`sos.report.plugins.kernel`) for an example.
