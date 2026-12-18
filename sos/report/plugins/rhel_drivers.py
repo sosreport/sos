@@ -26,4 +26,4 @@ class RhelDrivers(Plugin, RedHatPlugin):
             "rhel-drivers --verbose list --available",
         ])
 
-# vim: et ts=4 sw=4
+# vim: set et ts=4 sw=4 :

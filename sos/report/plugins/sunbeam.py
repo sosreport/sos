@@ -188,4 +188,4 @@ class Sunbeam(Plugin, UbuntuPlugin):
         self.do_cmd_private_sub('sunbeam manifest show')
 
 
-# vim: et ts=4 sw=4
+# vim: set et ts=4 sw=4 :

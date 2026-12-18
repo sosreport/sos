@@ -48,4 +48,4 @@ class Dlm(Plugin, IndependentPlugin):
                 suggest_filename=f"dlm_locks_{lockspace}"
             )
 
-# vim: et ts=4 sw=4
+# vim: set et ts=4 sw=4 :

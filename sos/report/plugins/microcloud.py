@@ -89,4 +89,4 @@ class MicroCloud(Plugin, UbuntuPlugin):
                 suggest_filename=f"microcloud_sql_{file_suffix}",
             )
 
-# vim: set et ts=4 sw=4
+# vim: set et ts=4 sw=4 :

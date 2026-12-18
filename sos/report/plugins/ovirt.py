@@ -268,4 +268,4 @@ class Ovirt(Plugin, RedHatPlugin):
         self.do_path_regex_sub(r"/etc/ovirt-engine/aaa/.*\.properties", regexp,
                                r"\1*********")
 
-# vim: expandtab tabstop=4 shiftwidth=4
+# vim: set et ts=4 sw=4 :

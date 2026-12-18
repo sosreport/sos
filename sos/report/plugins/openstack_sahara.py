@@ -86,4 +86,4 @@ class RedHatSahara(OpenStackSahara, RedHatPlugin):
         self.add_copy_spec("/etc/sudoers.d/sahara*")
 
 
-# vim: et ts=4 sw=4
+# vim: set et ts=4 sw=4 :

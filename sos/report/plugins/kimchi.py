@@ -27,4 +27,4 @@ class Kimchi(Plugin, IndependentPlugin):
         else:
             self.add_copy_spec('/var/log/kimchi/')
 
-# vim: expandtab tabstop=4 shiftwidth=4
+# vim: set et ts=4 sw=4 :

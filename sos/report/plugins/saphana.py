@@ -68,4 +68,4 @@ class Saphana(Plugin, RedHatPlugin):
                 suggest_filename=py_fname
             )
 
-# vim: et ts=4 sw=4
+# vim: set et ts=4 sw=4 :

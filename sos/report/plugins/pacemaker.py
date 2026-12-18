@@ -169,4 +169,4 @@ class RedHatPacemaker(Pacemaker, RedHatPlugin):
     def postproc(self):
         self.postproc_pcs()
 
-# vim: et ts=4 sw=4
+# vim: set et ts=4 sw=4 :

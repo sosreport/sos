@@ -44,4 +44,4 @@ class Vhostmd(Plugin, RedHatPlugin):
                                 suggest_filename="virt_metrics"
                             )
 
-# vim: et ts=4 sw=4
+# vim: set et ts=4 sw=4 :

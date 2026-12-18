@@ -42,4 +42,4 @@ class Crypto(Plugin, IndependentPlugin):
             "update-crypto-policies --is-applied"
         ])
 
-# vim: et ts=4 sw=4
+# vim: set et ts=4 sw=4 :
