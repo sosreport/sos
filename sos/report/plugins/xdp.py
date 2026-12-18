@@ -18,3 +18,5 @@ class Xdp(Plugin, IndependentPlugin):
 
     def setup(self):
         self.add_cmd_output('xdp-loader status')
+
+# vim: set et ts=4 sw=4 :

@@ -58,4 +58,4 @@ class Telegraf(Plugin, IndependentPlugin):
         self.do_file_private_sub(telegraf_path_exps[0])
 
 
-# vim: et ts=4 sw=4
+# vim: set et ts=4 sw=4 :

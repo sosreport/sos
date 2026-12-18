@@ -29,4 +29,4 @@ class RhvAnalyzer(Plugin, RedHatPlugin):
             f"{tool_name} --json"
         ])
 
-# vim: expandtab tabstop=4 shiftwidth=4
+# vim: set et ts=4 sw=4 :

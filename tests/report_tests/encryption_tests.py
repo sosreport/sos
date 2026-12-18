@@ -57,3 +57,5 @@ class EncryptedCleanedReportTest(EncryptedReportTest):
             'ip_addr',
             self.sysinfo['pre']['networking']['ip_addr']
         )
+
+# vim: set et ts=4 sw=4 :

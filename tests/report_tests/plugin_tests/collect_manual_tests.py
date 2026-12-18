@@ -39,3 +39,5 @@ class CollectManualTest(StageOneReportTest):
         self.assertTrue(
             any(c['name'] == 'digests.json' for c in pyman['collections'])
         )
+
+# vim: set et ts=4 sw=4 :

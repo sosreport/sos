@@ -43,4 +43,4 @@ class Gfs2(Plugin, IndependentPlugin):
                                 tags="tunegfs2_l")
 
 
-# vim: et ts=4 sw=4
+# vim: set et ts=4 sw=4 :

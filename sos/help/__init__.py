@@ -303,3 +303,5 @@ class HelpSection():
         for section in self.sections:
             print('')
             self.sections[section].display()
+
+# vim: set et ts=4 sw=4 :

@@ -48,3 +48,5 @@ class rhbz1950350(StageTwoReportTest):
             'var/log/clean_config_test.txt',
             'sosexample.com'
         )
+
+# vim: set et ts=4 sw=4 :

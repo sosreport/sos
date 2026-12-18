@@ -44,3 +44,5 @@ class JujuAgentConfScrubbedTest(StageTwoReportTest):
         for text in check_text_scrub:
             self.assertFileNotHasContent(
                 '/var/lib/juju/agents/machine-0/agent.conf', text)
+
+# vim: set et ts=4 sw=4 :

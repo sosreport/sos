@@ -33,4 +33,4 @@ class MvCLI(Plugin, IndependentPlugin):
 
         self.add_cmd_output([f"/opt/marvell/bin/mvcli {s}" for s in subcmds])
 
-# vim: et ts=4 sw=4
+# vim: set et ts=4 sw=4 :

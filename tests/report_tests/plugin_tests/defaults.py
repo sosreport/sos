@@ -48,3 +48,5 @@ class DefaultCollectionsTest(StageTwoReportTest):
         assert \
             'journal_cups' in ent['tags'], \
             f"Journal tags not correct: {ent['tags']}"
+
+# vim: set et ts=4 sw=4 :

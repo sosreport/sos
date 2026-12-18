@@ -253,3 +253,5 @@ class DebianOVNCentral(OVNCentral, DebianPlugin, UbuntuPlugin):
 
     ovn_controller_sock_regex = 'ovn-controller.*.ctl'
     ovn_northd_sock_regex = 'ovn-northd.*.ctl'
+
+# vim: set et ts=4 sw=4 :

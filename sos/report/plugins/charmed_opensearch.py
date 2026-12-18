@@ -144,3 +144,5 @@ class CharmedOpenSearch(Plugin, UbuntuPlugin):
             r"(\s*plugins\.security\.ssl\..+password\s*:\s+).*",
             r'\1"*********"',
         )
+
+# vim: set et ts=4 sw=4 :

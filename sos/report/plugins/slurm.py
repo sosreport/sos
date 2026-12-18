@@ -136,3 +136,5 @@ class Slurm(Plugin, UbuntuPlugin, RedHatPlugin):
                 f'{conf_path}/slurmdbd.conf',
                 slurmdbd_key_regex, sub
             )
+
+# vim: set et ts=4 sw=4 :

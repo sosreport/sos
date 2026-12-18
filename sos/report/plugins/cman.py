@@ -62,4 +62,4 @@ class Cman(Plugin, RedHatPlugin):
             r"\1******"
         )
 
-# vim: et ts=4 sw=4
+# vim: set et ts=4 sw=4 :

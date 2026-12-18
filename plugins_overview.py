@@ -140,3 +140,5 @@ if (len(sys.argv) > 1) and (sys.argv[1] == "csv"):
             print(out)
 else:
     print(json.dumps(plugs_data))
+
+# vim: set et ts=4 sw=4 :

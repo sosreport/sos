@@ -51,3 +51,5 @@ class SoSIPParser(SoSCleanerParser):
             workdir, self.regex_pattern, strict_tokenisation,
             no_update=no_update)
         super().__init__(config, skip_cleaning_files, strict_tokenisation)
+
+# vim: set et ts=4 sw=4 :

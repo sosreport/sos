@@ -35,3 +35,5 @@ class UnicodeOpenTest(StageTwoReportTest):
     def test_obfuscation_complete(self):
         # make sure that we didn't stop processing the file after the unicode
         self.assertFileNotHasContent('tmp/sos-test-unicode.txt', '192.168.1.1')
+
+# vim: set et ts=4 sw=4 :

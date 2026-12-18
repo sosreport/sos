@@ -1900,3 +1900,5 @@ class StrictTokenisationTests(unittest.TestCase):
         rn, _ = self.kw_parser_nonstrict.parse_line(line)
         self.assertNotIn('secret', rs)
         self.assertNotIn('secret', rn)
+
+# vim: set et ts=4 sw=4 :

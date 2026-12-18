@@ -144,3 +144,5 @@ class ExistingArchiveCleanTmpTest(StageTwoReportTest):
         self.assertTrue(
             self.archive.startswith(os.getenv('AVOCADO_TESTS_COMMON_TMPDIR'))
         )
+
+# vim: set et ts=4 sw=4 :

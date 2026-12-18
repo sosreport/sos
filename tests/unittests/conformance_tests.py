@@ -59,3 +59,5 @@ class PluginConformance(unittest.TestCase):
     def test_plugin_architectures_set_correctly(self):
         for plug in self.plug_classes:
             self.assertIsInstance(plug.architectures, (tuple, type(None)))
+
+# vim: set et ts=4 sw=4 :

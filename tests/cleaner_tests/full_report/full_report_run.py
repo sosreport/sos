@@ -95,3 +95,5 @@ class FullCleanTest(StageTwoReportTest):
         else:
             new_content = "\n".join(f for f in content)
             self.fail(f'IP appears in files: {new_content}')
+
+# vim: set et ts=4 sw=4 :

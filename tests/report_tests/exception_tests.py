@@ -67,3 +67,5 @@ class InvalidPluginDisableTest(StageOneReportTest):
     def test_caught_invalid_plugin_name(self):
         self.assertOutputContains("Requested to skip non-existing plugin "
                                   "'foobar'")
+
+# vim: set et ts=4 sw=4 :

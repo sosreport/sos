@@ -129,4 +129,4 @@ class Sapnw(Plugin, RedHatPlugin):
         self.collect_list_instances()
         self.collect_list_dbs()
 
-# vim: et ts=4 sw=4
+# vim: set et ts=4 sw=4 :

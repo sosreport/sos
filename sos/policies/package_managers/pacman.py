@@ -23,3 +23,5 @@ class PacmanPackageManager(PackageManager):
         for pkg in pkg_list.splitlines():
             name, version = pkg.split(" ")
             yield (name, version, None)
+
+# vim: set et ts=4 sw=4 :

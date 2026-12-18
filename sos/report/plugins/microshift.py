@@ -178,3 +178,5 @@ class Microshift(Plugin, RedHatPlugin):
                 f'{_subdir} {_namespaces_to_collect}',
                 suggest_filename='inspect_namespaces.log',
                 timeout=Microshift.plugin_timeout)
+
+# vim: set et ts=4 sw=4 :

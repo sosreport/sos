@@ -78,3 +78,5 @@ class OpenshiftOVN(Plugin, RedHatPlugin):
             'certutil -L -d sql:/etc/ipsec.d'],
             container='ovn-ipsec',
             runtime='crio')
+
+# vim: set et ts=4 sw=4 :

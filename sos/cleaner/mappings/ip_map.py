@@ -213,3 +213,5 @@ class SoSIPMap(SoSMap):
             _obf_network_s = str(_obf_network)
             self._networks[network] = _obf_network
             self.insert_to_dataset(str(network), _obf_network_s)
+
+# vim: set et ts=4 sw=4 :

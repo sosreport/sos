@@ -34,3 +34,5 @@ class SoSUsernameParser(SoSCleanerParser):
 
     def _parse_line(self, line):
         return line, 0
+
+# vim: set et ts=4 sw=4 :

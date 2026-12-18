@@ -54,3 +54,5 @@ class LongObfuscatedFilenameTest(StageTwoReportTest):
 
     def test_shortening_logged(self):
         self.assertSosLogContains('Obfuscated name exceeds 255 bytes')
+
+# vim: set et ts=4 sw=4 :

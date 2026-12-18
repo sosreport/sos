@@ -18,3 +18,5 @@ class UnicodeTest(Plugin, IndependentPlugin):
 
     def setup(self):
         self.add_copy_spec('/tmp/sos-test-unicode.txt')
+
+# vim: set et ts=4 sw=4 :

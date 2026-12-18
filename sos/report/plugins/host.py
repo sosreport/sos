@@ -52,3 +52,5 @@ class Host(Plugin, IndependentPlugin):
             'TERM',
             'COLORTERM'
         ])
+
+# vim: set et ts=4 sw=4 :

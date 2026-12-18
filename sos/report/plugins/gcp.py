@@ -281,3 +281,5 @@ class GCP(Plugin, IndependentPlugin):
         """ Redact keys """
         if key in dict_obj:
             dict_obj[key] = cls.REDACTED
+
+# vim: set et ts=4 sw=4 :

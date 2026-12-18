@@ -49,3 +49,5 @@ class TarballArchive(SoSObfuscationArchive):
         if self.tarobj.firstmember.isdir():
             return self.tarobj.firstmember.name
         return ''
+
+# vim: set et ts=4 sw=4 :

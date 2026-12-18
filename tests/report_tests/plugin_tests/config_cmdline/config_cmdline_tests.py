@@ -88,3 +88,5 @@ class OnlyPluginConfigCmdlineTest(StageTwoReportTest):
         self.assertSosLogContains(f"effective options now: .*{options}")
         self.assertPluginIncluded('kernel')
         self.assertPluginNotIncluded('host')
+
+# vim: set et ts=4 sw=4 :

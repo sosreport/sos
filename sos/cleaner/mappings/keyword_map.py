@@ -33,3 +33,5 @@ class SoSKeywordMap(SoSMap):
         if self.value_known(_ob_item):
             return self.sanitize_item(item)
         return _ob_item
+
+# vim: set et ts=4 sw=4 :

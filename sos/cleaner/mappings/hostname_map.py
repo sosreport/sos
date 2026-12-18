@@ -282,3 +282,5 @@ class SoSHostnameMap(SoSMap):
             self._domains[dname] = f"obfuscateddomain{self.domain_count}"
             self.domain_count += 1
         return self._domains[dname]
+
+# vim: set et ts=4 sw=4 :

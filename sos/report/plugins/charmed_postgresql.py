@@ -204,3 +204,5 @@ class CharmedPostgreSQL(Plugin, UbuntuPlugin):
             r'(".*" )".*"',
             r'\1"*********"',
         )
+
+# vim: set et ts=4 sw=4 :

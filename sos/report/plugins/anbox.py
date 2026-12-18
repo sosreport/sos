@@ -128,4 +128,5 @@ class Anbox(Plugin, IndependentPlugin):
             r"(?i)(\s*.*(?:fingerprint|token|secret|password|key)\s*:\s*)(.*)",
             r"\1******"
         )
+
 # vim: set et ts=4 sw=4 :

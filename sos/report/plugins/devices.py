@@ -21,4 +21,4 @@ class Devices(Plugin, IndependentPlugin):
     def setup(self):
         self.add_cmd_output("udevadm info --export-db")
 
-# vim: et ts=4 sw=4
+# vim: set et ts=4 sw=4 :

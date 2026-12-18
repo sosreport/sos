@@ -26,3 +26,5 @@ class DefaultEnv(Plugin, IndependentPlugin):
         )
 
         self.add_env_var(['TORVALDS', 'GREATESTSPORT'])
+
+# vim: set et ts=4 sw=4 :

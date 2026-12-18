@@ -32,3 +32,5 @@ class GlusterBlock(Plugin, RedHatPlugin):
                 self.add_copy_spec(file, limit)
         else:
             self.add_copy_spec("/var/log/gluster-block")
+
+# vim: set et ts=4 sw=4 :

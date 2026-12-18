@@ -39,3 +39,5 @@ class Krb5PluginTest(StageTwoReportTest):
     @redhat_only
     def test_redhat_kdcdir_collected(self):
         self.assertFileGlobInArchive('/var/kerberos/krb5kdc/*')
+
+# vim: set et ts=4 sw=4 :

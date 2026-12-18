@@ -57,3 +57,5 @@ class Vdo(Plugin, RedHatPlugin):
                     )
 
 # vim set et ts=4 sw=4 :
+
+# vim: set et ts=4 sw=4 :

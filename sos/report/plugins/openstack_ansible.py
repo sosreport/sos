@@ -40,3 +40,5 @@ class OpenStackAnsible(Plugin, IndependentPlugin):
                 secrets_file,
                 regexp,
                 r"\1*********")
+
+# vim: set et ts=4 sw=4 :

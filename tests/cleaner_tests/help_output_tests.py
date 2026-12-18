@@ -34,3 +34,5 @@ class MaskHelpTest(CleanHelpTest):
     """
 
     sos_cmd = 'mask --help'
+
+# vim: set et ts=4 sw=4 :

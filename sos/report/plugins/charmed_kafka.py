@@ -224,3 +224,5 @@ class CharmedKafka(Plugin, UbuntuPlugin):
             r'(password=")[^"]*',
             r"\1*********",
         )
+
+# vim: set et ts=4 sw=4 :

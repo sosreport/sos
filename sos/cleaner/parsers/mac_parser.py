@@ -95,3 +95,5 @@ class SoSMacParser(SoSCleanerParser):
                 new_match = self.mapping.get(stripped_match)
                 line = line.replace(stripped_match, new_match)
         return line, count
+
+# vim: set et ts=4 sw=4 :

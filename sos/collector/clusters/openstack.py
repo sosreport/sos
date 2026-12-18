@@ -66,3 +66,5 @@ class rhosp(Cluster):
         except Exception as err:
             self.log_error(f"Error getting {_t} host addresses: {err}")
         return _nodes
+
+# vim: set et ts=4 sw=4 :

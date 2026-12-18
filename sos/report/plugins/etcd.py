@@ -68,4 +68,4 @@ class Etcd(Plugin, RedHatPlugin):
             container=etcd_con
         )
 
-# vim: et ts=5 sw=4
+# vim: set et ts=4 sw=4 :

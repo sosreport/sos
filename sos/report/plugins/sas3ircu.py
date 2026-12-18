@@ -37,4 +37,4 @@ class SAS3ircu(Plugin, IndependentPlugin):
                 self.add_cmd_output(f"sas3ircu {sas_num} display", timeout=5)
                 self.add_cmd_output(f"sas3ircu {sas_num} status", timeout=5)
 
-# vim: et ts=4 sw=4
+# vim: set et ts=4 sw=4 :

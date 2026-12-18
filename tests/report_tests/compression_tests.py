@@ -33,3 +33,5 @@ class GzipCompressionTest(StageOneReportTest):
 
     def test_gzip_compressed(self):
         self.assertTrue(self.archive.endswith('.tar.gz'))
+
+# vim: set et ts=4 sw=4 :

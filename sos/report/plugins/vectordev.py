@@ -39,4 +39,4 @@ class VectorDev(Plugin, IndependentPlugin):
         self.do_file_private_sub(vector_config_path)
 
 
-# vim: et ts=4 sw=4
+# vim: set et ts=4 sw=4 :

@@ -41,3 +41,5 @@ class rhbz1928628Enabled(NetworkingPluginTest):
 
     def test_eeprom_dump_collected(self):
         self.assertFileGlobInArchive('sos_commands/networking/ethtool_-e*')
+
+# vim: set et ts=4 sw=4 :

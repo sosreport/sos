@@ -173,3 +173,5 @@ class KeepBinaryFilesTest(StageTwoReportTest):
 
     def test_no_binaries_reported_removed(self):
         self.assertOutputNotContains(r'\[removed .* unprocessable files\]')
+
+# vim: set et ts=4 sw=4 :

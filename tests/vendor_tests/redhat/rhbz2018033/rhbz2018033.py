@@ -34,3 +34,5 @@ class rhbz2018033(StageTwoReportTest):
         netm = self.get_plugin_manifest('networking')
         self.assertFalse(netm['timeout_hit'])
         self.assertTrue(netm['timeout'] == 123)
+
+# vim: set et ts=4 sw=4 :

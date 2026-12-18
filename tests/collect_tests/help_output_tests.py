@@ -121,3 +121,5 @@ class CollectOptionsHelpTest(StageOneOutputTest):
         self.assertOutputContains(
             "(unavailable) Collect an sos report from multiple nodes"
         )
+
+# vim: set et ts=4 sw=4 :

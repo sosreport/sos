@@ -35,3 +35,5 @@ class rhbz1965001(StageOneReportTest):
 
     def test_no_permission_denied(self):
         self.assertSosLogNotContains("Permission denied")
+
+# vim: set et ts=4 sw=4 :

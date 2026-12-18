@@ -140,4 +140,4 @@ class SubscriptionManager(Plugin, RedHatPlugin):
         http_proxy_repl = r"\1******:******\3"
         self.do_cmd_output_sub('*curl*', http_proxy_regexp, http_proxy_repl)
 
-# vim: et ts=4 sw=4
+# vim: set et ts=4 sw=4 :

@@ -400,4 +400,4 @@ class K3s(Kubernetes, ArchPlugin):
     kube_cmd = "k3s kubectl"
 
 
-# vim: et ts=5 sw=4
+# vim: set et ts=4 sw=4 :

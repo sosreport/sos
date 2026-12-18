@@ -100,3 +100,5 @@ class RecursiveLink(StageTwoReportTest):
 
     def test_recursive_link(self):
         self.assertFileCollected('/etc/recursive/symlink.conf')
+
+# vim: set et ts=4 sw=4 :

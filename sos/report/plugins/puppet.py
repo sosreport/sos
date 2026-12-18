@@ -158,4 +158,4 @@ class Puppet(Plugin, IndependentPlugin):
             self.do_cmd_output_sub("*", regex, r"\1********")
         self.do_cmd_output_sub("facter", ec2_regex, r"\1********\2")
 
-# vim: et ts=4 sw=4
+# vim: set et ts=4 sw=4 :
