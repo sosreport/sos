@@ -47,7 +47,7 @@ class SoSUpload(SoSComponent):
         'upload_s3_access_key': None,
         'upload_s3_secret_key': None,
         'upload_s3_object_prefix': None,
-        'upload_target': None,
+        'upload_target': 'auto',
         'preauth': False,
         'upload_threads': 4
     }
@@ -123,17 +123,17 @@ class SoSUpload(SoSComponent):
         upload_grp.add_argument("--upload-no-ssl-verify", default=False,
                                 action='store_true',
                                 help="Disable SSL verification for upload url")
-        upload_grp.add_argument("--upload-target", default='local',
+        upload_grp.add_argument("--upload-target", default='auto',
                                 choices=[
                                     'redhat',
                                     'canonical',
                                     'generic',
-                                    'local'],
+                                    'auto'],
                                 help=("Manually specify vendor-specific "
                                       "target for uploads. Supported "
                                       "options are:\n"
                                       "redhat, canonical, "
-                                      "generic, local"))
+                                      "generic, auto"))
         upload_grp.add_argument("--upload-threads", default=4, type=int,
                                 choices=range(1, 17),
                                 metavar="THREADS",
@@ -306,7 +306,14 @@ this utility.
                     cmdline_opts=self.opts
                 )
             cmdline_target = self.opts.upload_target
-            if cmdline_target and cmdline_target != 'local':
+            if cmdline_target and cmdline_target != 'auto':
+                if cmdline_target not in self.upload_targets:
+                    # a config file can name a target that the choices of
+                    # the command line option would have refused
+                    self.ui_log.error(
+                        f"Unknown upload target '{cmdline_target}'."
+                    )
+                    sys.exit(1)
                 self.upload_target = self.upload_targets[cmdline_target]
             else:
                 self.determine_upload_target()

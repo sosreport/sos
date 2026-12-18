@@ -110,9 +110,10 @@ Valid values for PROTO are: 'auto' (default), 'https', 'ftp', 'sftp', 's3'.
 .TP
 .B \--upload-target TARGET
 Manually specify the upload target to use for uploading. Possible targets
-are: redhat, canonical, generic, local.
-If this option is not called, sos will try to determine the local target
-and use it for uploads.
+are: redhat, canonical, generic, auto.
+With auto, which is the default, sos will try to determine the target for the
+local system and use it for uploads.
+Earlier versions of sos named this value local.
 
 .TP
 .B \--upload-s3-endpoint ENDPOINT

@@ -7,6 +7,10 @@
 # See the LICENSE file in the source distribution for further information.
 import unittest
 
+from argparse import SUPPRESS
+
+from sos import SoS
+from sos.component import SoSComponent
 from sos.report.plugins import Plugin, PluginOpt
 from sos.policies.distros import LinuxPolicy
 from sos.policies.init_systems import InitSystem
@@ -49,6 +53,34 @@ class GlobalOptionTest(unittest.TestCase):
 
     def test_cascade(self):
         self.assertEqual(self.plugin.get_option(('baz')), False)
+
+
+class ParserDefaultsTest(unittest.TestCase):
+    """A default that the parser holds for an option is applied on every run
+    as if it were given on the command line, and so over the value from a
+    config file, unless it is empty. An option must therefore get its default
+    from the ``arg_defaults`` of its component, and the parser may only
+    repeat that default.
+    """
+
+    def test_parser_defaults_match_component_defaults(self):
+        # pylint: disable=protected-access,no-member
+        sos = SoS(['help'])
+        parsers = {}
+        for action in sos.parser._actions:
+            if action.dest == 'component':
+                parsers = action.choices
+        self.assertTrue(parsers)
+        for name, (component, _) in sos._components.items():
+            defaults = dict(SoSComponent._arg_defaults)
+            defaults.update(component.arg_defaults)
+            for action in parsers[name]._actions:
+                if action.default in (None, [], '', SUPPRESS):
+                    continue
+                self.assertEqual(
+                    action.default, defaults.get(action.dest),
+                    f"{action.option_strings} of sos {name}"
+                )
 
 
 if __name__ == "__main__":

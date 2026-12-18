@@ -91,7 +91,7 @@ class UploadTarget():
         'upload_s3_access_key': None,
         'upload_s3_secret_key': None,
         'upload_s3_object_prefix': None,
-        'upload_target': None,
+        'upload_target': 'auto',
         'upload_threads': 4,
     }
 
