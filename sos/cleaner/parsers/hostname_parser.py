@@ -42,3 +42,5 @@ class SoSHostnameParser(SoSCleanerParser):
             line, _rcount = self._parse_line_with_compiled_regexes(line)
             count += _rcount
         return line, count
+
+# vim: set et ts=4 sw=4 :

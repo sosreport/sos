@@ -186,3 +186,5 @@ class SoSCleanerParser():
         :rtype: ``dict``
         """
         return self.mapping.dataset
+
+# vim: set et ts=4 sw=4 :

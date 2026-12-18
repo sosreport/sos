@@ -508,3 +508,5 @@ class SoSMap():
         """
         for item, value in config.items():
             self.insert_to_dataset(item, value)
+
+# vim: set et ts=4 sw=4 :

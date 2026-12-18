@@ -33,3 +33,5 @@ class SoSUsernameMap(SoSMap):
         if self.value_known(ob_name):
             return self.sanitize_item(item.lower())
         return ob_name
+
+# vim: set et ts=4 sw=4 :

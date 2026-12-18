@@ -53,3 +53,5 @@ class CommandPriorityTest(StageOneReportTest):
         self.assertEqual(_lsof['priority'], 50)
         self.assertEqual(_iotop['priority'], 100)
         self.assertTrue(_lsof['start_time'] < _iotop['start_time'])
+
+# vim: set et ts=4 sw=4 :

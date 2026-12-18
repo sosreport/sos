@@ -137,3 +137,5 @@ class DisabledCollectionsReport(StageOneReportTest):
 
     def test_skip_commands_working(self):
         self.assertFileGlobNotInArchive('sos_commands/*/journalctl*')
+
+# vim: set et ts=4 sw=4 :

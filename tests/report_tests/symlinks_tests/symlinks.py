@@ -41,3 +41,5 @@ class Symlinks(Plugin, IndependentPlugin):
         inifile = "/var/lib/symlink/symlink.ini"
 
         self.do_path_regex_sub(inifile, r"(.*)", r"\1*********")
+
+# vim: set et ts=4 sw=4 :

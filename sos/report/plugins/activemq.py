@@ -56,3 +56,5 @@ class UbuntuActiveMq(ActiveMq, UbuntuPlugin):
             '/etc/activemq',
             '/etc/default/activemq'
         ])
+
+# vim: set et ts=4 sw=4 :

@@ -19,3 +19,5 @@ class Permissions(Plugin, IndependentPlugin):
         self.add_copy_spec('/etc/no_perms_file.conf')
         self.add_copy_spec('/var/log/some_perms_file.log')
         self.add_copy_spec('/var/tmp/permissions-test')
+
+# vim: set et ts=4 sw=4 :

@@ -38,3 +38,5 @@ class Pacman(Plugin, ArchPlugin):
             '/etc/pacman.d/*',
             '/var/log/pacman.log',
         ])
+
+# vim: set et ts=4 sw=4 :

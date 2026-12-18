@@ -1478,3 +1478,5 @@ this utility or remote systems that it connects to.
             self.exit(msg, 2)
             # Never gets here. This is to fix "inconsistent-return-statements
             return "Archive error"
+
+# vim: set et ts=4 sw=4 :

@@ -72,3 +72,5 @@ class Authd(Plugin, UbuntuPlugin):
             r"(.*_(id|secret)\s*=\s*)(.*)",
             r"\1******",
         )
+
+# vim: set et ts=4 sw=4 :

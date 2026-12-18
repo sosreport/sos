@@ -34,3 +34,5 @@ class LowPrioTest(StageOneReportTest):
             self.manifest['components']['report']['priority']['niceness'],
             19
         )
+
+# vim: set et ts=4 sw=4 :

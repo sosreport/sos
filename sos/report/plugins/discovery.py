@@ -28,4 +28,5 @@ class Discovery(Plugin, RedHatPlugin):
         ])
 
         self.add_container_logs(list(self.containers))
+
 # vim: set et ts=4 sw=4 :

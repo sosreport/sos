@@ -159,3 +159,5 @@ class Vdsm(Plugin, RedHatPlugin):
         for file_path in glob.glob("/run/vdsm/*"):
             if file_path.endswith(('.vfd', '/isoUploader', '/storage')):
                 self.add_forbidden_path(file_path)
+
+# vim: set et ts=4 sw=4 :

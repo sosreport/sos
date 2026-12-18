@@ -33,3 +33,5 @@ class ArchPolicy(LinuxPolicy):
             chroot=self.sysroot, remote_exec=remote_exec
         )
         self.valid_subclasses += [ArchPlugin]
+
+# vim: set et ts=4 sw=4 :

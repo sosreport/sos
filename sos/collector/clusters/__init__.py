@@ -437,3 +437,5 @@ class Cluster():
             # run_extra_cmd() not defined for cluster profile
             pass
         return files
+
+# vim: set et ts=4 sw=4 :

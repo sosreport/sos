@@ -24,3 +24,5 @@ class Greenboot(Plugin, RedHatPlugin):
         self.add_copy_spec([
             "/etc/greenboot/greenboot.conf",
         ])
+
+# vim: set et ts=4 sw=4 :

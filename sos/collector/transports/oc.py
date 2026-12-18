@@ -245,3 +245,5 @@ class OCTransport(RemoteTransport):
         flags = '' if "unknown flag" in result["output"] else '--retries=5'
         cmd = self.run_oc(f"cp {flags} {self.pod_name}:{fname} {dest}")
         return cmd['status'] == 0
+
+# vim: set et ts=4 sw=4 :

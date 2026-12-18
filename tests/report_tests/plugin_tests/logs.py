@@ -89,3 +89,5 @@ class JournalSizeLimitTest(StageTwoReportTest):
         assert \
             os.path.islink(journ), \
             "Journal in sos_commands/logs is not a symlink"
+
+# vim: set et ts=4 sw=4 :

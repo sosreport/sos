@@ -27,3 +27,5 @@ class ProcessPluginTest(StageOneReportTest):
     def test_option_limited_proc_collection(self):
         count = glob.glob(os.path.join(self.archive_path, 'proc/*/status'))
         self.assertTrue(len(count) < 101)
+
+# vim: set et ts=4 sw=4 :

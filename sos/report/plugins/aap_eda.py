@@ -95,4 +95,5 @@ class AAPEDAControllerPlugin(Plugin, RedHatPlugin):
             replacement = r'\1\2\3********'
 
         self.do_path_regex_sub(file_path, regex, replacement)
+
 # vim: set et ts=4 sw=4 :

@@ -34,3 +34,5 @@ class Lstopo(Plugin, IndependentPlugin):
                             suggest_filename="lstopo.txt")
         self.add_cmd_output(f"{cmd} --whole-io --of xml",
                             suggest_filename="lstopo.xml")
+
+# vim: set et ts=4 sw=4 :

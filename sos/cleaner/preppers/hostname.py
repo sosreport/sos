@@ -498,3 +498,5 @@ class HostnamePrepper(SoSPrepper):
                          if not self.is_vendor_domain(i))
 
         return items
+
+# vim: set et ts=4 sw=4 :

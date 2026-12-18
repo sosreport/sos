@@ -18,3 +18,5 @@ class BinaryPlugin(Plugin, IndependentPlugin):
 
     def setup(self):
         self.add_copy_spec('/var/log/binary_test.tar.xz')
+
+# vim: set et ts=4 sw=4 :

@@ -71,3 +71,5 @@ class MultipleTimeoutValues(NativeCmdTimeoutTest):
         self.assertEqual(man['timeout'], 60)
         hman = self.get_plugin_manifest('host')
         self.assertEqual(hman['timeout'], 30)
+
+# vim: set et ts=4 sw=4 :

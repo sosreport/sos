@@ -74,3 +74,5 @@ class SoSIPv6Parser(SoSCleanerParser):
                 _d['networks'][_net.original_address]['hosts'][host] = _ob_host
 
         return _d
+
+# vim: set et ts=4 sw=4 :

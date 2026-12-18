@@ -166,3 +166,5 @@ class ForemanProxyTest(StageOneReportTest):
 
     def test_foreman_proxy_settings_collected(self):
         self.assertFileCollected("/etc/foreman-proxy/settings.yml")
+
+# vim: set et ts=4 sw=4 :

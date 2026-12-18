@@ -139,3 +139,5 @@ class CharmedCruiseControl(Plugin, UbuntuPlugin):
                 scrub_pattern,
                 r"\1*********",
             )
+
+# vim: set et ts=4 sw=4 :

@@ -559,3 +559,5 @@ def main():
 
 if __name__ == '__main__':
     sys.exit(main())
+
+# vim: set et ts=4 sw=4 :

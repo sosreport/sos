@@ -84,3 +84,5 @@ class NetplanScrubTest(StageTwoReportTest):
         # `key-management` is a method name, not a secret - must stay visible
         self.assertFileHasContent(
             '/etc/netplan/99-sos-secrets.yaml', 'key-management')
+
+# vim: set et ts=4 sw=4 :

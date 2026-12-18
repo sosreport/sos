@@ -116,3 +116,5 @@ class ExpectedDefaultPluginsTest(StageOneReportTest):
         self.assertPluginIncluded([
             'ubuntu',
         ])
+
+# vim: set et ts=4 sw=4 :

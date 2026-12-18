@@ -45,3 +45,5 @@ class MicroshiftOVN(Plugin, RedHatPlugin):
         self.add_cmd_output(
             f'{_ovs_cmd}ovn-controller.*.ctl ct-zone-list',
             timeout=MicroshiftOVN.plugin_timeout)
+
+# vim: set et ts=4 sw=4 :

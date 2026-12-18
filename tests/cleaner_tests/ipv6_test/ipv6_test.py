@@ -42,3 +42,5 @@ class IPv6Test(StageTwoReportTest):
             MOCK_FILE,
             'BAD_IP=505f:505f:505f:505f:505f:505f:505f:505f'
         )
+
+# vim: set et ts=4 sw=4 :

@@ -49,4 +49,5 @@ class Fibrechannel(Plugin, RedHatPlugin):
                         f"hbacmd PortAttributes {dev}",
                         f"hbacmd GetXcvrData {dev}",
                     ])
+
 # vim: set et ts=4 sw=4 :

@@ -38,3 +38,5 @@ class SkipVersionIPParser(StageTwoReportTest):
         self.assertFileCollected(NO_SKIP)
         self.assertFileNotHasContent(NO_SKIP, '10.11.12.13')
         self.assertFileNotHasContent(NO_SKIP, '6.0.0.1')
+
+# vim: set et ts=4 sw=4 :

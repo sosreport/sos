@@ -133,3 +133,5 @@ class DirectoryPermissionsPreserved(  # Test for bz1069786
     def post_test_tear_down(self):
         if os.path.exists(self.test_root):
             shutil.rmtree(self.test_root)
+
+# vim: set et ts=4 sw=4 :

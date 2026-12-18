@@ -22,3 +22,5 @@ class SkipVersions(Plugin, IndependentPlugin):
             '/tmp/sos-test-version.txt',
             '/tmp/sos-test-version-noskip'
         ])
+
+# vim: set et ts=4 sw=4 :

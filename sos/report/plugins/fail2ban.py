@@ -28,3 +28,5 @@ class Fail2Ban(Plugin, IndependentPlugin):
             'fail2ban-client status',
             'fail2ban-client banned',
         ])
+
+# vim: set et ts=4 sw=4 :

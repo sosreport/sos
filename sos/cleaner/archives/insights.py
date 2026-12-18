@@ -33,3 +33,5 @@ class InsightsArchive(SoSObfuscationArchive):
         if self.tarobj.firstmember.name == '.':
             top = './' + top
         return top
+
+# vim: set et ts=4 sw=4 :

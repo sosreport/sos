@@ -42,3 +42,5 @@ class PluginDefaultEnvironmentTest(StageTwoReportTest):
         self.assertFileCollected('environment')
         self.assertFileNotHasContent('environment', 'TORVALDS')
         self.assertFileNotHasContent('environment', 'GREATESTSPORT')
+
+# vim: set et ts=4 sw=4 :

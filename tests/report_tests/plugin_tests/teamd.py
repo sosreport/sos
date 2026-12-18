@@ -51,3 +51,5 @@ class TeamdPluginTest(StageTwoReportTest):
     def test_team_dev_iteration(self):
         self.assertFileGlobInArchive('sos_commands/teamd/*sostest*state')
         self.assertFileGlobInArchive('sos_commands/teamd/*sostesting_ports')
+
+# vim: set et ts=4 sw=4 :

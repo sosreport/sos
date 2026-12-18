@@ -394,3 +394,5 @@ class CharmedMongos(Plugin, UbuntuPlugin):
             regexp=r'("queryPassword": ")[^"]*"',
             subst=r"\1*********",
         )
+
+# vim: set et ts=4 sw=4 :

@@ -47,3 +47,5 @@ class AuthdTest(StageTwoReportTest):
             self.get_file_content(GOOGLE_BROKER_LOCATION),
             GOOGLE_BROKER_CONF_EXPECTED,
         )
+
+# vim: set et ts=4 sw=4 :

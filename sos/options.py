@@ -344,3 +344,5 @@ class ClusterOption():
         self.opt_type = opt_type
         self.cluster = cluster
         self.description = description
+
+# vim: set et ts=4 sw=4 :

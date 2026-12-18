@@ -19,3 +19,5 @@ class TimeoutTest(Plugin, IndependentPlugin):
         self.add_cmd_output('sleep 15')
         self.add_cmd_output('echo I slept great', suggest_filename='echo_good')
         self.add_cmd_output('sleep 30', timeout=10)
+
+# vim: set et ts=4 sw=4 :

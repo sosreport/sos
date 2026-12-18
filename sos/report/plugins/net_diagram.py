@@ -171,3 +171,5 @@ class NetDiagram(Plugin, IndependentPlugin):
                 pass
         else:
             self._log_info("graph-easy tool not found; skipping ASCII output.")
+
+# vim: set et ts=4 sw=4 :

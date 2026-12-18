@@ -35,3 +35,5 @@ class RedHatDockerDistribution(DockerDistribution, RedHatPlugin):
     def setup(self):
         self.add_forbidden_path('/etc/docker-distribution/registry/*passwd')
         super().setup()
+
+# vim: set et ts=4 sw=4 :

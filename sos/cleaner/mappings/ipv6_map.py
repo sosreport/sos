@@ -292,3 +292,5 @@ class ObfuscatedIPv6Network():
         consistency in obfuscation.
         """
         self.hosts[host] = obfuscated
+
+# vim: set et ts=4 sw=4 :

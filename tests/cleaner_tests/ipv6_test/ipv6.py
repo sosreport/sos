@@ -21,3 +21,5 @@ class IPv6(Plugin, IndependentPlugin):
         self.add_copy_spec([
             '/tmp/sos-test-ipv6.txt',
         ])
+
+# vim: set et ts=4 sw=4 :

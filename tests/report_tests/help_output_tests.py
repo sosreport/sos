@@ -101,3 +101,5 @@ class ReportListPresetsTest(StageOneOutputTest):
                 preset,
                 r'[ ]{9}name: .*?\n[ ]{2}description: .*?(\n[ ]{9}note: .*)?'
             )
+
+# vim: set et ts=4 sw=4 :

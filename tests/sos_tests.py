@@ -1133,3 +1133,5 @@ class StageOneOutputTest(BaseSoSTest):
         assert not self.cmd_output.stdout, (
             f"stdout received, but not expected: {self.cmd_output.stdout}")
         assert self.cmd_output.stderr, "No stderr output generated"
+
+# vim: set et ts=4 sw=4 :

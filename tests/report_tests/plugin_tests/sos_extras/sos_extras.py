@@ -32,3 +32,5 @@ class SosExtrasPluginTest(StageTwoReportTest):
         self.assertFileCollected('/etc/fstab')
         self.assertFileCollected('sos_commands/sos_extras/sos_testing.conf'
                                  '/echo_sos_test')
+
+# vim: set et ts=4 sw=4 :

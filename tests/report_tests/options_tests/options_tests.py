@@ -83,3 +83,5 @@ class PlugOptsConfigPresetCmdlineTest(StageTwoReportTest):
             "networking.namespaces=200",            # preset beats config file
         ]:
             self.assertSosLogContains(f"effective options now: .*{option}")
+
+# vim: set et ts=4 sw=4 :

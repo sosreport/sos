@@ -144,3 +144,5 @@ class Jars(Plugin, RedHatPlugin):
         except IOError as err:
             self._log_info(f"Could not compute JAR id for {jar_path}: {err}")
         return jar_id
+
+# vim: set et ts=4 sw=4 :
