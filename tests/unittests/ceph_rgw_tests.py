@@ -406,8 +406,8 @@ class CephRGWPostprocTests(unittest.TestCase):
 
     def test_keys_are_obfuscated(self):
         keys = json.loads(self._obfuscated())['system_key']
-        self.assertEqual('**********', keys['access_key'])
-        self.assertEqual('**********', keys['secret_key'])
+        self.assertEqual('********', keys['access_key'])
+        self.assertEqual('********', keys['secret_key'])
 
     def test_plaintext_keys_are_gone(self):
         result = self._obfuscated()

@@ -673,10 +673,10 @@ class RegexSubTests(unittest.TestCase):
         self.mp.add_copy_spec('/etc/test/')
         self.mp.collect_plugin()
         self.mp.do_path_regex_sub(r'/etc/test/.*\.conf', r'(password=)\S+',
-                                  r'\1******')
+                                  r'\1********')
         self.mp.do_file_private_sub(r'/etc/test/.*\.pem')
         scrubbed = {
-            'app.conf': 'password=******\n',
+            'app.conf': 'password=********\n',
             'key.pem': '-----SCRUBBED PRIVATE KEY-----\n',
         }
         for name, content in scrubbed.items():

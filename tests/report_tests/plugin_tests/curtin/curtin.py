@@ -42,7 +42,7 @@ class CurtinScrubbedTest(StageTwoReportTest):
                 self.assertFileNotHasContent(file, fr"{key}: {value}")
                 self.assertFileNotHasContent(file, fr"{key}={value}")
                 self.assertFileNotHasContent(file, value)
-                self.assertFileHasContent(file, fr"{key}:\*\*\*\*\*\*\*\*\*")
-                self.assertFileHasContent(file, fr"{key}=\*\*\*\*\*\*\*\*\*")
+                self.assertFileHasContent(file, fr"{key}:\*\*\*\*\*\*\*\*")
+                self.assertFileHasContent(file, fr"{key}=\*\*\*\*\*\*\*\*")
 
 # vim: set et ts=4 sw=4 :
