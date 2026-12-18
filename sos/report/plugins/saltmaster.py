@@ -71,7 +71,7 @@ class SaltMaster(Plugin, IndependentPlugin):
             r'(^\s*.*(pass|secret|(?<![A-z])key(?![A-z])|'
             r'api_?key|encryption_?key).*:\ ).+'
         )
-        subst = r'\1******'
+        subst = r'\1********'
 
         self.do_path_regex_sub("/etc/salt/*", regexp, subst)
 

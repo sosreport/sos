@@ -423,9 +423,9 @@ class Openshift(Plugin, RedHatPlugin):
 
         regex = fr'(\s*({"|".join(_fields)}):)(.*)'
 
-        self.do_path_regex_sub('/etc/kubernetes/*', regex, r'\1 *******')
+        self.do_path_regex_sub('/etc/kubernetes/*', regex, r'\1 ********')
         # scrub secret content
-        self.do_cmd_output_sub('secrets', regex, r'\1 *******')
+        self.do_cmd_output_sub('secrets', regex, r'\1 ********')
 
         # `oc describe` output can include url-encoded file content. For the
         # most part this is not important as the majority of these instances
@@ -433,6 +433,6 @@ class Openshift(Plugin, RedHatPlugin):
         # actual data, so just scrub everything that matches the describe
         # format for this content
         regex = r'(?P<var>(.*\\n)?Source:\s(.*),)((.*?))\n'
-        self.do_cmd_output_sub('oc describe', regex, r'\g<var> *******\n')
+        self.do_cmd_output_sub('oc describe', regex, r'\g<var> ********\n')
 
 # vim: set et ts=4 sw=4 :

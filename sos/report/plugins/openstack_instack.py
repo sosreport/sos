@@ -130,20 +130,20 @@ class OpenStackInstack(Plugin):
         ]
         regexp = fr"(({'|'.join(protected_keys)})=)(.*)"
         self.do_file_sub("/home/stack/.instack/install-undercloud.log",
-                         regexp, r"\1*********")
-        self.do_file_sub(UNDERCLOUD_CONF_PATH, regexp, r"\1*********")
+                         regexp, r"\1********")
+        self.do_file_sub(UNDERCLOUD_CONF_PATH, regexp, r"\1********")
 
         protected_json_keys = ["pm_password", "ssh-key", "password"]
         json_regexp = fr'("({"|".join(protected_json_keys)})": )(".*?")'
         self.do_file_sub("/home/stack/instackenv.json", json_regexp,
-                         r"\1*********")
+                         r"\1********")
         self.do_file_sub('/home/stack/.tripleo/history',
                          r'(password=)\w+',
-                         r'\1*********')
+                         r'\1********')
 
         self.do_file_sub('/home/stack/overcloud_install.log',
                          r'(Found key: \\".*password.*\\" value: )(\\".+?\\")',
-                         r'\1\\"*********\\"')
+                         r'\1\\"********\\"')
 
 
 class RedHatRDOManager(OpenStackInstack, RedHatPlugin):

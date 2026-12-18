@@ -141,5 +141,5 @@ class CharmedCruiseControl(Plugin, UbuntuPlugin):
             self.do_path_regex_sub(
                 f"{PATHS['CONF']}/*",
                 scrub_pattern,
-                r"\1*********",
+                r"\1********",
             )

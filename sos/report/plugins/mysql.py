@@ -85,7 +85,7 @@ class Mysql(Plugin):
     def postproc(self):
         protect_keys = ['password']
         regex = fr"(^\s*({'|'.join(protect_keys)})\s*=\s*)(.*)"
-        sub = r"\1*********"
+        sub = r"\1********"
 
         self.do_path_regex_sub(
             f"{self.my_cnf_dir}/*",

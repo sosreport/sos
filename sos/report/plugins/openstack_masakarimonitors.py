@@ -50,7 +50,7 @@ class OpenStackMasakariMonitors(Plugin, UbuntuPlugin):
         self.do_path_regex_sub(
             f"{self.config_dir}/*",
             fr"(^\s*({'|'.join(protect_keys)})\s*=\s*)(.*)",
-            r"\1*********"
+            r"\1********"
         )
 
 

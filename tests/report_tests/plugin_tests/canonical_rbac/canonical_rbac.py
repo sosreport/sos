@@ -44,9 +44,10 @@ class CanonicalRBACTest(StageTwoReportTest):
             "CANDIDPRIVATEKEYVALUE",
         ):
             self.assertFileNotHasContent(CRBS, secret)
-        self.assertFileHasContent(CRBS, r"rbac:\*\*\*\*\*\*@localhost")
-        self.assertFileHasContent(CRBS, r"SECRET_KEY = \*\*\*\*\*\*")
-        self.assertFileHasContent(CRBS, r"CANDID_PRIVATE_KEY = \*\*\*\*\*\*")
+        self.assertFileHasContent(CRBS, r"rbac:\*\*\*\*\*\*\*\*@localhost")
+        self.assertFileHasContent(CRBS, r"SECRET_KEY = \*\*\*\*\*\*\*\*")
+        self.assertFileHasContent(
+            CRBS, r"CANDID_PRIVATE_KEY = \*\*\*\*\*\*\*\*")
 
     def test_crbs_non_secrets_kept(self):
         self.assertFileHasContent(CRBS, "CRBS_LOG_LEVEL")

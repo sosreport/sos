@@ -178,7 +178,7 @@ class Sunbeam(Plugin, UbuntuPlugin):
             (?ix)(\bpassword['\"]?\s*:\s*)
             (['\"]?)([^'\"\n]+)(\2)
             """
-        password_mask = r"\1\2******\4"
+        password_mask = r"\1\2********\4"
 
         self.do_cmd_output_sub('sunbeam deployment show',
                                password_regex, password_mask)

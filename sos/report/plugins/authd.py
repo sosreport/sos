@@ -61,7 +61,7 @@ class Authd(Plugin, UbuntuPlugin):
         self.do_path_regex_sub(
             r".*",
             r"[a-fA-F0-9-]{18,}",
-            r"******",
+            r"********",
         )
 
         # Google's encoding is less clear, so we'll just filter out the values
@@ -70,5 +70,5 @@ class Authd(Plugin, UbuntuPlugin):
         self.do_path_regex_sub(
             r".*",
             r"(.*_(id|secret)\s*=\s*)(.*)",
-            r"\1******",
+            r"\1********",
         )

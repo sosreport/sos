@@ -328,14 +328,14 @@ class AAPContainerized(Plugin, RedHatPlugin):
         self.do_cmd_output_sub(
             "aap-gateway-manage print_settings",
             jreg,
-            r'\1**********\4')
+            r'\1********\4')
 
         # Mask SECRET_KEY from print_settings command
         jreg = r'((SECRET_KEY\s*=\s*)([rb]?["\']))(.*?)(["\'])'
         self.do_cmd_output_sub(
             "aap-gateway-manage print_settings",
             jreg,
-            r'\1**********\5')
+            r'\1********\5')
 
 
 # vim: set et ts=4 sw=4 :

@@ -110,7 +110,7 @@ class CRIO(Plugin, RedHatPlugin, UbuntuPlugin, CosPlugin):
         #
         #   http_proxy=http://USER:PASSWORD@X.X.X.X:8080
         # To:
-        #   http_proxy=http://******:******@X.X.X.X:8080
+        #   http_proxy=http://********:********@X.X.X.X:8080
         #
         self.do_paths_http_sub("/etc/containers/containers.conf")
 

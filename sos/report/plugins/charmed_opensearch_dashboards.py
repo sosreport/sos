@@ -139,5 +139,5 @@ class OpenSearchDashboards(Plugin, UbuntuPlugin):
         self.do_path_regex_sub(
             f"{opensearch_dashboard_config_file}",
             r"(\s*opensearch\.password\s*:\s+).*",
-            r'\1"*********"',
+            r'\1"********"',
         )

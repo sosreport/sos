@@ -60,4 +60,4 @@ class Grafana(Plugin, IndependentPlugin):
         )
 
         regexp = fr"(^\s*({'|'.join(protect_keys)})\s*=\s*)(.*)"
-        self.do_path_regex_sub(inifile, regexp, r"\1*********")
+        self.do_path_regex_sub(inifile, regexp, r"\1********")

@@ -63,16 +63,16 @@ class Candid(Plugin, UbuntuPlugin):
             path,
             r"(^\s*(?:-\s+)?[\w.-]*(?:private-key|password|secret|token|"
             r"connection-string)[\w.-]*\s*:\s*)(.*)",
-            r"\1******"
+            r"\1********"
         )
         self.do_path_regex_sub(
-            path, r"(\w+://[^:/\s]+:)[^@\s]+(@)", r"\1******\2"
+            path, r"(\w+://[^:/\s]+:)[^@\s]+(@)", r"\1********\2"
         )
 
         # access logs record macaroons in the request query string
         self.do_path_regex_sub(
             r"/var/snap/candid/(.*)\.log(\..*)?$",
             r"((?:token64|caveat64)=)[^&\s\"]+",
-            r"\1******"
+            r"\1********"
         )
 # vim: set et ts=4 sw=4 :

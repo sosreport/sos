@@ -39,4 +39,4 @@ class OpenStackAnsible(Plugin, IndependentPlugin):
             self.do_path_regex_sub(
                 secrets_file,
                 regexp,
-                r"\1*********")
+                r"\1********")

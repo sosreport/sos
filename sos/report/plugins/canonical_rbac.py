@@ -67,10 +67,10 @@ class CanonicalRBAC(Plugin, UbuntuPlugin):
             path,
             r"(^\s*[\"']?[\w.-]*(?:private[-_]?key|password|passwd|secret|"
             r"token|dsn)[\w.-]*[\"']?\s*[:=]\s*)(.*)",
-            r"\1******"
+            r"\1********"
         )
         self.do_path_regex_sub(
-            path, r"(\w+://[^:/\s]+:)[^@\s]+(@)", r"\1******\2"
+            path, r"(\w+://[^:/\s]+:)[^@\s]+(@)", r"\1********\2"
         )
 
 # vim: set et ts=4 sw=4 :

@@ -216,12 +216,12 @@ class Juju(Plugin, UbuntuPlugin):
 
         # Redact simple yaml style "key: value".
         keys_regex = fr"(^\s*({'|'.join(protect_keys)})\s*:\s*)(.*)"
-        sub_regex = r"\1*********"
+        sub_regex = r"\1********"
         self.do_path_regex_sub(agents_path, keys_regex, sub_regex)
 
         # Redact keys from Nova compute logs
         self.do_path_regex_sub("/var/log/juju/unit-nova-compute-(.*).log(.*)",
-                               r"auth\(key=(.*)\)", r"auth(key=******)")
+                               r"auth\(key=(.*)\)", r"auth(key=********)")
 
         # Redact certificates
         self.do_file_private_sub(agents_path)
@@ -231,7 +231,7 @@ class Juju(Plugin, UbuntuPlugin):
         self.do_path_regex_sub(
             "/var/log/juju/unit-landscape-client-(.*).log(.*)",
             r"('registration-key'\s*:\s*)'[^']+'",
-            r"\1*********"
+            r"\1********"
         )
 
 # vim: set et ts=4 sw=4 :

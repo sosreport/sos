@@ -51,7 +51,7 @@ class OpenStackBarbican(Plugin, DebianPlugin, UbuntuPlugin):
         self.do_path_regex_sub(
             "/etc/barbican/barbican.conf",
             fr"(^\s*({join_con_keys})\s*=\s*(.*)://(\w*):)(.*)(@(.*))",
-            r"\1*********\6")
+            r"\1********\6")
 
 
 # vim: set et ts=4 sw=4 :

@@ -287,7 +287,7 @@ class CephRGW(Plugin, RedHatPlugin, UbuntuPlugin):
         # the trailing comma, which leaves `zone get` output that no longer
         # parses as JSON.
         rsub = r'("access_key":|"secret_key":)\s*"[^"]*"'
-        self.do_cmd_output_sub("radosgw-admin", rsub, r'\1 "**********"')
+        self.do_cmd_output_sub("radosgw-admin", rsub, r'\1 "********"')
 
 
 # vim: set et ts=4 sw=4 :

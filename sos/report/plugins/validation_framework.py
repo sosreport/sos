@@ -35,6 +35,6 @@ class ValidationFramework(Plugin, RedHatPlugin):
                   r'([":\s]+)(.*[^"])([",]+)'
 
         self.do_path_regex_sub('/var/log/validations/',
-                               secrets, r'\1\3*********\5')
+                               secrets, r'\1\3********\5')
 
 # vim: set et ts=4 sw=4 :

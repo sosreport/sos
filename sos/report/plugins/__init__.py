@@ -1340,7 +1340,7 @@ class Plugin():
             pathspecs = [pathspecs]
         for path in pathspecs:
             self.do_path_regex_sub(
-                path, r"http(s)?://\S+:\S+@", r"http\1://******:******@")
+                path, r"http(s)?://\S+:\S+@", r"http\1://********:********@")
 
     def do_path_regex_sub(self, pathexp, regexp, subst):
         """Apply a regexp substitution to a set of files archived by

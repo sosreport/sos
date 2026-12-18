@@ -27,7 +27,7 @@ class OpenStackNovajoin(Plugin):
     def postproc(self):
         regexp = r"(password|memcache_secret_key)=(.*)"
         self.do_file_sub("/etc/novajoin/join.conf", regexp,
-                         r"\1=*********")
+                         r"\1=********")
 
 
 class RedHatNovajoin(OpenStackNovajoin, RedHatPlugin):

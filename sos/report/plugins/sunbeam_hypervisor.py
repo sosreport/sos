@@ -64,7 +64,7 @@ class SunbeamHypervisor(Plugin, UbuntuPlugin):
             fr"{self.common_dir}/etc/libvirt/.*\.conf"
         ]
         for path_exp in libvirt_path_exps:
-            self.do_path_regex_sub(path_exp, match_exp, r"\1******\3")
+            self.do_path_regex_sub(path_exp, match_exp, r"\1********\3")
 
         # nova/neutron bits
         protect_keys = [
@@ -89,13 +89,13 @@ class SunbeamHypervisor(Plugin, UbuntuPlugin):
         self.do_path_regex_sub(
             fr'{self.common_dir}/etc/({"|".join(openstack_folders)})/*',
             fr'(^\s*({"|".join(protect_keys)})\s*=\s*)(.*)',
-            r"\1*********"
+            r"\1********"
         )
         self.do_path_regex_sub(
             fr'{self.common_dir}/etc/({"|".join(openstack_folders)})/*',
             fr'(^\s*({"|".join(connection_keys)})\s*=\s*(.*)'
             r'://(\w*):)(.*)(@(.*))',
-            r"\1*********\6"
+            r"\1********\6"
         )
 
         # hooks.log
@@ -114,7 +114,7 @@ class SunbeamHypervisor(Plugin, UbuntuPlugin):
         self.do_file_sub(
             f'{self.common_dir}/hooks.log',
             fr'(\'({"|".join(protect_hook_keys)})\'):\s?\'(.+?)\'',
-            r"\1: **********"
+            r"\1: ********"
         )
 
 # vim: et ts=4 sw=4

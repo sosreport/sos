@@ -121,11 +121,11 @@ class OpenStackPlacement(Plugin):
 
         self.apply_regex_sub(
             fr"(^\s*({'|'.join(protect_keys)})\s*=\s*)(.*)",
-            r"\1*********"
+            r"\1********"
         )
         self.apply_regex_sub(
             fr"(^\s*({join_con_keys})\s*=\s*(.*)://(\w*):)(.*)(@(.*))",
-            r"\1*********\6"
+            r"\1********\6"
         )
 
 

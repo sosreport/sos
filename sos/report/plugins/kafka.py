@@ -56,6 +56,6 @@ class Kafka(Plugin, UbuntuPlugin):
         for root, _, files in os.walk(config_path):
             for file in files:
                 self.do_path_regex_sub(os.path.join(root, file),
-                                       regexp, r"\1*********")
+                                       regexp, r"\1********")
 
 # vim: set et ts=4 sw=4 :

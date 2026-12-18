@@ -270,7 +270,7 @@ class SosNode():
         """Attempts to obfuscate sensitive information in log messages such as
         passwords"""
         reg = r'(?P<var>(pass|key|secret|PASS|KEY|SECRET).*?=)(?P<value>.*?\s)'
-        return re.sub(reg, r'\g<var>****** ', msg)
+        return re.sub(reg, r'\g<var>******** ', msg)
 
     def ui_msg(self, msg):
         """Format a ui message that includes host name and formatting"""

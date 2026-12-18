@@ -205,5 +205,5 @@ class CharmedZooKeeper(Plugin, UbuntuPlugin):
         self.do_path_regex_sub(
             f"{PATHS['CONF']}/*",
             r'(password=")[^"]*',
-            r"\1*********",
+            r"\1********",
         )

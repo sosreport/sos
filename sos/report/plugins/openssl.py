@@ -32,7 +32,7 @@ class OpenSSL(Plugin):
         self.do_file_sub(
             '/etc/ssl/openssl.cnf',
             regexp,
-            r"\1 ******"
+            r"\1 ********"
         )
 
 

@@ -63,14 +63,14 @@ class OpenStackSwift(Plugin):
 
         self.apply_regex_sub(
             fr"(^\s*({'|'.join(protect_keys)})\s*=\s*)(.*)",
-            r"\1*********"
+            r"\1********"
         )
 
         join_con_keys = '|'.join(connection_keys)
 
         self.apply_regex_sub(
             fr"(^\s*({join_con_keys})\s*=\s*(.*)://(\w*):)(.*)(@(.*))",
-            r"\1*********\6"
+            r"\1********\6"
         )
 
 

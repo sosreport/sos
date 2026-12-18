@@ -266,6 +266,6 @@ class Ovirt(Plugin, RedHatPlugin):
         regexp = fr"(^\s*#*({'|'.join(protect_keys)})\s*=\s*)(.*)"
 
         self.do_path_regex_sub(r"/etc/ovirt-engine/aaa/.*\.properties", regexp,
-                               r"\1*********")
+                               r"\1********")
 
 # vim: expandtab tabstop=4 shiftwidth=4

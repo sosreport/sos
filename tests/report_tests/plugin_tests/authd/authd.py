@@ -11,8 +11,8 @@ from sos_tests import StageTwoReportTest
 ENTRA_BROKER_LOCATION = "/var/snap/authd-msentraid/current/broker.conf"
 
 ENTRA_BROKER_CONF_EXPECTED = """[oidc]
-issuer = https://login.microsoftonline.com/******/v2.0
-client_id = ******
+issuer = https://login.microsoftonline.com/********/v2.0
+client_id = ********
 force_provider_authentication = false
 """
 
@@ -20,8 +20,8 @@ GOOGLE_BROKER_LOCATION = "/var/snap/authd-google/current/broker.conf"
 
 GOOGLE_BROKER_CONF_EXPECTED = """[oidc]
 issuer = https://accounts.google.com
-client_id = ******
-client_secret = ******
+client_id = ********
+client_secret = ********
 force_provider_authentication = false
 """
 

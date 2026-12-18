@@ -98,6 +98,6 @@ class Libvirt(Plugin, IndependentPlugin):
             r"/etc/libvirt/.*\.conf"
         ]
         for path_exp in libvirt_path_exps:
-            self.do_path_regex_sub(path_exp, match_exp, r"\1******\3")
+            self.do_path_regex_sub(path_exp, match_exp, r"\1********\3")
 
 # vim: set et ts=4 sw=4 :

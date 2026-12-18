@@ -71,10 +71,10 @@ class HAProxy(Plugin, RedHatPlugin, DebianPlugin):
         self.do_path_regex_sub(
             "/etc/haproxy/",
             r"(stats auth \w+:)(.*)",
-            r"\1*********")
+            r"\1********")
         self.do_path_regex_sub(
             f"{self.var_puppet_gen}/etc/haproxy/",
             r"(stats auth \w+:)(.*)",
-            r"\1*********")
+            r"\1********")
 
 # vim: set et ts=4 sw=4 :

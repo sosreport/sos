@@ -60,7 +60,7 @@ class Corosync(Plugin):
         self.do_cmd_output_sub(
             "corosync-objctl",
             r"(.*fence.*\.passwd=)(.*)",
-            r"\1******"
+            r"\1********"
         )
 
 

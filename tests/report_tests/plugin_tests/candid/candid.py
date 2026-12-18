@@ -46,9 +46,9 @@ class CandidTest(StageTwoReportTest):
             "URLPASSWORDVALUE",
         ):
             self.assertFileNotHasContent(CONFIG, secret)
-        self.assertFileHasContent(CONFIG, r"private-key: \*\*\*\*\*\*")
-        self.assertFileHasContent(CONFIG, r"password: \*\*\*\*\*\*")
-        self.assertFileHasContent(CONFIG, r"candid:\*\*\*\*\*\*@localhost")
+        self.assertFileHasContent(CONFIG, r"private-key: \*\*\*\*\*\*\*\*")
+        self.assertFileHasContent(CONFIG, r"password: \*\*\*\*\*\*\*\*")
+        self.assertFileHasContent(CONFIG, r"candid:\*\*\*\*\*\*\*\*@localhost")
 
     def test_config_non_secrets_kept(self):
         self.assertFileHasContent(CONFIG, "PUBLICKEYVALUE")
@@ -57,8 +57,8 @@ class CandidTest(StageTwoReportTest):
     def test_access_log_tokens_scrubbed(self):
         self.assertFileNotHasContent(ACCESS_LOG, "TOKENSECRETVALUE")
         self.assertFileNotHasContent(ACCESS_LOG, "CAVEATSECRETVALUE")
-        self.assertFileHasContent(ACCESS_LOG, r"token64=\*\*\*\*\*\*")
-        self.assertFileHasContent(ACCESS_LOG, r"caveat64=\*\*\*\*\*\*")
+        self.assertFileHasContent(ACCESS_LOG, r"token64=\*\*\*\*\*\*\*\*")
+        self.assertFileHasContent(ACCESS_LOG, r"caveat64=\*\*\*\*\*\*\*\*")
 
     def test_access_log_context_kept(self):
         self.assertFileHasContent(ACCESS_LOG, "POST /discharge")
