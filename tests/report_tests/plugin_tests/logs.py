@@ -30,6 +30,41 @@ class LogsPluginTest(StageOneReportTest):
     def test_journal_runtime_collected(self):
         self.assertFileGlobInArchive('/var/log/journal/*')
 
+    def test_no_dangling_list_boots_link(self):
+        # the systemd plugin did not run, so the link must not be created.
+        # Use lexists() here, as exists() follows the link and would not
+        # catch a dangling one
+        link = self.get_name_in_archive(
+            'sos_commands/logs/journalctl_--list-boots')
+        assert \
+            not os.path.lexists(link), \
+            f"{link} exists without the systemd plugin being run"
+
+
+class LogsListBootsLinkTest(StageOneReportTest):
+    """Ensure the `logs` plugin links to the `journalctl --list-boots` output
+    collected by the `systemd` plugin
+
+    :avocado: tags=stageone
+    """
+
+    sos_cmd = '-o logs,systemd'
+
+    def test_list_boots_linked(self):
+        target = self.get_name_in_archive(
+            'sos_commands/systemd/journalctl_--list-boots')
+        if not os.path.exists(target):
+            self.cancel("journalctl --list-boots was not collected by the "
+                        "systemd plugin on this host")
+        link = self.get_name_in_archive(
+            'sos_commands/logs/journalctl_--list-boots')
+        assert os.path.islink(link), f"{link} is not a symlink"
+        assert \
+            not os.path.isabs(os.readlink(link)), \
+            f"{link} is not a relative symlink"
+        self.assertFileExists(os.path.realpath(link))
+        self.assertEqual(os.path.realpath(link), os.path.realpath(target))
+
 
 class JournalSizeLimitTest(StageTwoReportTest):
     """Test that journal size limiting is working and is independent of

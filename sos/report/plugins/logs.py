@@ -105,6 +105,29 @@ class LogsBase(Plugin):
         repl = r"\1[********]"
         self.do_path_regex_sub(r"/etc/rsyslog*", regex, repl)
         self.do_cmd_output_sub("rsyslogd", regex, repl)
+        self._link_list_boots()
+
+    def _link_list_boots(self):
+        """Link to the `journalctl --list-boots` output collected by the
+        systemd plugin, so that the boots available on the host can be seen
+        alongside the journals collected here.
+
+        This runs in postproc as plugins may be collected in parallel, and
+        the systemd plugin is not guaranteed to have run yet while this
+        plugin is collecting. Do nothing if that output was not collected,
+        so that we never leave a dangling link behind.
+        """
+        target = os.path.join(self.commons['cmddir'], 'systemd',
+                              'journalctl_--list-boots')
+        if not os.path.exists(os.path.join(self.archive.get_archive_path(),
+                                           target)):
+            self._log_debug(f"not linking to '{target}': not collected")
+            return
+        link_name = os.path.join(self.commons['cmddir'], self.name(),
+                                 'journalctl_--list-boots')
+        self.archive.add_link(os.path.relpath(target,
+                                              os.path.dirname(link_name)),
+                              link_name)
 
 
 class IndependentLogs(LogsBase, IndependentPlugin):
