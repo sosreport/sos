@@ -61,11 +61,9 @@ def _scan_commands(targets, block_devs):
     seen_devs = set()
     for dev, dtype, is_block_disk in targets:
         seen_devs.add(dev)
-        if is_block_disk:
-            commands.append(f"smartctl --xall --device={dtype} {dev}")
-        else:
+        if not is_block_disk:
             commands.append(f"smartctl --all --device={dtype} {dev}")
-            commands.append(f"smartctl --xall --device={dtype} {dev}")
+        commands.append(f"smartctl --xall --device={dtype} {dev}")
 
     for dev in sorted(block_devs):
         if DISK_RE.match(dev) and dev not in seen_devs:
