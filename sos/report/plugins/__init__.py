@@ -377,6 +377,36 @@ class SoSPredicate:
         }
 
 
+SENSITIVE_ENV_KEY = re.compile(r'pass|pwd|secret|token|key|cred', re.I)
+URL_USERINFO = re.compile(r'([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s]+@')
+
+
+def mask_env_values(env):
+    """Return a copy of a command environment that is safe to log.
+
+    A value is replaced with "********" when its key matches
+    ``SENSITIVE_ENV_KEY``, and the user info of any URL in a value is masked
+    whatever the key. Empty values are kept, as they unset the variable.
+
+    :param env: The environment variables of a command
+    :type env: ``dict`` or ``None``
+
+    :returns: The environment with sensitive values masked
+    :rtype: ``dict`` or ``None``
+    """
+    if not isinstance(env, dict):
+        return env
+    masked = {}
+    for key, value in env.items():
+        if value and SENSITIVE_ENV_KEY.search(str(key)):
+            masked[key] = '********'
+        elif isinstance(value, str):
+            masked[key] = URL_USERINFO.sub(r'\1********@', value)
+        else:
+            masked[key] = value
+    return masked
+
+
 class SoSCommand:
     """A class to represent a command to be collected.
 
@@ -395,8 +425,11 @@ class SoSCommand:
     def __str__(self):
         """Return a human readable string representation of this SoSCommand
         """
+        params = dict(self.__dict__)
+        if 'env' in params:
+            params['env'] = mask_env_values(params['env'])
         return ', '.join(f"{param}={val}" for (param, val) in
-                         sorted(self.__dict__.items()))
+                         sorted(params.items()))
 
 
 class PluginOpt():
@@ -651,7 +684,7 @@ class Plugin():
             )
         self.default_environment = env_vars
         self._log_debug("Default environment for all commands now set to "
-                        f"{self.default_environment}")
+                        f"{mask_env_values(self.default_environment)}")
 
     def add_default_cmd_environment(self, env_vars):
         """
@@ -664,7 +697,8 @@ class Plugin():
         """
         if not isinstance(env_vars, dict):
             raise TypeError("Environment variables must be added via dict")
-        self._log_debug(f"Adding {env_vars} to default environment")
+        self._log_debug(f"Adding {mask_env_values(env_vars)} to default "
+                        "environment")
         self.default_environment.update(env_vars)
 
     def _get_cmd_environment(self, env=None):
