@@ -54,6 +54,7 @@ class SoSComponent():
     load_policy = True
     load_probe = True
     root_required = False
+    use_sysroot = False
 
     _arg_defaults = {
         "batch": False,
@@ -140,7 +141,8 @@ class SoSComponent():
     def load_local_policy(self):
         try:
             import sos.policies
-            self.policy = sos.policies.load(sysroot=self.opts.sysroot,
+            sysroot = self.opts.sysroot if self.use_sysroot else None
+            self.policy = sos.policies.load(sysroot=sysroot,
                                             probe_runtime=self.load_probe)
             self.sysroot = self.policy.sysroot
         except KeyboardInterrupt:

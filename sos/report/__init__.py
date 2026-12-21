@@ -80,6 +80,7 @@ class SoSReport(SoSComponent):
 
     desc = "Collect files and command output in an archive"
     root_required = True
+    use_sysroot = True
 
     arg_defaults = {
         'alloptions': False,
