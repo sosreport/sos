@@ -455,7 +455,7 @@ class BaseSoSReportTest(BaseSoSTest):
 
     def _decrypt_archive(self, archive_arg):
         _archive = archive_arg.strip('.gpg')
-        cmd = (f"gpg --batch --passphrase {self.encrypt_pass} -o {_archive} "
+        cmd = (f"gpg --batch --passphrase '{self.encrypt_pass}' -o {_archive} "
                f"--decrypt {archive_arg}")
         try:
             process.run(cmd, timeout=10)
