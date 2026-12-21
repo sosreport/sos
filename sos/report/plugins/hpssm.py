@@ -67,6 +67,19 @@ class Hpssm(Plugin, IndependentPlugin):
             suggest_filename='ssaducli_-v_-adu.log'
         )
 
+        # BIOS configuration. --nologo suppresses the copyright banner
+        # ilorest otherwise prints ahead of the JSON, which would leave the
+        # output unparseable.
+        self.add_cmd_output([
+            "ilorest list --selector Bios. --json --nologo",
+            "ilorest get --selector Bios. --json --nologo",
+        ], tags="hpe_ilorest", timeout=60)
+
+        # conrep is the legacy BIOS configuration tool, shipped in the HPE
+        # Scripting Toolkit rather than alongside ilorest.
+        self.add_cmd_output("conrep -s -f /dev/stdout",
+                            tags="hpe_conrep", timeout=60)
+
         if self.get_option("debug"):
             self.do_debug(logpath)
 
@@ -75,6 +88,19 @@ class Hpssm(Plugin, IndependentPlugin):
         self.add_cmd_output(
             f'ilorest serverlogs --selectlog=AHS --directorypath={logpath}',
             runat=logpath, suggest_filename='ilorest.log'
+        )
+
+    def postproc(self):
+        # ilorest returns BIOS data as JSON. The system serial, asset tag
+        # and admin contact fields are identifying but not relevant to
+        # diagnostics. Only the quoted value is replaced, so the JSON
+        # remains well-formed for downstream parsing.
+        self.do_cmd_output_sub(
+            "ilorest",
+            r'("(?:SerialNumber|ServiceName'
+            r'|Admin(?:Email|Name|Phone|OtherInfo)'
+            r'|Server(?:Name|OtherInfo|AssetTag))"\s*:\s*)"[^"]*"',
+            r'\1"********"'
         )
 
 # vim: set et ts=4 sw=4 :

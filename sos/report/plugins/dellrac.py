@@ -16,6 +16,9 @@ class DellRAC(Plugin, IndependentPlugin):
     plugin_name = 'dellrac'
     profiles = ('system', 'storage', 'hardware',)
     packages = ('srvadmin-idracadm7',)
+    # syscfg ships in the Deployment Toolkit rather than OMSA, so a system
+    # may have it without srvadmin-idracadm7 being installed.
+    commands = ('syscfg',)
 
     option_list = [
         PluginOpt('debug', default=False, desc='capture support assist data')
@@ -29,6 +32,26 @@ class DellRAC(Plugin, IndependentPlugin):
             self.add_cmd_output(
                 f'{self.racadm} {subcmd}',
                 suggest_filename=f'{self.prefix}_{subcmd}')
+
+        # BIOS configuration. 'get BIOS' returns only the list of attribute
+        # group names, so each group of interest has to be fetched
+        # individually. BiosBootSettings holds BootMode and
+        # IntegratedDevices holds SriovGlobalEnable, the BIOS-level SR-IOV
+        # switch.
+        for group in ['BIOS',
+                      'BIOS.SysProfileSettings',
+                      'BIOS.ProcSettings',
+                      'BIOS.MemSettings',
+                      'BIOS.BiosBootSettings',
+                      'BIOS.IntegratedDevices']:
+            self.add_cmd_output(
+                f'{self.racadm} get {group}',
+                suggest_filename=f'{self.prefix}_get_{group}',
+                tags='dell_racadm', timeout=60)
+
+        # syscfg covers older Dell systems predating idracadm7
+        self.add_cmd_output("syscfg /s /b /aoe",
+                            tags='dell_syscfg', timeout=60)
 
         if self.get_option("debug"):
             self.do_debug()
