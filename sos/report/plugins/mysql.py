@@ -72,13 +72,10 @@ class Mysql(Plugin):
                 self.soslog.warning(dbdump_err)
                 return
 
-            # no need to save/restore as this variable is private to
-            # the mysql plugin.
-            os.environ['MYSQL_PWD'] = dbpass
-
             opts = f"--user={dbuser} --all-databases"
             name = "mysqldump_--all-databases"
-            self.add_cmd_output(f"mysqldump {opts}", suggest_filename=name)
+            self.add_cmd_output(f"mysqldump {opts}", suggest_filename=name,
+                                env={'MYSQL_PWD': dbpass})
 
         self.add_cmd_output("du -s /var/lib/mysql/*")
 

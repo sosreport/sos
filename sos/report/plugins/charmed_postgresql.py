@@ -6,7 +6,6 @@
 #
 # See the LICENSE file in the source distribution for further information.
 
-import os
 import yaml
 
 from sos.report.plugins import Plugin, UbuntuPlugin
@@ -144,8 +143,7 @@ class CharmedPostgreSQL(Plugin, UbuntuPlugin):
             runas=self.runas,
         )
 
-        # ADD DB PASSWORD TO ENVIRONMENT
-        os.environ["PGPASSWORD"] = self.postgresql_password
+        pg_env = {"PGPASSWORD": self.postgresql_password}
 
         # --- DATABASES ---
 
@@ -154,6 +152,7 @@ class CharmedPostgreSQL(Plugin, UbuntuPlugin):
              r"-c '\l+'"),
             suggest_filename="postgresql-databases",
             runas=self.runas,
+            env=pg_env,
         )
 
         # --- USERS ---
@@ -163,6 +162,7 @@ class CharmedPostgreSQL(Plugin, UbuntuPlugin):
              r"-c '\duS+'"),
             suggest_filename="postgresql-users",
             runas=self.runas,
+            env=pg_env,
         )
 
         # --- TABLES ---
@@ -172,13 +172,10 @@ class CharmedPostgreSQL(Plugin, UbuntuPlugin):
              r"-c '\dtS+'"),
             suggest_filename="postgresql-tables",
             runas=self.runas,
+            env=pg_env,
         )
 
     def postproc(self):
-
-        # REMOVE DB PASSWORD FROM ENVIRONMENT
-        if "PGPASSWORD" in os.environ:
-            del os.environ["PGPASSWORD"]
 
         # --- SCRUB PASSWORDS ---
 
