@@ -1234,9 +1234,7 @@ class SoSReport(SoSComponent):
             self.ui_log.error(f"Could not add preset: {e}")
             return False
 
-        # Filter --add-preset <name> from arguments list
-        arg_index = self.cmdline.index("--add-preset")
-        args = self.cmdline[0:arg_index] + self.cmdline[arg_index + 2:]
+        args = self.opts.to_args()
 
         self.ui_log.info(
             f"Added preset '{name}' with options {' '.join(args)}\n")

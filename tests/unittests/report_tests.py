@@ -10,6 +10,7 @@ import os
 import tempfile
 import unittest
 from argparse import ArgumentParser
+from unittest.mock import MagicMock
 
 try:
     import json
@@ -224,6 +225,23 @@ class SetTunablesPresetSpacesTest(unittest.TestCase):
         # be reported as unknown rather than silently mis-stripped.
         with self.assertRaises(SystemExit):
             self.set_tunables(['mock.bogus = True'])
+
+
+class AddPresetCommandLineTest(unittest.TestCase):
+
+    def test_message_is_the_saved_options_however_spelled(self):
+        for cmdline in (['--add-preset', 'p'], ['--add-preset=p'],
+                        ['--add-pres', 'p']):
+            report = SoSReport.__new__(SoSReport)
+            report.opts = SoSOptions(arg_defaults={'all_logs': False})
+            report.opts.all_logs = True
+            report.opts.desc = report.opts.note = ""
+            report.cmdline = cmdline
+            report.policy = MagicMock(**{'find_preset.return_value': None})
+            report.ui_log = MagicMock()
+            self.assertTrue(report.add_preset('p'))
+            self.assertEqual("Added preset 'p' with options --all-logs\n",
+                             report.ui_log.info.call_args[0][0])
 
 
 class SincePresetTest(unittest.TestCase):
