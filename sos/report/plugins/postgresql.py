@@ -35,11 +35,9 @@ class PostgreSQL(Plugin):
         """ Extract PostgreSQL database into a tar file """
         if self.get_option("dbname"):
             if self.get_option("password") or "PGPASSWORD" in os.environ:
-                # We're only modifying this for ourself and our children so
-                # there is no need to save and restore environment variables if
-                # the user decided to pass the password on the command line.
+                env = None
                 if self.get_option("password"):
-                    os.environ["PGPASSWORD"] = self.get_option("password")
+                    env = {"PGPASSWORD": self.get_option("password")}
 
                 if self.get_option("dbhost"):
                     cmd = (f"pg_dump -U {self.get_option('username')} "
@@ -51,7 +49,7 @@ class PostgreSQL(Plugin):
                            f"-F t {self.get_option('dbname')}")
 
                 self.add_cmd_output(cmd, suggest_filename=filename,
-                                    binary=True, sizelimit=0)
+                                    binary=True, sizelimit=0, env=env)
 
             else:  # no password in env or options
                 self.soslog.warning(

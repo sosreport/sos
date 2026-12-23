@@ -52,12 +52,10 @@ class Skydive(Plugin, RedHatPlugin):
                                 "set properly. Skydive status command may "
                                 " not work as expected.")
 
-        # Setting all the params in environment variable for
-        # skydive client access.
-        os.environ["SKYDIVE_USERNAME"] = username
-        os.environ["SKYDIVE_PASSWORD"] = password
-        os.environ["SKYDIVE_ANALYZER"] = analyzer
-        status_cmd = "skydive client status"
-        self.add_cmd_output(status_cmd)
+        self.add_cmd_output("skydive client status", env={
+            "SKYDIVE_USERNAME": username,
+            "SKYDIVE_PASSWORD": password,
+            "SKYDIVE_ANALYZER": analyzer,
+        })
 
 # vim: set et ts=4 sw=4 :

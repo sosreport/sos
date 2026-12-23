@@ -25,4 +25,15 @@ class DefaultEnv(Plugin, IndependentPlugin):
             suggest_filename='env_var_test'
         )
 
+        self.add_cmd_output(
+            "printenv SOS_TEST_PASSWORD SOS_TEST_PLAIN SOS_TEST_PROXY",
+            suggest_filename='env_secret_test',
+            env={
+                'SOS_TEST_PASSWORD': 'notforthelog',
+                'SOS_TEST_PLAIN': 'fineforthelog',
+                'SOS_TEST_PROXY': 'http://lordnikon:proxysecret@'
+                                  'proxy.example:3128'
+            }
+        )
+
         self.add_env_var(['TORVALDS', 'GREATESTSPORT'])
