@@ -38,7 +38,6 @@ _distro = distro.detect()
 
 
 def skipIf(cond, message=None):
-    # pylint: disable=unused-argument
     def decorator(function):
         def wrapper(self, *args, **kwargs):
             if callable(cond):
@@ -46,6 +45,7 @@ def skipIf(cond, message=None):
                     raise TestSkipError(message)
             elif cond:
                 raise TestSkipError(message)
+            function(self, *args, **kwargs)
         return wrapper
     return decorator
 
@@ -1101,7 +1101,7 @@ class StageOneReportExceptionTest(BaseSoSReportTest):
 
     @skipIf(lambda x: x.archive_still_expected, "Output expected in test")
     def test_no_archive_generated(self):
-        self.assertTrue(self.archive is None)
+        self.assertFalse(self.archive)
 
 
 class StageOneOutputTest(BaseSoSTest):
