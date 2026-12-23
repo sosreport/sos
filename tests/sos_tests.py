@@ -34,6 +34,13 @@ RH_DIST = ['rhel', 'centos', 'fedora', 'centos-stream']
 UBUNTU_DIST = ['Ubuntu']
 DEBIAN_DIST = ['Ubuntu', 'debian']
 
+# warnings a policy logs when the files of the running kernel are not on
+# the system, as in a container
+KERNEL_WARNINGS = (
+    'Unable to read kernel builtins',
+    'Unable to find booted kernel config',
+)
+
 _distro = distro.detect()
 
 
@@ -1122,8 +1129,11 @@ class StageOneOutputTest(BaseSoSTest):
     def test_help_output_successful(self):
         self.assertTrue(self.cmd_output.exit_status == 0)
         assert self.cmd_output.stdout, "No stdout output generated"
-        assert not self.cmd_output.stderr, (
-            f"stderr received, but not expected: {self.cmd_output.stderr}")
+        stderr = [
+            line for line in self.cmd_output.stderr.splitlines()
+            if not line.startswith(KERNEL_WARNINGS)
+        ]
+        assert not stderr, f"stderr received, but not expected: {stderr}"
 
     @skipIf(lambda x: not x._exception_expected,
             "Not anticipating stderr output")
