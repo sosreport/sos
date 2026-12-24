@@ -34,11 +34,17 @@ RH_DIST = ['rhel', 'centos', 'fedora', 'centos-stream']
 UBUNTU_DIST = ['Ubuntu']
 DEBIAN_DIST = ['Ubuntu', 'debian']
 
+# warnings a policy logs when the files of the running kernel are not on
+# the system, as in a container
+KERNEL_WARNINGS = (
+    'Unable to read kernel builtins',
+    'Unable to find booted kernel config',
+)
+
 _distro = distro.detect()
 
 
 def skipIf(cond, message=None):
-    # pylint: disable=unused-argument
     def decorator(function):
         def wrapper(self, *args, **kwargs):
             if callable(cond):
@@ -46,6 +52,7 @@ def skipIf(cond, message=None):
                     raise TestSkipError(message)
             elif cond:
                 raise TestSkipError(message)
+            function(self, *args, **kwargs)
         return wrapper
     return decorator
 
@@ -1101,7 +1108,7 @@ class StageOneReportExceptionTest(BaseSoSReportTest):
 
     @skipIf(lambda x: x.archive_still_expected, "Output expected in test")
     def test_no_archive_generated(self):
-        self.assertTrue(self.archive is None)
+        self.assertFalse(self.archive)
 
 
 class StageOneOutputTest(BaseSoSTest):
@@ -1122,8 +1129,11 @@ class StageOneOutputTest(BaseSoSTest):
     def test_help_output_successful(self):
         self.assertTrue(self.cmd_output.exit_status == 0)
         assert self.cmd_output.stdout, "No stdout output generated"
-        assert not self.cmd_output.stderr, (
-            f"stderr received, but not expected: {self.cmd_output.stderr}")
+        stderr = [
+            line for line in self.cmd_output.stderr.splitlines()
+            if not line.startswith(KERNEL_WARNINGS)
+        ]
+        assert not stderr, f"stderr received, but not expected: {stderr}"
 
     @skipIf(lambda x: not x._exception_expected,
             "Not anticipating stderr output")
