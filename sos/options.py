@@ -205,8 +205,10 @@ class SoSOptions():
                 for key, val in odict.items():
                     # most option values do not tolerate spaces, special
                     # exception however for --keywords which we do want to
-                    # support phrases, and thus spaces, for
-                    if isinstance(val, str) and key != 'keywords':
+                    # support phrases, and thus spaces, for, and for --since
+                    # which needs them for values such as '1 day ago'
+                    if isinstance(val, str) and key not in ('keywords',
+                                                            'since'):
                         val = val.replace(' ', '')
                     if key not in self.arg_defaults:
                         # read an option that is not loaded by the current

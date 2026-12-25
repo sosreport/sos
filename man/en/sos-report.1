@@ -286,10 +286,8 @@ that time, little or no log archive or journal output is collected.
 .IP
 A value with spaces must be quoted on the command line, as in
 \--since "2 hours ago" or \--since "\-1 days". Otherwise the shell splits
-it into separate arguments. In sos.conf, spaces are removed from option
-values, so values with spaces aren't supported there. The "N<unit> ago" form
-can't be used; write since = \-1days instead. today and yesterday work as
-is. Do not quote the value in sos.conf.
+it into separate arguments. Do not quote the value in sos.conf, as in
+since = 2 hours ago.
 .IP
 A relative TIME, today, or yesterday is resolved once, when sos starts, and
 that time is used for all filtering. The names of journal output files in the
