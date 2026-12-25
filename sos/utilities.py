@@ -761,8 +761,7 @@ def _since_seconds(value):
             raise _since_error(value, "remove the quotes around the value")
         if re.fullmatch(_SINCE_PARTS + 'ago', value, re.ASCII):
             raise _since_error(value, "the 'ago' form needs a space before "
-                                      "'ago', as in \"1 day ago\"; sos.conf "
-                                      "removes spaces, so use -1days there")
+                                      "'ago', as in \"1 day ago\"")
         if re.search(r'\d\.\d+\s*[a-zA-Z]', value, re.ASCII):
             raise _since_error(value, "decimals aren't supported, use a "
                                       "smaller unit, as in -1h30m")

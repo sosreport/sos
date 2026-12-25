@@ -109,9 +109,9 @@ class SinceFutureTest(StageOneReportTest):
 
 
 class SinceConfigTest(StageTwoReportTest):
-    """Ensure that a --since value from sos.conf, which has its spaces
-    removed there, is resolved like one from the command line, and that
-    plugins get the resolved cutoff rather than the string
+    """Ensure that a --since value from sos.conf keeps its spaces and is
+    resolved like one from the command line, and that plugins get the
+    resolved cutoff rather than the string
 
     :avocado: tags=stagetwo
     """
@@ -120,11 +120,11 @@ class SinceConfigTest(StageTwoReportTest):
     sos_cmd = '-o logs'
 
     def test_since_from_config_resolved(self):
-        self.assertSosLogContains("--since '-1days' resolved to ")
+        self.assertSosLogContains("--since '1 day ago' resolved to ")
 
     def test_manifest_records_since(self):
         report = self.manifest['components']['report']
-        self.assertEqual(report['since'], '-1days')
+        self.assertEqual(report['since'], '1 day ago')
         self.assertTrue(report['since_cutoff'])
 
     @physical_or_vm_only

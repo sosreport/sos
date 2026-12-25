@@ -5,8 +5,10 @@
 # version 2 of the GNU General Public License.
 #
 # See the LICENSE file in the source distribution for further information.
+import tempfile
 import unittest
 
+from sos.options import SoSOptions
 from sos.report.plugins import Plugin, PluginOpt
 from sos.policies.distros import LinuxPolicy
 from sos.policies.init_systems import InitSystem
@@ -49,6 +51,18 @@ class GlobalOptionTest(unittest.TestCase):
 
     def test_cascade(self):
         self.assertEqual(self.plugin.get_option(('baz')), False)
+
+
+class ConfigFileOptionTest(unittest.TestCase):
+
+    def test_since_keeps_spaces(self):
+        opts = SoSOptions(arg_defaults={'since': None, 'case_id': ''})
+        with tempfile.NamedTemporaryFile('w', suffix='.conf') as conf:
+            conf.write('[report]\nsince = 1 day ago\ncase-id = 12 34\n')
+            conf.flush()
+            opts.update_from_conf(conf.name, 'report')
+        self.assertEqual(opts.since, '1 day ago')
+        self.assertEqual(opts.case_id, '1234')
 
 
 if __name__ == "__main__":
